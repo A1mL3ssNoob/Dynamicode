@@ -39,10 +39,10 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-pnpm-
       - run: pnpm install --frozen-lockfile
+      - run: pnpm build
       - run: pnpm typecheck
       - run: pnpm check:boundaries
       - run: pnpm test
-      - run: pnpm build
 
   package-services:
     name: Package Hub & Worker (${{ matrix.target }})
