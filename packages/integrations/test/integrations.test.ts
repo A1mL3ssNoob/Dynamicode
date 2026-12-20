@@ -1,0 +1,778 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import {
+  CiRunSchema,
+  createPrototypeSeedState,
+  type AppSettings,
+  type CiRun,
+  type ReviewItem,
+} from '@dynamic/protocol';
+import {
+  ApprovalPolicy,
+  DefaultIntegrationsGateway,
+  GitHubCliAdapter,
+  McpClientHost,
+  ReleaseManager,
+  canUpdateNow,
+  compareSemver,
+  computeSha256,
+  createIntegrationsGateway,
+  evaluateApprovalAction,
+  evaluateMergeGate,
+  mapGhChecksToCiRun,
+  parseUnifiedDiff,
+  verifyFileSha256,
+  verifySha256,
+  type CommandRunner,
+  type FetchLike,
+} from '../src/index.js';
+
+function cloneSeedSettings(): AppSettings {
+  return structuredClone(createPrototypeSeedState().settings);
+}
+
+function makeCiRun(result: 'ok' | 'fail' | 'run'): CiRun {
+  return {
+    pr: 128,
+    provider: 'GitHub Actions',
+    runs: [
+      {
+        n: 1,
+        time: '10:21',
+        result,
+        dur: '2m 10s',
+        checks:
+          result === 'ok'
+            ? [
+                { name: 'Lint', status: 'ok', dur: '30s' },
+                { name: 'Test', status: 'ok', dur: '1m 40s' },
+              ]
+            : result === 'fail'
+              ? [
+                  { name: 'Lint', status: 'fail', dur: '25s', note: 'unused var' },
+                  { name: 'Test', status: 'skip', dur: '—' },
+                ]
+              : [
+                  { name: 'Lint', status: 'ok', dur: '30s' },
+                  { name: 'Test', status: 'run', dur: '' },
+                ],
+      },
+    ],
+  };
+}
+
+function makeReview(overrides: Partial<ReviewItem> = {}): ReviewItem {
+  return {
+    pr: 128,
+    title: 'Test PR',
+    thread: 'T-139',
+    project: 'shop',
+    repo: 'you/shop-app',
+    branch: 'agent/t-139',
+    author: 'Claude Opus',
+    model: 'codex',
+    time: '10:16',
+    dur: '40s',
+    tokens: '9.6K',
+    files: [{ path: 'src/a.ts', add: 10, del: 2 }],
+    add: 10,
+    del: 2,
+    state: 'done',
+    verdict: 'ok',
+    risk: 'low',
+    round: 1,
+    summary: 'Looks good.',
+    findings: [],
+    ...overrides,
+  };
+}
+
+describe('ApprovalPolicy & CI/Review Dual Merge Gate', () => {
+  it('evaluates default L0/L1/L2 approval matrix and honors settings overrides', () => {
+    const settings = cloneSeedSettings();
+
+    expect(evaluateApprovalAction('read', settings)).toMatchObject({
+      level: 'L0',
+      allowed: true,
+      requiresAsk: false,
+    });
+    expect(evaluateApprovalAction('commit', settings)).toMatchObject({
+      level: 'L0',
+      allowed: true,
+      requiresAsk: false,
+    });
+    expect(evaluateApprovalAction('push', settings)).toMatchObject({
+      level: 'L1',
+      allowed: true,
+      requiresAsk: false,
+    });
+    expect(evaluateApprovalAction('draft', settings)).toMatchObject({
+      level: 'L1',
+      allowed: true,
+      requiresAsk: false,
+    });
+    for (const highRisk of ['merge', 'force', 'delete', 'release'] as const) {
+      expect(evaluateApprovalAction(highRisk, settings)).toMatchObject({
+        level: 'L2',
+        allowed: false,
+        requiresAsk: true,
+      });
+    }
+
+    // Override `commit` to L2 and `push` to L0
+    settings.approval.commit = 'L2';
+    settings.approval.push = 'L0';
+    expect(evaluateApprovalAction('commit', settings)).toMatchObject({
+      level: 'L2',
+      allowed: false,
+      requiresAsk: true,
+    });
+    expect(evaluateApprovalAction('a.push', settings)).toMatchObject({
+      level: 'L0',
+      allowed: true,
+      requiresAsk: false,
+    });
+
+    // `release.ask = true` enforces L2 even if `approval.release` was lowered
+    settings.approval.release = 'L1';
+    settings.release.ask = false;
+    expect(evaluateApprovalAction('release', settings)).toMatchObject({
+      level: 'L1',
+      allowed: true,
+      requiresAsk: false,
+    });
+    settings.release.ask = true;
+    expect(evaluateApprovalAction('release', settings)).toMatchObject({
+      level: 'L2',
+      allowed: false,
+      requiresAsk: true,
+    });
+
+    // Unknown action fails safe to L2
+    expect(evaluateApprovalAction('unknown.dangerous.op', settings)).toMatchObject({
+      level: 'L2',
+      allowed: false,
+      requiresAsk: true,
+    });
+  });
+
+  it('returns exact dual merge gate button labels across all 4 CI x Review combinations', () => {
+    const settings = cloneSeedSettings();
+    const ciPass = makeCiRun('ok');
+    const ciFail = makeCiRun('fail');
+    const reviewPass = makeReview({ verdict: 'ok', findings: [] });
+    const reviewBlocked = makeReview({
+      verdict: 'block',
+      findings: [
+        {
+          id: 'f1',
+          sev: 'P1',
+          file: 'src/auth.ts',
+          line: 12,
+          title: 'Missing token check',
+          body: 'Token expiry is not checked',
+          code: [{ line: '12', sign: '+', code: 'return token;' }],
+          fix: 'Verify expiry before returning',
+          state: 'open',
+        },
+      ],
+    });
+
+    // 1. Both pass -> 批准合并
+    expect(evaluateMergeGate(ciPass, reviewPass, settings)).toMatchObject({
+      canMerge: true,
+      buttonLabel: '批准合并',
+      ciPassed: true,
+      reviewPassed: true,
+    });
+
+    // 2. CI fails, Review passes -> 等 CI 通过
+    expect(evaluateMergeGate(ciFail, reviewPass, settings)).toMatchObject({
+      canMerge: false,
+      buttonLabel: '等 CI 通过',
+      ciPassed: false,
+      reviewPassed: true,
+    });
+
+    // 3. CI passes, Review fails -> 等审查通过
+    expect(evaluateMergeGate(ciPass, reviewBlocked, settings)).toMatchObject({
+      canMerge: false,
+      buttonLabel: '等审查通过',
+      ciPassed: true,
+      reviewPassed: false,
+    });
+
+    // 4. Both fail -> 等 CI 和审查
+    expect(evaluateMergeGate(ciFail, reviewBlocked, settings)).toMatchObject({
+      canMerge: false,
+      buttonLabel: '等 CI 和审查',
+      ciPassed: false,
+      reviewPassed: false,
+    });
+  });
+
+  it('enforces review.block severity threshold and ci.required / review.required toggles', () => {
+    const settings = cloneSeedSettings();
+    const ciPass = makeCiRun('ok');
+    const ciFail = makeCiRun('fail');
+
+    const p2FindingReview = makeReview({
+      verdict: 'ok',
+      findings: [
+        {
+          id: 'f-p2',
+          sev: 'P2',
+          file: 'src/x.ts',
+          line: 5,
+          title: 'Prefer const',
+          body: 'Use const',
+          code: [],
+          fix: 'Change let to const',
+          state: 'open',
+        },
+      ],
+    });
+
+    // Default block='P1': P2 does NOT block
+    expect(evaluateMergeGate(ciPass, p2FindingReview, settings)).toMatchObject({
+      canMerge: true,
+      buttonLabel: '批准合并',
+      reviewPassed: true,
+    });
+
+    // Stricter block='P2': P2 now blocks
+    settings.review.block = 'P2';
+    expect(evaluateMergeGate(ciPass, p2FindingReview, settings)).toMatchObject({
+      canMerge: false,
+      buttonLabel: '等审查通过',
+      reviewPassed: false,
+    });
+
+    // Ignoring or fixing the finding unblocks review
+    p2FindingReview.findings[0].state = 'fixed';
+    expect(evaluateMergeGate(ciPass, p2FindingReview, settings)).toMatchObject({
+      canMerge: true,
+      buttonLabel: '批准合并',
+      reviewPassed: true,
+    });
+
+    // Turning off ci.required bypasses failing CI
+    settings.ci.required = false;
+    expect(evaluateMergeGate(ciFail, p2FindingReview, settings)).toMatchObject({
+      canMerge: true,
+      buttonLabel: '批准合并',
+      ciPassed: true,
+      reviewPassed: true,
+    });
+
+    // ApprovalPolicy stateful wrapper delegates cleanly
+    const policy = new ApprovalPolicy(settings);
+    expect(policy.checkLevel('merge')).toBe('L2');
+    expect(policy.evaluateMergeGate(ciFail, p2FindingReview).canMerge).toBe(true);
+  });
+});
+
+describe('ReleaseManager (idle gating, rollback, GitHub check, SHA-256)', () => {
+  it('enforces idle-session gating unless forced or rel.idle is disabled', () => {
+    const settings = cloneSeedSettings();
+    settings.release.auto = true;
+    settings.release.idle = true;
+
+    expect(canUpdateNow(2, settings)).toMatchObject({
+      allowed: false,
+      shouldPauseActiveSessions: false,
+      waitingSessions: 2,
+    });
+
+    expect(canUpdateNow(0, settings)).toMatchObject({
+      allowed: true,
+      shouldPauseActiveSessions: false,
+      waitingSessions: 0,
+    });
+
+    // Forced manual update allows updating even with running sessions
+    expect(canUpdateNow(2, settings, { force: true })).toMatchObject({
+      allowed: true,
+      shouldPauseActiveSessions: true,
+      waitingSessions: 2,
+    });
+
+    // Disabling idle wait allows update with running sessions
+    settings.release.idle = false;
+    expect(canUpdateNow(1, settings)).toMatchObject({
+      allowed: true,
+      shouldPauseActiveSessions: true,
+    });
+
+    // Disabling auto-update blocks non-forced update
+    settings.release.auto = false;
+    expect(canUpdateNow(0, settings)).toMatchObject({
+      allowed: false,
+    });
+  });
+
+  it('pauses auto-update on manual rollback and keeps previous versions', () => {
+    const seed = createPrototypeSeedState();
+    const settings = structuredClone(seed.settings);
+    settings.release.auto = true;
+
+    const manager = new ReleaseManager({ initialState: seed.release });
+
+    // Apply available update 0.9.4 first
+    const applied = manager.applyUpdate();
+    expect(applied.ok).toBe(true);
+    expect(applied.currentVersion).toBe('0.9.4');
+    expect(applied.state.keptVersions).toContain('0.9.3');
+    expect(applied.state.availableVersion).toBeNull();
+
+    // Manual rollback to 0.9.3 must pause rel.auto
+    const rb = manager.rollback('0.9.3', settings);
+    expect(rb.ok).toBe(true);
+    expect(rb.currentVersion).toBe('0.9.3');
+    expect(rb.autoUpdatePaused).toBe(true);
+    expect(rb.settings.release.auto).toBe(false);
+    expect(rb.state.keptVersions).toContain('0.9.4');
+    expect(rb.state.availableVersion).toBe('0.9.4');
+
+    // Automatic health-check rollback does not pause rel.auto
+    const autoSettings = structuredClone(seed.settings);
+    autoSettings.release.auto = true;
+    const autoRb = manager.rollback('0.9.2', autoSettings, { automatic: true });
+    expect(autoRb.ok).toBe(true);
+    expect(autoRb.autoUpdatePaused).toBe(false);
+    expect(autoRb.settings.release.auto).toBe(true);
+
+    // Reject rollback to unkept version
+    const badRb = manager.rollback('0.1.0', settings);
+    expect(badRb.ok).toBe(false);
+  });
+
+  it('checks GitHub Releases respecting stable/beta channel and falls back gracefully offline', async () => {
+    const seed = createPrototypeSeedState();
+    const settings = structuredClone(seed.settings);
+    settings.release.channel = 'stable';
+
+    const mockFetch: FetchLike = async () => ({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      json: async () => [
+        {
+          tag_name: 'v0.9.6-beta.1',
+          draft: false,
+          prerelease: true,
+          published_at: '2026-12-21T01:00:00Z',
+          body: '- Beta feature (#301)',
+        },
+        {
+          tag_name: 'v0.9.5',
+          draft: false,
+          prerelease: false,
+          published_at: '2026-12-20T12:00:00Z',
+          body: '- Stable release fix (#299)',
+        },
+      ],
+    });
+
+    const mgr = new ReleaseManager({
+      initialState: seed.release,
+      repo: 'you/dynamic',
+      fetchImpl: mockFetch,
+    });
+
+    const stableRes = await mgr.checkForUpdates(settings);
+    expect(stableRes.online).toBe(true);
+    expect(stableRes.updateAvailable).toBe(true);
+    expect(stableRes.availableVersion).toBe('0.9.5');
+    expect(stableRes.latestEntry?.prs).toEqual([299]);
+
+    settings.release.channel = 'beta';
+    const betaRes = await mgr.checkForUpdates(settings);
+    expect(betaRes.availableVersion).toBe('0.9.6-beta.1');
+    expect(compareSemver('0.9.6-beta.1', '0.9.5')).toBeGreaterThan(0);
+
+    // Offline fallback never throws
+    const offlineMgr = new ReleaseManager({
+      initialState: seed.release,
+      repo: 'you/dynamic',
+      fetchImpl: async () => {
+        throw new Error('ENOTFOUND api.github.com');
+      },
+    });
+    const offlineRes = await offlineMgr.checkForUpdates(settings);
+    expect(offlineRes.online).toBe(false);
+    expect(offlineRes.error).toContain('ENOTFOUND');
+  });
+
+  it('verifies SHA-256 checksums for buffers and files', async () => {
+    const payload = 'dynamic-ade-release-artifact-v0.9.5';
+    const digest = computeSha256(payload);
+
+    expect(verifySha256(payload, digest).valid).toBe(true);
+    expect(verifySha256(payload, `sha256:${digest.toUpperCase()}`).valid).toBe(true);
+    expect(verifySha256(payload, '0'.repeat(64)).valid).toBe(false);
+
+    const dir = mkdtempSync(join(tmpdir(), 'dynamic-rel-'));
+    try {
+      const filePath = join(dir, 'artifact.bin');
+      writeFileSync(filePath, payload, 'utf8');
+      const fileCheck = await verifyFileSha256(filePath, digest);
+      expect(fileCheck.valid).toBe(true);
+      expect(fileCheck.actual).toBe(digest);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('GitHubCliAdapter (L1 gh CLI wrapper)', () => {
+  it('gracefully handles missing gh CLI, unauthenticated state, and non-GitHub repos', async () => {
+    const missingRunner: CommandRunner = async () => ({
+      exitCode: null,
+      stdout: '',
+      stderr: '',
+      errorCode: 'ENOENT',
+      message: 'spawn gh ENOENT',
+    });
+    const missingGh = new GitHubCliAdapter({ runner: missingRunner });
+    const missingRes = await missingGh.checkAuthStatus();
+    expect(missingRes.available).toBe(false);
+    expect(missingRes.reason).toBe('missing_cli');
+
+    const unauthRunner: CommandRunner = async () => ({
+      exitCode: 1,
+      stdout: '',
+      stderr: 'You are not logged into any GitHub hosts. Run gh auth login to authenticate.',
+    });
+    const unauthGh = new GitHubCliAdapter({ runner: unauthRunner });
+    const unauthRes = await unauthGh.listPullRequests();
+    expect(unauthRes.available).toBe(false);
+    expect(unauthRes.reason).toBe('unauthenticated');
+
+    const nonRepoRunner: CommandRunner = async () => ({
+      exitCode: 1,
+      stdout: '',
+      stderr: 'failed to run git: fatal: not a git repository (or any of the parent directories)',
+    });
+    const nonRepoGh = new GitHubCliAdapter({ runner: nonRepoRunner });
+    const nonRepoRes = await nonRepoGh.viewPullRequest(128);
+    expect(nonRepoRes.available).toBe(false);
+    expect(nonRepoRes.reason).toBe('not_github_repo');
+  });
+
+  it('parses gh PR list, checks -> CiRun, unified diff, draft PR creation, and merge', async () => {
+    const sampleDiff = [
+      'diff --git a/src/login.ts b/src/login.ts',
+      'index 1111111..2222222 100644',
+      '--- a/src/login.ts',
+      '+++ b/src/login.ts',
+      '@@ -10,3 +10,4 @@ export function login() {',
+      '   const ok = true;',
+      '-  return false;',
+      '+  return ok;',
+      '+  // done',
+    ].join('\n');
+
+    const runner: CommandRunner = async ({ args }) => {
+      if (args[0] === 'auth') {
+        return {
+          exitCode: 0,
+          stdout: 'github.com\n  ✓ Logged in to github.com account octocat (keyring)',
+          stderr: '',
+        };
+      }
+      if (args[0] === 'pr' && args[1] === 'list') {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify([
+            {
+              number: 128,
+              title: 'Refactor login',
+              state: 'OPEN',
+              isDraft: false,
+              headRefName: 'agent/t-139-login',
+              baseRefName: 'main',
+              additions: 2,
+              deletions: 1,
+              changedFiles: 1,
+            },
+          ]),
+          stderr: '',
+        };
+      }
+      if (args[0] === 'pr' && args[1] === 'checks') {
+        return {
+          exitCode: 8, // gh exits 8 when a check fails while still returning JSON
+          stdout: JSON.stringify([
+            {
+              name: 'Lint',
+              state: 'FAILURE',
+              bucket: 'fail',
+              startedAt: '2026-12-20T10:00:00Z',
+              completedAt: '2026-12-20T10:00:41Z',
+              description: '2 unused imports',
+            },
+            {
+              name: 'Typecheck',
+              state: 'SUCCESS',
+              bucket: 'pass',
+              startedAt: '2026-12-20T10:00:00Z',
+              completedAt: '2026-12-20T10:01:02Z',
+            },
+          ]),
+          stderr: '',
+        };
+      }
+      if (args[0] === 'pr' && args[1] === 'diff') {
+        return { exitCode: 0, stdout: sampleDiff, stderr: '' };
+      }
+      if (args[0] === 'run' && args[1] === 'view') {
+        return { exitCode: 0, stdout: 'ERROR: lint failed at line 3', stderr: '' };
+      }
+      if (args[0] === 'pr' && args[1] === 'create') {
+        return { exitCode: 0, stdout: 'https://github.com/you/shop-app/pull/135\n', stderr: '' };
+      }
+      if (args[0] === 'pr' && args[1] === 'merge') {
+        return { exitCode: 0, stdout: 'Merged pull request #128', stderr: '' };
+      }
+      return { exitCode: 1, stdout: '', stderr: `unexpected args: ${args.join(' ')}` };
+    };
+
+    const gh = new GitHubCliAdapter({ runner });
+
+    const auth = await gh.checkAuthStatus();
+    expect(auth.available).toBe(true);
+    expect(auth.data?.account).toBe('octocat');
+
+    const prs = await gh.listPullRequests({ state: 'open' });
+    expect(prs.available).toBe(true);
+    expect(prs.data).toHaveLength(1);
+    expect(prs.data?.[0].number).toBe(128);
+
+    const checks = await gh.getPullRequestChecks(128);
+    expect(checks.available).toBe(true);
+    const validatedCiRun = CiRunSchema.parse(checks.data);
+    expect(validatedCiRun.runs[0].result).toBe('fail');
+    expect(validatedCiRun.runs[0].checks[0]).toMatchObject({
+      name: 'Lint',
+      status: 'fail',
+      dur: '41s',
+      note: '2 unused imports',
+    });
+    expect(validatedCiRun.runs[0].checks[1]).toMatchObject({
+      name: 'Typecheck',
+      status: 'ok',
+      dur: '1m 02s',
+    });
+
+    const diff = await gh.getPullRequestDiff(128);
+    expect(diff.available).toBe(true);
+    expect(diff.data?.totalAdd).toBe(2);
+    expect(diff.data?.totalDel).toBe(1);
+    expect(diff.data?.files[0]).toEqual({ path: 'src/login.ts', add: 2, del: 1 });
+
+    const log = await gh.getRunFailedLog(999);
+    expect(log.data).toContain('lint failed');
+
+    const draft = await gh.createDraftPullRequest({ title: 'WIP login' });
+    expect(draft.data?.prNumber).toBe(135);
+
+    const merged = await gh.mergePullRequest(128, { method: 'squash', deleteBranch: true });
+    expect(merged.data?.merged).toBe(true);
+
+    // Direct pure helpers
+    expect(parseUnifiedDiff(sampleDiff).fileDiffs[0].lines).toHaveLength(4);
+    const mapped = mapGhChecksToCiRun(128, [{ name: 'Build', bucket: 'pass' }]);
+    expect(mapped.runs[0].result).toBe('ok');
+  });
+});
+
+describe('McpClientHost (L2 JSON-RPC 2.0 stdio MCP client)', () => {
+  const MOCK_MCP_SCRIPT = `
+    const readline = require('node:readline');
+    const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+    rl.on('line', (line) => {
+      if (!line.trim()) return;
+      const req = JSON.parse(line);
+      if (req.id === undefined) return;
+      if (req.method === 'initialize') {
+        process.stdout.write(JSON.stringify({
+          jsonrpc: '2.0',
+          id: req.id,
+          result: {
+            protocolVersion: '2024-11-05',
+            capabilities: { tools: {}, resources: {} },
+            serverInfo: { name: 'mock-mcp', version: '1.0.0' }
+          }
+        }) + '\\n');
+      } else if (req.method === 'tools/list') {
+        process.stdout.write(JSON.stringify({
+          jsonrpc: '2.0',
+          id: req.id,
+          result: {
+            tools: [{ name: 'echo', description: 'Echo text', inputSchema: { type: 'object' } }]
+          }
+        }) + '\\n');
+      } else if (req.method === 'tools/call') {
+        const text = (req.params && req.params.arguments && req.params.arguments.text) || '';
+        process.stdout.write(JSON.stringify({
+          jsonrpc: '2.0',
+          id: req.id,
+          result: {
+            content: [{ type: 'text', text: 'echo:' + text }],
+            isError: false
+          }
+        }) + '\\n');
+      } else if (req.method === 'resources/list') {
+        process.stdout.write(JSON.stringify({
+          jsonrpc: '2.0',
+          id: req.id,
+          result: {
+            resources: [{ uri: 'memo://readme', name: 'README', mimeType: 'text/plain' }]
+          }
+        }) + '\\n');
+      } else {
+        process.stdout.write(JSON.stringify({
+          jsonrpc: '2.0',
+          id: req.id,
+          error: { code: -32601, message: 'Method not found: ' + req.method }
+        }) + '\\n');
+      }
+    });
+  `;
+
+  it('connects to a stdio MCP server, runs initialize/tools/resources, tracks scopes, and shuts down cleanly', async () => {
+    const host = new McpClientHost({ defaultRequestTimeoutMs: 5_000 });
+    try {
+      const init = await host.connectServer({
+        id: 'mock-echo',
+        name: 'Mock Echo MCP',
+        command: process.execPath,
+        args: ['-e', MOCK_MCP_SCRIPT],
+      });
+
+      expect(init.serverInfo?.name).toBe('mock-mcp');
+      expect(host.getServerStatus('mock-echo')?.state).toBe('connected');
+
+      host.attachToScope('mock-echo', { projectId: 'shop', taskId: 'T-139' });
+      expect(host.listServersForScope({ projectId: 'shop' })).toHaveLength(1);
+      expect(host.listServersForScope({ taskId: 'T-139' })).toHaveLength(1);
+      expect(host.listServersForScope({ projectId: 'other' })).toHaveLength(0);
+
+      const tools = await host.listTools('mock-echo');
+      expect(tools.map((t) => t.name)).toEqual(['echo']);
+
+      const callRes = await host.callTool('mock-echo', 'echo', { text: 'hello-dynamic' });
+      expect(callRes.isError).toBe(false);
+      expect(callRes.content[0].text).toBe('echo:hello-dynamic');
+
+      const resources = await host.listResources('mock-echo');
+      expect(resources[0]).toMatchObject({ uri: 'memo://readme', name: 'README' });
+
+      host.detachFromScope('mock-echo', { taskId: 'T-139' });
+      expect(host.listServersForScope({ taskId: 'T-139' })).toHaveLength(0);
+    } finally {
+      await host.disconnectAll();
+    }
+
+    expect(host.getServerStatus('mock-echo')?.state).toBe('disconnected');
+  });
+
+  it('rejects requests cleanly on timeout and cleans up child process', async () => {
+    const HANGING_SCRIPT = `
+      const readline = require('node:readline');
+      const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+      rl.on('line', (line) => {
+        if (!line.trim()) return;
+        const req = JSON.parse(line);
+        if (req.method === 'initialize') {
+          process.stdout.write(JSON.stringify({
+            jsonrpc: '2.0',
+            id: req.id,
+            result: { protocolVersion: '2024-11-05', capabilities: {} }
+          }) + '\\n');
+        }
+        // Intentionally ignore tools/list to trigger request timeout
+      });
+    `;
+
+    const host = new McpClientHost({ defaultRequestTimeoutMs: 150, defaultShutdownTimeoutMs: 200 });
+    try {
+      await host.connectServer({
+        id: 'slow-mcp',
+        name: 'Slow MCP',
+        command: process.execPath,
+        args: ['-e', HANGING_SCRIPT],
+      });
+
+      await expect(host.listTools('slow-mcp')).rejects.toThrow(/timed out/i);
+    } finally {
+      await host.disconnectAll();
+    }
+  });
+});
+
+describe('DefaultIntegrationsGateway facade', () => {
+  it('enforces approval policy, routes gh & release tools, and respects enabled flags', async () => {
+    const seed = createPrototypeSeedState();
+    const runner: CommandRunner = async ({ args }) => {
+      if (args[0] === 'pr' && args[1] === 'list') {
+        return { exitCode: 0, stdout: '[]', stderr: '' };
+      }
+      if (args[0] === 'pr' && args[1] === 'merge') {
+        return { exitCode: 0, stdout: 'Merged', stderr: '' };
+      }
+      return { exitCode: 0, stdout: '', stderr: '' };
+    };
+
+    const gateway = createIntegrationsGateway({
+      settings: seed.settings,
+      integrations: seed.integrations,
+      releaseState: seed.release,
+      github: { runner },
+    });
+
+    expect(gateway).toBeInstanceOf(DefaultIntegrationsGateway);
+    expect(gateway.list().length).toBe(seed.integrations.length);
+    expect(gateway.checkApprovalLevel('read')).toBe('L0');
+    expect(gateway.checkApprovalLevel('merge')).toBe('L2');
+
+    // L0 read works immediately
+    const listRes = await gateway.invokeTool({
+      integrationId: 'gh',
+      action: 'pr.list',
+      args: {},
+    });
+    expect(listRes.ok).toBe(true);
+    expect(listRes.data).toEqual([]);
+
+    // L2 merge is blocked until approved
+    const blockedMerge = await gateway.invokeTool({
+      integrationId: 'gh',
+      action: 'pr.merge',
+      args: { prNumber: 128 },
+    });
+    expect(blockedMerge.ok).toBe(false);
+    expect(blockedMerge.approvalRequired).toBe('L2');
+
+    // L2 merge succeeds once explicitly approved
+    const approvedMerge = await gateway.invokeTool({
+      integrationId: 'gh',
+      action: 'pr.merge',
+      args: { prNumber: 128, __approved: true },
+    });
+    expect(approvedMerge.ok).toBe(true);
+
+    // Disabling an integration blocks invocation
+    expect(gateway.setEnabled('gh', false)).toBe(true);
+    const disabledRes = await gateway.invokeTool({
+      integrationId: 'gh',
+      action: 'pr.list',
+      args: {},
+    });
+    expect(disabledRes.ok).toBe(false);
+    expect(disabledRes.error).toContain('未启用');
+  });
+});

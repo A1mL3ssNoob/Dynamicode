@@ -1,0 +1,954 @@
+import React, { useMemo, useState } from 'react';
+import type { UsageRequestLog, WorkspaceSnapshot } from '@dynamic/protocol';
+import { Icon } from '../../components/Icons';
+import {
+  MainHeader,
+  Meter,
+  PanelToggleBtn,
+  PopoverMenuItem,
+  RightPanelHeader,
+  SelectButton,
+  StatusBadge,
+  ToggleSwitch,
+  VendorModelPicker,
+} from '../../components/Primitives';
+import { useApp } from '../../store/AppContext';
+import {
+  formatKCount,
+  formatSec,
+  formatTps,
+  formatUsd,
+} from './pareto';
+
+export interface UsageViewProps {
+  snapshot: WorkspaceSnapshot;
+  tab?: string;
+}
+
+type UsageTabId = 'log' | 'quota' | 'dev';
+type UsageRangeId = 'today' | 'week' | 'month';
+
+const RANGE_LABELS: Record<UsageRangeId, string> = {
+  today: '今日',
+  week: '本周',
+  month: '本月',
+};
+
+const SCALE = 26.75;
+
+function rangeMultiplier(range: UsageRangeId): number {
+  if (range === 'today') return 1;
+  if (range === 'week') return 6.4;
+  return 27.2;
+}
+
+function computeMonthValue(snapshot: WorkspaceSnapshot): {
+  month: number;
+  fee: number;
+  times: number;
+} {
+  const day = snapshot.usageLogs.reduce((acc, x) => acc + x.cost, 0) * SCALE;
+  const month = day * 21;
+  const fee = Math.max(
+    1,
+    snapshot.quotas.reduce((acc, q) => acc + q.fee, 0),
+  );
+  return { month, fee, times: month / fee };
+}
+
+/* ------------------------------------------- Right Panel: Subscription Quota */
+export const UsageQuotaRightPanel: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
+  snapshot,
+}) => {
+  const { navigate, toggleRightPanel } = useApp();
+  const val = computeMonthValue(snapshot);
+
+  return (
+    <>
+      <RightPanelHeader
+        title="订阅额度"
+        onClose={() => toggleRightPanel('usage')}
+      />
+      <div className="right-body scroll col" style={{ gap: 10 }}>
+        <div className="card quota value-card">
+          <span className="k">本月折合</span>
+          <span className="v num">{formatUsd(val.month)}</span>
+          <div className="row" style={{ marginTop: 'auto' }}>
+            <span className="muted grow">订阅 {formatUsd(val.fee)} / 月</span>
+            <span className="value-x num">{val.times.toFixed(1)} 倍</span>
+          </div>
+          <Meter
+            progress={val.times > 0 ? Math.min(1, 1 / val.times) : 0}
+            variant="accent"
+          />
+        </div>
+
+        {snapshot.quotas.map((q) => (
+          <div key={q.id} className="card quota" style={{ minHeight: 118 }}>
+            <div className="top">
+              <span style={{ fontWeight: 600 }} className="grow">
+                {q.name}
+              </span>
+              <span className="pct num">{Math.round(q.used * 100)}%</span>
+            </div>
+            <Meter
+              progress={q.used}
+              variant={q.used > 0.8 ? 'danger' : q.used > 0.6 ? 'warn' : 'accent'}
+            />
+            <span className="muted">{q.reset}</span>
+          </div>
+        ))}
+
+        <button
+          type="button"
+          className="btn block"
+          onClick={() => navigate('#/settings/usage/quota')}
+        >
+          查看额度详情
+        </button>
+      </div>
+    </>
+  );
+};
+
+/* ------------------------------------------- Shared Usage Sub-Tabs Header */
+const UsageSubTabs: React.FC<{
+  active: UsageTabId;
+  showDevTab: boolean;
+  onSelect: (tab: UsageTabId) => void;
+}> = ({ active, showDevTab, onSelect }) => (
+  <div className="seg head-seg">
+    <button
+      type="button"
+      className={active === 'log' ? 'on' : ''}
+      onClick={() => onSelect('log')}
+    >
+      请求日志
+    </button>
+    <button
+      type="button"
+      className={active === 'quota' ? 'on' : ''}
+      onClick={() => onSelect('quota')}
+    >
+      订阅额度
+    </button>
+    {(showDevTab || active === 'dev') && (
+      <button
+        type="button"
+        className={active === 'dev' ? 'on' : ''}
+        onClick={() => onSelect('dev')}
+      >
+        开发者指标
+      </button>
+    )}
+  </div>
+);
+
+/* ----------------------------------------------------------- Usage View */
+// Module-level filter state so clicking a model row in Quota jumps smoothly to Log filtered to that model
+let sharedUsageRange: UsageRangeId = 'today';
+let sharedUsageModel = 'all';
+
+export const UsageView: React.FC<UsageViewProps> = ({ snapshot, tab }) => {
+  const {
+    canBack,
+    goBack,
+    navigate,
+    openMenu,
+    openModal,
+    dispatchAction,
+    showToast,
+    rightPanel,
+    toggleRightPanel,
+    vendors,
+    models,
+    getModelName,
+    setMobileListOpen,
+    mobileListOpen,
+  } = useApp();
+
+  const activeTab: UsageTabId =
+    tab === 'quota' || tab === 'dev' ? tab : 'log';
+
+  const [range, setRangeState] = useState<UsageRangeId>(sharedUsageRange);
+  const [modelFilter, setModelFilterState] = useState<string>(sharedUsageModel);
+  const [openReqId, setOpenReqId] = useState<string | null>(null);
+  const [localDevMetrics, setLocalDevMetrics] = useState<boolean | null>(null);
+
+  const showDevMetrics = localDevMetrics ?? snapshot.settings.showDevMetrics;
+
+  const setRange = (next: UsageRangeId) => {
+    sharedUsageRange = next;
+    setRangeState(next);
+  };
+
+  const setModelFilter = (next: string) => {
+    sharedUsageModel = next;
+    setModelFilterState(next);
+    setOpenReqId(null);
+  };
+
+  const setDevMetricsVisible = async (visible: boolean) => {
+    setLocalDevMetrics(visible);
+    await dispatchAction('settings.update', { showDevMetrics: visible });
+  };
+
+  const sessionTitle = (sid: string) =>
+    snapshot.sessions.find((s) => s.id === sid)?.title ?? sid;
+
+  const openRangeMenu = (el: HTMLElement) => {
+    openMenu('usageRange', el, undefined, (close) => (
+      <>
+        {(Object.entries(RANGE_LABELS) as Array<[UsageRangeId, string]>).map(
+          ([k, label]) => (
+            <PopoverMenuItem
+              key={k}
+              label={label}
+              checked={range === k}
+              onClick={() => {
+                close();
+                setRange(k);
+              }}
+            />
+          ),
+        )}
+      </>
+    ));
+  };
+
+  const openModelFilterMenu = (el: HTMLElement) => {
+    openMenu('usageModel', el, undefined, (close) => (
+      <VendorModelPicker
+        value={modelFilter}
+        vendors={vendors}
+        models={models}
+        showAllOption
+        allOptionLabel="全部模型"
+        onSelect={(m) => {
+          close();
+          setModelFilter(m);
+        }}
+      />
+    ));
+  };
+
+  const mult = rangeMultiplier(range);
+
+  const filteredLogs = useMemo(() => {
+    let list = snapshot.usageLogs.filter(
+      (x) => modelFilter === 'all' || x.model === modelFilter,
+    );
+    if (range === 'today') {
+      list = list.slice(0, 48);
+    }
+    return list;
+  }, [snapshot.usageLogs, modelFilter, range]);
+
+  const modelStatsRows = useMemo(() => {
+    return snapshot.models
+      .map((m) => {
+        const all = snapshot.usageLogs.filter((x) => x.model === m.id);
+        if (all.length === 0) return null;
+        const ok = all.filter((x) => x.ok);
+        const avg = (fn: (x: UsageRequestLog) => number) =>
+          ok.reduce((acc, x) => acc + fn(x), 0) / Math.max(1, ok.length);
+        const inTok = ok.reduce((acc, x) => acc + x.input, 0);
+        const cacheTok = ok.reduce((acc, x) => acc + x.cache, 0);
+        return {
+          model: m,
+          count: Math.round(all.length * SCALE * mult),
+          ttft: avg((x) => x.ttft),
+          tps: avg((x) => x.tps),
+          hit: inTok > 0 ? cacheTok / inTok : 0,
+          okRate: ok.length / all.length,
+          perReq: avg((x) => x.cost),
+          totalCost: ok.reduce((acc, x) => acc + x.cost, 0) * SCALE * mult,
+        };
+      })
+      .filter((r): r is NonNullable<typeof r> => r !== null)
+      .sort((a, b) => b.count - a.count);
+  }, [snapshot.models, snapshot.usageLogs, mult]);
+
+  const navTab = (next: UsageTabId) => navigate(`#/settings/usage/${next}`);
+
+  /* ---------------- Tab 1: Request Log ---------------- */
+  if (activeTab === 'log') {
+    const sumField = (key: 'input' | 'cache' | 'output' | 'cost') =>
+      filteredLogs.reduce((acc, x) => acc + x[key], 0);
+    const fmtBigTokens = (raw: number) => {
+      const scaled = raw * mult;
+      if (scaled >= 1e6) return `${(scaled / 1e6).toFixed(1)}M`;
+      return `${Math.round(scaled / 1000)}K`;
+    };
+
+    return (
+      <>
+        <MainHeader
+          showBack={canBack}
+          onBack={() => goBack()}
+          showMobileListToggle
+          onMobileListToggle={() => setMobileListOpen(!mobileListOpen)}
+          left={
+            <UsageSubTabs
+              active="log"
+              showDevTab={showDevMetrics}
+              onSelect={navTab}
+            />
+          }
+          right={
+            <>
+              <SelectButton
+                boxed
+                label={RANGE_LABELS[range]}
+                onClick={(e) => openRangeMenu(e.currentTarget)}
+              />
+              <SelectButton
+                boxed
+                label={modelFilter === 'all' ? '全部模型' : getModelName(modelFilter)}
+                onClick={(e) => openModelFilterMenu(e.currentTarget)}
+              />
+              {!showDevMetrics && (
+                <button
+                  type="button"
+                  className="btn ghost"
+                  data-tip="显示开发者指标"
+                  onClick={() => {
+                    void setDevMetricsVisible(true);
+                    navTab('dev');
+                  }}
+                >
+                  <Icon name="gauge" size="sm" />
+                  开发者指标
+                </button>
+              )}
+              <button
+                type="button"
+                className="icon-btn"
+                data-tip="导出 CSV"
+                onClick={() =>
+                  showToast(`已导出 ${filteredLogs.length} 条请求为 CSV`)
+                }
+              >
+                <Icon name="download" />
+              </button>
+              <PanelToggleBtn
+                open={Boolean(rightPanel.usage)}
+                onToggle={() => toggleRightPanel('usage')}
+              />
+            </>
+          }
+        />
+
+        <div className="main-body scroll" data-scroll="usage-log">
+          <div className="page" style={{ maxWidth: 'none', paddingTop: 0 }}>
+            <div className="grid c5" style={{ marginBottom: 16 }}>
+              <div className="card stat" style={{ minHeight: 96 }}>
+                <span className="k">请求</span>
+                <span className="v num">
+                  {Math.round(filteredLogs.length * mult * SCALE).toLocaleString()}
+                </span>
+              </div>
+              <div className="card stat" style={{ minHeight: 96 }}>
+                <span className="k">输入</span>
+                <span className="v num">{fmtBigTokens(sumField('input'))}</span>
+              </div>
+              <div className="card stat" style={{ minHeight: 96 }}>
+                <span className="k">缓存读</span>
+                <span className="v num">{fmtBigTokens(sumField('cache'))}</span>
+              </div>
+              <div className="card stat" style={{ minHeight: 96 }}>
+                <span className="k">输出</span>
+                <span className="v num">{fmtBigTokens(sumField('output'))}</span>
+              </div>
+              <div className="card stat money" style={{ minHeight: 96 }}>
+                <span className="k">折合美元</span>
+                <span className="v num">
+                  {formatUsd(sumField('cost') * SCALE * mult)}
+                </span>
+              </div>
+            </div>
+
+            <div className="table-scroll">
+              <table className="table req-table">
+                <thead>
+                  <tr>
+                    <th>时间</th>
+                    <th>会话</th>
+                    <th>模型</th>
+                    <th className="r-al">输入</th>
+                    <th className="r-al">缓存读</th>
+                    <th className="r-al">输出</th>
+                    <th className="r-al">首字延迟</th>
+                    <th className="r-al">输出速度</th>
+                    <th className="r-al">折合</th>
+                    <th className="r-al">状态</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredLogs.length === 0 ? (
+                    <tr>
+                      <td colSpan={10}>
+                        <div className="empty">没有符合条件的请求</div>
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredLogs.map((x) => {
+                      const isOpen = openReqId === x.id;
+                      const hitPct =
+                        x.input > 0 ? `${Math.round((x.cache / x.input) * 100)}%` : '—';
+                      const p = snapshot.modelPrices[x.model];
+                      const costSplit = p
+                        ? `输入 ${formatUsd(((x.input - x.cache) * p.inputPerM) / 1e6)} · 缓存 ${formatUsd((x.cache * p.cacheReadPerM) / 1e6)} · 输出 ${formatUsd((x.output * p.outputPerM) / 1e6)}`
+                        : '—';
+                      return (
+                        <React.Fragment key={x.id}>
+                          <tr
+                            className={isOpen ? 'open' : ''}
+                            onClick={() => setOpenReqId(isOpen ? null : x.id)}
+                          >
+                            <td className="num muted">{x.time}</td>
+                            <td>
+                              <span
+                                className="ellipsis"
+                                style={{
+                                  maxWidth: 150,
+                                  display: 'inline-block',
+                                  verticalAlign: 'middle',
+                                }}
+                              >
+                                {sessionTitle(x.session)}
+                              </span>
+                            </td>
+                            <td>{getModelName(x.model)}</td>
+                            <td className="r-al num">{formatKCount(x.input)}</td>
+                            <td className="r-al num">{formatKCount(x.cache)}</td>
+                            <td className="r-al num">{formatKCount(x.output)}</td>
+                            <td className="r-al num">{formatSec(x.ttft)}</td>
+                            <td className="r-al num">{formatTps(x.tps)}</td>
+                            <td className="r-al num">
+                              {x.ok ? formatUsd(x.cost) : '—'}
+                            </td>
+                            <td className="r-al">
+                              <span
+                                className={`status ${x.ok ? 'st-done' : 'st-fail'}`}
+                                style={{ justifyContent: 'flex-end' }}
+                              >
+                                <span className="d" />
+                                {x.ok ? '200' : '429'}
+                              </span>
+                            </td>
+                          </tr>
+                          {isOpen && (
+                            <tr className="detail">
+                              <td colSpan={10}>
+                                {x.ok ? (
+                                  <div className="req-detail">
+                                    <div className="card">
+                                      <div className="muted">缓存命中率</div>
+                                      <div style={{ fontSize: 16, marginTop: 2 }} className="num">
+                                        {hitPct}
+                                      </div>
+                                    </div>
+                                    <div className="card">
+                                      <div className="muted">总耗时</div>
+                                      <div style={{ fontSize: 16, marginTop: 2 }} className="num">
+                                        {formatSec(x.dur)}
+                                      </div>
+                                    </div>
+                                    <div className="card">
+                                      <div className="muted">费用拆分</div>
+                                      <div style={{ fontSize: 14, marginTop: 4 }}>
+                                        {costSplit}
+                                      </div>
+                                    </div>
+                                    <div className="card">
+                                      <div className="muted">请求 ID</div>
+                                      <div
+                                        style={{ fontSize: 15, marginTop: 2 }}
+                                        className="mono"
+                                      >
+                                        {x.id}
+                                      </div>
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <div
+                                    className="card row"
+                                    style={{ padding: '12px 14px', color: 'var(--danger)' }}
+                                  >
+                                    <Icon name="alert" size="sm" />
+                                    {x.err || '请求失败'}
+                                  </div>
+                                )}
+                                <div className="row" style={{ marginTop: 10 }}>
+                                  <button
+                                    type="button"
+                                    className="btn"
+                                    onClick={() =>
+                                      navigate(`#/sessions/${encodeURIComponent(x.session)}`)
+                                    }
+                                  >
+                                    <Icon name="sessions" size="sm" />
+                                    打开会话
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn ghost"
+                                    onClick={() => {
+                                      navigator.clipboard?.writeText(x.id).catch(() => {});
+                                      showToast(`已复制 ${x.id}`);
+                                    }}
+                                  >
+                                    <Icon name="copy" size="sm" />
+                                    复制请求 ID
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                        </React.Fragment>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </>
+    );
+  }
+
+  /* ---------------- Tab 2: Subscription Quota ---------------- */
+  if (activeTab === 'quota') {
+    const val = computeMonthValue(snapshot);
+    const maxTtft = Math.max(0.01, ...modelStatsRows.map((r) => r.ttft));
+    const maxTps = Math.max(1, ...modelStatsRows.map((r) => r.tps));
+    const hourly = snapshot.hourlyTokensK;
+    const hourlyMax = Math.max(35, ...hourly);
+    const hourlyTotal = hourly.reduce((a, b) => a + b, 0);
+    const currentHour = 12;
+
+    return (
+      <>
+        <MainHeader
+          showBack={canBack}
+          onBack={() => goBack()}
+          showMobileListToggle
+          onMobileListToggle={() => setMobileListOpen(!mobileListOpen)}
+          left={
+            <UsageSubTabs
+              active="quota"
+              showDevTab={showDevMetrics}
+              onSelect={navTab}
+            />
+          }
+          right={
+            <>
+              {!showDevMetrics && (
+                <button
+                  type="button"
+                  className="btn ghost"
+                  onClick={() => {
+                    void setDevMetricsVisible(true);
+                    navTab('dev');
+                  }}
+                >
+                  <Icon name="gauge" size="sm" />
+                  开发者指标
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn"
+                onClick={() => navigate('#/settings/account')}
+              >
+                <Icon name="settings" size="sm" />
+                管理订阅
+              </button>
+            </>
+          }
+        />
+
+        <div className="main-body scroll">
+          <div className="page" style={{ paddingTop: 0 }}>
+            <div className="grid c4">
+              <div className="card quota value-card" style={{ minHeight: 190 }}>
+                <span className="k">本月折合</span>
+                <span className="v num">{formatUsd(val.month)}</span>
+                <div className="row" style={{ marginTop: 'auto' }}>
+                  <span className="muted grow">订阅 {formatUsd(val.fee)} / 月</span>
+                  <span className="value-x num">{val.times.toFixed(1)} 倍</span>
+                </div>
+                <Meter
+                  progress={val.times > 0 ? Math.min(1, 1 / val.times) : 0}
+                  variant="accent"
+                />
+              </div>
+
+              {snapshot.quotas.map((q) => (
+                <div key={q.id} className="card quota" style={{ minHeight: 190 }}>
+                  <div className="top">
+                    <span style={{ fontWeight: 600 }} className="grow">
+                      {q.name}
+                    </span>
+                    <StatusBadge
+                      status={q.used > 0.6 ? 'wait' : 'done'}
+                      label={q.used > 0.6 ? '用得较快' : '充足'}
+                    />
+                  </div>
+                  <div className="row" style={{ alignItems: 'baseline' }}>
+                    <span className="pct num">{Math.round(q.used * 100)}%</span>
+                    <span className="muted">5 小时窗口</span>
+                  </div>
+                  <Meter
+                    progress={q.used}
+                    variant={q.used > 0.6 ? 'warn' : 'accent'}
+                  />
+                  <div className="row" style={{ marginTop: 6 }}>
+                    <span className="muted grow">本周</span>
+                    <span className="num">{Math.round(q.week * 100)}%</span>
+                  </div>
+                  <Meter progress={q.week} />
+                  <span className="muted" style={{ marginTop: 'auto' }}>
+                    {q.reset}
+                  </span>
+                </div>
+              ))}
+            </div>
+
+            {/* 各模型表现 */}
+            <div className="section">
+              <div className="section-head">
+                <span className="section-title">各模型表现</span>
+                <div className="grow" />
+                <SelectButton
+                  boxed
+                  label={RANGE_LABELS[range]}
+                  onClick={(e) => openRangeMenu(e.currentTarget)}
+                />
+              </div>
+              <div className="table-scroll">
+                <table className="table model-table">
+                  <thead>
+                    <tr>
+                      <th>模型</th>
+                      <th className="r-al">请求</th>
+                      <th>平均首字延迟</th>
+                      <th>平均输出速度</th>
+                      <th className="r-al">缓存命中</th>
+                      <th className="r-al">成功率</th>
+                      <th className="r-al">每次请求</th>
+                      <th className="r-al">折合</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {modelStatsRows.length === 0 ? (
+                      <tr>
+                        <td colSpan={8}>
+                          <div className="empty">暂无请求数据</div>
+                        </td>
+                      </tr>
+                    ) : (
+                      modelStatsRows.map((r) => (
+                        <tr
+                          key={r.model.id}
+                          onClick={() => {
+                            setModelFilter(r.model.id);
+                            navTab('log');
+                          }}
+                        >
+                          <td>
+                            <b style={{ fontWeight: 500 }}>{r.model.name}</b>
+                          </td>
+                          <td className="r-al num">{r.count.toLocaleString()}</td>
+                          <td>
+                            <span className="mcell">
+                              <span className="num">{formatSec(r.ttft)}</span>
+                              <span className="mbar">
+                                <i
+                                  style={{
+                                    width: `${Math.round((r.ttft / maxTtft) * 100)}%`,
+                                  }}
+                                />
+                              </span>
+                            </span>
+                          </td>
+                          <td>
+                            <span className="mcell">
+                              <span className="num">{formatTps(r.tps)}</span>
+                              <span className="mbar">
+                                <i
+                                  style={{
+                                    width: `${Math.round((r.tps / maxTps) * 100)}%`,
+                                  }}
+                                />
+                              </span>
+                            </span>
+                          </td>
+                          <td className="r-al num">{Math.round(r.hit * 100)}%</td>
+                          <td className="r-al num">{(r.okRate * 100).toFixed(1)}%</td>
+                          <td className="r-al num">{formatUsd(r.perReq)}</td>
+                          <td className="r-al num">{formatUsd(r.totalCost)}</td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {/* 每小时柱状图 */}
+            <div className="section">
+              <div className="section-head">
+                <span className="section-title">今天每小时的 Tokens</span>
+                <span className="muted num">合计 {hourlyTotal.toFixed(1)}K</span>
+              </div>
+              <div className="card" style={{ padding: '28px 20px 14px' }}>
+                <div className="chart">
+                  {[10, 20, 30].map((v) => (
+                    <div
+                      key={v}
+                      className="grid-l"
+                      style={{ bottom: 26 + (v / hourlyMax) * 154 }}
+                    >
+                      <span>{v}K</span>
+                    </div>
+                  ))}
+                  {hourly.map((v, h) => {
+                    const isFuture = h > currentHour && v === 0;
+                    const height = isFuture
+                      ? 2
+                      : Math.max(2, Math.round((v / hourlyMax) * 154));
+                    return (
+                      <div
+                        key={h}
+                        className={`bar ${isFuture ? 'dim' : ''}`}
+                        data-tip={`${String(h).padStart(2, '0')}:00 · ${isFuture ? '还没到' : `${v}K tokens`}`}
+                      >
+                        <i style={{ height }} />
+                      </div>
+                    );
+                  })}
+                  <div className="axis">
+                    <span>00:00</span>
+                    <span>06:00</span>
+                    <span>12:00</span>
+                    <span>18:00</span>
+                    <span>23:00</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* 额度提醒 */}
+            <div className="section">
+              <div className="section-head">
+                <span className="section-title">额度提醒</span>
+              </div>
+              <div className="rows">
+                <div className="r">
+                  <span className="lbl">用到 80% 时提醒我</span>
+                  <ToggleSwitch
+                    checked={snapshot.settings.quota.warn}
+                    ariaLabel="用到 80% 时提醒我"
+                    onChange={(next) =>
+                      void dispatchAction('settings.update', { quota: { warn: next } })
+                    }
+                  />
+                </div>
+                <div className="r">
+                  <span className="lbl">用完时暂停新任务，不自动换模型</span>
+                  <ToggleSwitch
+                    checked={snapshot.settings.quota.pause}
+                    ariaLabel="用完时暂停新任务"
+                    onChange={(next) =>
+                      void dispatchAction('settings.update', { quota: { pause: next } })
+                    }
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </>
+    );
+  }
+
+  /* ---------------- Tab 3: Developer Metrics (hidden by default) ---------------- */
+  if (!showDevMetrics) {
+    return (
+      <>
+        <MainHeader
+          showBack={canBack}
+          onBack={() => goBack()}
+          showMobileListToggle
+          onMobileListToggle={() => setMobileListOpen(!mobileListOpen)}
+          left={
+            <UsageSubTabs
+              active="dev"
+              showDevTab={false}
+              onSelect={navTab}
+            />
+          }
+        />
+        <div className="main-body">
+          <div className="empty" style={{ paddingTop: '18vh' }}>
+            <div className="serif" style={{ fontSize: 24 }}>
+              开发者指标已隐藏
+            </div>
+            <p>交接切换成本、缓存驱逐开销、约束遵循率与重复失败率只在排查时有用。</p>
+            <button
+              type="button"
+              className="btn primary"
+              onClick={() => void setDevMetricsVisible(true)}
+            >
+              显示开发者指标
+            </button>
+          </div>
+        </div>
+      </>
+    );
+  }
+
+  const sessMetrics = [
+    ['S-201 实现登录页 v4', 'Claude Opus', '91%', '34%', '0'],
+    ['S-198 订单列表前端', 'Gemini Pro', '72%', '21%', '1'],
+    ['S-204 排查 Android 推送', 'GPT-5 Codex', '64%', '18%', '0'],
+    ['主 Bot', 'Claude Opus', '88%', '15%', '—'],
+    ['S-190 首页骨架屏', 'Claude Sonnet', '57%', '12%', '1'],
+  ];
+
+  const handoffRows = [
+    { time: '10:05', label: 'Claude Opus → Gemini Pro', mode: '交接包', inject: '2.8K', diff: '−94%', taskId: 'T-140' },
+    { time: '昨天 16:20', label: 'Claude Sonnet → Claude Opus', mode: '交接包', inject: '3.1K', diff: '−91%', taskId: 'T-139' },
+    { time: '昨天 11:02', label: 'GPT-5 Codex → Claude Sonnet', mode: '全量重放', inject: '61.4K', diff: '—', taskId: 'T-139' },
+  ];
+
+  return (
+    <>
+      <MainHeader
+        showBack={canBack}
+        onBack={() => goBack()}
+        showMobileListToggle
+        onMobileListToggle={() => setMobileListOpen(!mobileListOpen)}
+        left={
+          <UsageSubTabs
+            active="dev"
+            showDevTab={true}
+            onSelect={navTab}
+          />
+        }
+        right={
+          <>
+            <button
+              type="button"
+              className="btn ghost"
+              onClick={() => {
+                void setDevMetricsVisible(false);
+                navTab('log');
+              }}
+            >
+              隐藏开发者指标
+            </button>
+            <SelectButton
+              boxed
+              label={RANGE_LABELS[range]}
+              onClick={(e) => openRangeMenu(e.currentTarget)}
+            />
+          </>
+        }
+      />
+
+      <div className="main-body scroll">
+        <div className="page" style={{ maxWidth: 'none', paddingTop: 0 }}>
+          <div className="grid c4">
+            <div className="card stat" style={{ minHeight: 96 }}>
+              <span className="k">单次交接成本</span>
+              <span className="v num">2.9K</span>
+              <span className="d">对比全量重放节省 92%</span>
+            </div>
+            <div className="card stat" style={{ minHeight: 96 }}>
+              <span className="k">缓存驱逐开销</span>
+              <span className="v num">+$0.18</span>
+              <span className="d">平均每次切换冷启动增量</span>
+            </div>
+            <div className="card stat" style={{ minHeight: 96 }}>
+              <span className="k">约束遵循率</span>
+              <span className="v num">97.4%</span>
+              <span className="d">交接后锁定决策未违背比例</span>
+            </div>
+            <div className="card stat" style={{ minHeight: 96 }}>
+              <span className="k">重复失败率</span>
+              <span className="v num">4.0%</span>
+              <span className="d">交接后踩到已记录失败尝试</span>
+            </div>
+          </div>
+
+          <div className="section">
+            <div className="section-head">
+              <span className="section-title">各会话缓存与交接</span>
+            </div>
+            <div className="table-scroll">
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>会话</th>
+                    <th>模型</th>
+                    <th className="r-al">缓存命中</th>
+                    <th className="r-al">额度占比</th>
+                    <th className="r-al">交接次数</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {sessMetrics.map((row) => (
+                    <tr key={row[0]}>
+                      <td>{row[0]}</td>
+                      <td>{row[1]}</td>
+                      <td className="r-al num">{row[2]}</td>
+                      <td className="r-al num">{row[3]}</td>
+                      <td className="r-al num">{row[4]}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div className="section">
+            <div className="section-head">
+              <span className="section-title">模型交接记录</span>
+            </div>
+            <div className="table-scroll">
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>时间</th>
+                    <th>交接</th>
+                    <th>方式</th>
+                    <th className="r-al">注入</th>
+                    <th className="r-al">比全量重放</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {handoffRows.map((row) => (
+                    <tr
+                      key={`${row.time}-${row.label}`}
+                      onClick={() => openModal('handoff', { id: row.taskId })}
+                    >
+                      <td className="muted">{row.time}</td>
+                      <td>{row.label}</td>
+                      <td>{row.mode}</td>
+                      <td className="r-al num">{row.inject}</td>
+                      <td className="r-al num">{row.diff}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </>
+  );
+};

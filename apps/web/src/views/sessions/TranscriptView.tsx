@@ -1,0 +1,423 @@
+import React from 'react';
+import type {
+  DiffLine,
+  Session,
+  SessionViewMode,
+  TranscriptItem,
+  WorkspaceSnapshot,
+} from '@dynamic/protocol';
+import { Icon } from '../../components/Icons';
+import { useApp } from '../../store/AppContext';
+import { AskCardView } from '../chat/AskCardView';
+import { getAskById, useChatUiState } from '../chat/chatHelpers';
+import {
+  groupTranscriptIntoRounds,
+  summarizeWorkSteps,
+  useSessionUiState,
+} from './sessionHelpers';
+
+const DiffBlock: React.FC<{
+  title: string;
+  meta?: string;
+  lines: DiffLine[];
+}> = ({ title, meta, lines }) => (
+  <div className="diff">
+    <div className="diff-head">
+      <Icon name="fileCode" size="xs" />
+      <span className="grow ellipsis">{title}</span>
+      {meta && <span className="muted">{meta}</span>}
+    </div>
+    {lines.map((line, i) => (
+      <div
+        key={i}
+        className={`diff-line ${line.kind === 'add' ? 'add' : line.kind === 'del' ? 'del' : ''}`}
+      >
+        <span className="ln">{line.line}</span>
+        <span className="sg">
+          {line.kind === 'add' ? '+' : line.kind === 'del' ? '−' : ' '}
+        </span>
+        <span>{line.code}</span>
+      </div>
+    ))}
+  </div>
+);
+
+interface TranscriptItemNodeProps {
+  item: TranscriptItem;
+  index: number;
+  sessionId: string;
+  mode: SessionViewMode;
+  paused: boolean;
+  snapshot: WorkspaceSnapshot;
+}
+
+const TranscriptItemNode: React.FC<TranscriptItemNodeProps> = ({
+  item,
+  index,
+  sessionId,
+  mode,
+  paused,
+  snapshot,
+}) => {
+  const { openKeys, toggleOpenKey, openModal } = useApp();
+  const chatUi = useChatUiState();
+  const sessUi = useSessionUiState();
+  const key = `tr-${sessionId}-${mode}-${sessUi.viewEpoch}-${index}`;
+
+  switch (item.k) {
+    case 'assistant':
+      return <div className="tr-text">{item.text}</div>;
+
+    case 'ask': {
+      const ask = getAskById(item.askId, snapshot);
+      if (!ask) return null;
+      return (
+        <div
+          id={`anchor-${ask.id}`}
+          className={`ask-anchor ${chatUi.locatedId === ask.id ? 'located' : ''}`}
+        >
+          <AskCardView ask={ask} snapshot={snapshot} where="session" />
+        </div>
+      );
+    }
+
+    case 'handoff':
+      return (
+        <div className="tr-switch">
+          <Icon name="refresh" size="xs" />
+          <span>{item.text}</span>
+          {item.packetId && (
+            <button
+              type="button"
+              className="text-btn"
+              onClick={() => openModal('handoff', { id: item.packetId })}
+            >
+              查看交接包
+            </button>
+          )}
+        </div>
+      );
+
+    case 'think': {
+      const defaultOpen = mode === 'full';
+      const isOpen = openKeys[key] ?? defaultOpen;
+      return (
+        <div className={`tr-think ${isOpen ? 'open' : ''}`}>
+          <button
+            type="button"
+            className="tr-think-head"
+            onClick={() => toggleOpenKey(key, defaultOpen)}
+          >
+            <Icon name="sparkles" size="xs" />
+            <span>思考了 {item.secs} 秒</span>
+            <Icon name={isOpen ? 'up' : 'down'} size="xs" />
+          </button>
+          <div className="tr-think-body">{item.text}</div>
+        </div>
+      );
+    }
+
+    case 'plan':
+      return (
+        <div className="tr-plan">
+          <div className="tr-plan-head">
+            <Icon name="list" size="xs" />
+            更新计划
+          </div>
+          {item.items.map((step, idx) => (
+            <div key={idx} className={`plan-item ${step.status}`}>
+              <span className="pi">
+                {step.status === 'done' ? (
+                  <Icon name="check" size="xs" />
+                ) : step.status === 'run' ? (
+                  <span className="plan-run" />
+                ) : (
+                  <span className="plan-todo" />
+                )}
+              </span>
+              {step.text}
+            </div>
+          ))}
+        </div>
+      );
+
+    case 'tool': {
+      const hasBody = Boolean(item.out || (item.diff && item.diff.length > 0));
+      const defaultOpen =
+        mode === 'full' ? hasBody : Boolean(item.diff && item.diff.length > 0);
+      const isOpen = openKeys[key] ?? defaultOpen;
+      const isRunning = Boolean(item.running && !paused);
+
+      return (
+        <div className="tr-tool">
+          <button
+            type="button"
+            className="tr-tool-head"
+            onClick={() => {
+              if (hasBody) toggleOpenKey(key, defaultOpen);
+            }}
+          >
+            <span
+              className={`bullet ${isRunning ? 'run' : ''}`}
+              style={
+                item.running && paused ? { background: 'var(--text-400)' } : undefined
+              }
+            />
+            <span className="verb">{item.verb}</span>
+            <span className="grow ellipsis">{item.arg}</span>
+            {isRunning ? (
+              <>
+                <span className="spinner" />
+                <span className="muted">运行中</span>
+              </>
+            ) : item.meta ? (
+              <span className="muted">{item.meta}</span>
+            ) : null}
+            {hasBody && <Icon name={isOpen ? 'up' : 'down'} size="xs" />}
+          </button>
+
+          {isOpen && item.diff && item.diff.length > 0 && (
+            <div className="tr-tool-out">
+              <DiffBlock title={item.arg} meta={item.meta} lines={item.diff} />
+            </div>
+          )}
+
+          {isOpen && (!item.diff || item.diff.length === 0) && item.out && (
+            <div className="tr-tool-out">
+              <div className="code">{item.out}</div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    case 'diff':
+      return <DiffBlock title={item.file} meta={item.meta} lines={item.lines} />;
+
+    case 'cmd': {
+      const hasOut = Boolean(item.out);
+      const defaultOpen = mode === 'full' && hasOut;
+      const isOpen = openKeys[key] ?? defaultOpen;
+      const isRunning = Boolean(item.running && !paused);
+      const exitMeta =
+        typeof item.exitCode === 'number'
+          ? item.exitCode === 0
+            ? 'exit 0'
+            : `exit ${item.exitCode}`
+          : undefined;
+
+      return (
+        <div className="tr-tool">
+          <button
+            type="button"
+            className="tr-tool-head"
+            onClick={() => {
+              if (hasOut) toggleOpenKey(key, defaultOpen);
+            }}
+          >
+            <span
+              className={`bullet ${isRunning ? 'run' : ''}`}
+              style={
+                typeof item.exitCode === 'number' && item.exitCode !== 0
+                  ? { background: 'var(--danger)' }
+                  : item.running && paused
+                    ? { background: 'var(--text-400)' }
+                    : undefined
+              }
+            />
+            <span className="verb">Cmd</span>
+            <span className="grow ellipsis">{item.command}</span>
+            {isRunning ? (
+              <>
+                <span className="spinner" />
+                <span className="muted">运行中</span>
+              </>
+            ) : exitMeta ? (
+              <span className="muted">{exitMeta}</span>
+            ) : null}
+            {hasOut && <Icon name={isOpen ? 'up' : 'down'} size="xs" />}
+          </button>
+          {isOpen && item.out && (
+            <div className="tr-tool-out">
+              <div className="code">{item.out}</div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    default:
+      return null;
+  }
+};
+
+export interface TranscriptViewProps {
+  session: Session;
+  items: TranscriptItem[];
+  mode: SessionViewMode;
+  paused: boolean;
+  typing: boolean;
+  snapshot: WorkspaceSnapshot;
+}
+
+/**
+ * Renders the session transcript grouped turn-by-turn:
+ * User input → optional Handoff brief → folded/expanded work process → final assistant reply & ask cards.
+ */
+export const TranscriptView: React.FC<TranscriptViewProps> = ({
+  session,
+  items,
+  mode,
+  paused,
+  typing,
+  snapshot,
+}) => {
+  const { openKeys, toggleOpenKey } = useApp();
+  const chatUi = useChatUiState();
+  const sessUi = useSessionUiState();
+  const rounds = groupTranscriptIntoRounds(items, session);
+
+  return (
+    <div className="transcript">
+      {rounds.map((round) => {
+        const briefKey = `brief-${session.id}-${mode}-${sessUi.viewEpoch}-${round.roundIndex}`;
+        const briefDefaultOpen = mode === 'full';
+        const briefOpen = openKeys[briefKey] ?? briefDefaultOpen;
+        const briefData =
+          round.briefEntry && round.briefEntry.item.k === 'brief'
+            ? snapshot.dispatchBriefs[round.briefEntry.item.task]
+            : undefined;
+
+        const procKey = `proc-${session.id}-${mode}-${sessUi.viewEpoch}-${round.roundIndex}`;
+        const procDefaultOpen = mode === 'full' || (mode === 'auto' && round.isLiveRunning);
+        const procOpen = openKeys[procKey] ?? procDefaultOpen;
+        const summary = summarizeWorkSteps(round.workSteps, round.isLiveRunning);
+
+        return (
+          <React.Fragment key={round.roundIndex}>
+            {/* User input */}
+            {round.userEntry && round.userEntry.item.k === 'user' && (
+              <>
+                {round.userEntry.item.via && (
+                  <div className="tr-via">
+                    <Icon name="fork" size="xs" />
+                    主 Bot 转来你的原话
+                  </div>
+                )}
+                <div
+                  className="tr-user"
+                  data-u={round.userOrdinal ?? 0}
+                  id={`u-${session.id}-${round.userOrdinal ?? 0}`}
+                >
+                  {round.userEntry.item.text}
+                </div>
+              </>
+            )}
+
+            {/* Main Bot handoff brief */}
+            {briefData && (
+              <div
+                id="anchor-brief"
+                className={`tr-brief ask-anchor ${chatUi.locatedId === 'brief' ? 'located' : ''} ${
+                  briefOpen ? '' : 'folded'
+                }`}
+              >
+                <button
+                  type="button"
+                  className="tr-brief-head"
+                  onClick={() => toggleOpenKey(briefKey, briefDefaultOpen)}
+                >
+                  <Icon name="bot" size="xs" />
+                  主 Bot 的交接摘要
+                  {briefData.reason && (
+                    <span className="muted"> · {briefData.reason}</span>
+                  )}
+                  <span className="grow" />
+                  <Icon name={briefOpen ? 'up' : 'down'} size="xs" />
+                </button>
+                {briefOpen && (
+                  <ul>
+                    {briefData.summary.map((line, i) => (
+                      <li key={i}>{line}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+
+            {/* Folded/expanded work process */}
+            {round.workSteps.length > 0 && (
+              <div className={`tr-proc ${procOpen ? 'open' : ''}`}>
+                <button
+                  type="button"
+                  className="tr-proc-head"
+                  onClick={() => toggleOpenKey(procKey, procDefaultOpen)}
+                >
+                  {round.isLiveRunning && !paused ? (
+                    <>
+                      <span className="spinner" />
+                      <span className="tr-proc-t">
+                        正在工作{summary.activeLabel ? ` · ${summary.activeLabel}` : ''}
+                      </span>
+                      <span className="muted">{summary.parts.join(' · ')}</span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="tr-proc-ic">
+                        <Icon name="layers" size="xs" />
+                      </span>
+                      <span className="tr-proc-t">工作过程</span>
+                      <span className="muted">
+                        {summary.parts.join(' · ') || '无'}
+                      </span>
+                    </>
+                  )}
+                  <span className="grow" />
+                  <Icon name={procOpen ? 'up' : 'down'} size="xs" />
+                </button>
+
+                {procOpen && (
+                  <div className="tr-proc-body">
+                    {round.workSteps.map(({ item, index }) => (
+                      <TranscriptItemNode
+                        key={item.id}
+                        item={item}
+                        index={index}
+                        sessionId={session.id}
+                        mode={mode}
+                        paused={paused}
+                        snapshot={snapshot}
+                      />
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Outputs (final reply & ask cards — NEVER folded) */}
+            {round.outputs.map(({ item, index }) => (
+              <TranscriptItemNode
+                key={item.id}
+                item={item}
+                index={index}
+                sessionId={session.id}
+                mode={mode}
+                paused={paused}
+                snapshot={snapshot}
+              />
+            ))}
+          </React.Fragment>
+        );
+      })}
+
+      {typing && (
+        <div className="tr-think">
+          <div className="tr-think-head live">
+            <span className="spinner" />
+            <span>正在思考</span>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

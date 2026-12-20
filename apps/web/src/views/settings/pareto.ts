@@ -1,0 +1,296 @@
+import type {
+  ModelBenchmark,
+  ModelDefinition,
+  ModelPrice,
+  RoutingRule,
+  WorkspaceSnapshot,
+} from '@dynamic/protocol';
+import type { RankModelData, RankModelEntry } from '../../types/view-context';
+
+export const BENCH_SHORT: Record<string, string> = {
+  swe: 'SWE-bench',
+  tb: 'Terminal-Bench',
+  lcb: 'LiveCodeBench',
+  webdev: 'WebDev Arena',
+  mmmu: 'MMMU',
+  screenspot: 'ScreenSpot',
+  gpqa: 'GPQA',
+  hle: 'HLE',
+  tau: 'τ²-bench',
+  osworld: 'OSWorld',
+  browse: 'BrowseComp',
+  mrcr: 'MRCR',
+  simpleqa: 'SimpleQA',
+};
+
+export interface ExtendedRankEntry extends RankModelEntry {
+  dominatedByName?: string;
+}
+
+export interface ExtendedRankData extends RankModelData {
+  rows: ExtendedRankEntry[];
+  cap: ExtendedRankEntry[];
+  par: ExtendedRankEntry[];
+  best: ExtendedRankEntry;
+  pick: ExtendedRankEntry;
+}
+
+/**
+ * Normalize a single benchmark score to % of the #1 model.
+ * Missing scores return null and are never guessed.
+ * For Elo benchmarks, uses expected win-rate scaling against the leader (leader = 100).
+ */
+export function normScore(bench: ModelBenchmark | undefined, modelId: string): number | null {
+  if (!bench) return null;
+  const v = bench.scores[modelId];
+  if (typeof v !== 'number' || Number.isNaN(v)) return null;
+  const vals = Object.values(bench.scores).filter((n) => typeof n === 'number' && !Number.isNaN(n));
+  if (vals.length === 0) return null;
+  const max = Math.max(...vals);
+  if (max <= 0) return null;
+  if (bench.unit === 'Elo') {
+    return 200 / (1 + Math.pow(10, (max - v) / 400));
+  }
+  return (v / max) * 100;
+}
+
+/**
+ * Weighted composite score over benchmarks where the model has a recorded score.
+ * Missing benchmarks are omitted from both numerator and denominator.
+ */
+export function compositeScore(
+  weights: Record<string, number>,
+  benchmarks: Record<string, ModelBenchmark>,
+  modelId: string,
+): number {
+  let sum = 0;
+  let totalW = 0;
+  for (const [benchId, weight] of Object.entries(weights)) {
+    if (!weight || weight <= 0) continue;
+    const ns = normScore(benchmarks[benchId], modelId);
+    if (ns === null) continue;
+    sum += weight * ns;
+    totalW += weight;
+  }
+  return totalW > 0 ? sum / totalW : 0;
+}
+
+/**
+ * Estimated per-task USD cost given typical [inputK, outputK] tokens and optional cachedK tokens.
+ * When cachedK === 0, matches Prototype: (inputK * inputPerM + outputK * outputPerM) / 1000.
+ */
+export function estimateTaskCost(
+  typicalTokensK: [number, number],
+  modelPrices: Record<string, ModelPrice>,
+  modelId: string,
+  cachedK = 0,
+): number {
+  const [inputK, outputK] = typicalTokensK;
+  const p = modelPrices[modelId];
+  if (!p) return 0;
+  const clampedCached = Math.max(0, Math.min(inputK, cachedK));
+  const uncachedIn = Math.max(0, inputK - clampedCached);
+  return (uncachedIn * p.inputPerM + clampedCached * p.cacheReadPerM + outputK * p.outputPerM) / 1000;
+}
+
+function dominates(b: { score: number; cost: number }, a: { score: number; cost: number }): boolean {
+  return (
+    b.score >= a.score &&
+    b.cost <= a.cost &&
+    (b.score > a.score || b.cost < a.cost)
+  );
+}
+
+/**
+ * Pure deterministic calculation of capability ranking, Pareto frontier layers,
+ * dominance relationships, and recommended model pick for a routing rule.
+ */
+export function computeRouteRank(
+  rule: RoutingRule,
+  snapshot: Pick<WorkspaceSnapshot, 'models' | 'benchmarks' | 'modelPrices'>,
+  cachedK = 0,
+): ExtendedRankData {
+  const models: ModelDefinition[] = snapshot.models;
+  const rows: ExtendedRankEntry[] = models.map((m) => ({
+    modelId: m.id,
+    modelName: m.name,
+    score: compositeScore(rule.weights, snapshot.benchmarks, m.id),
+    cost: estimateTaskCost(rule.typicalTokensK, snapshot.modelPrices, m.id, cachedK),
+    layer: 1,
+  }));
+
+  // Compute Pareto frontier layers iteratively
+  let remaining = rows.slice();
+  let layer = 1;
+  while (remaining.length > 0) {
+    const frontier = remaining.filter(
+      (a) => !remaining.some((b) => b !== a && dominates(b, a)),
+    );
+    for (const entry of frontier) {
+      entry.layer = layer;
+    }
+    remaining = remaining.filter((entry) => !frontier.includes(entry));
+    layer += 1;
+  }
+
+  // Record cheapest dominating model for each dominated model
+  for (const r of rows) {
+    const dominators = rows
+      .filter((b) => b !== r && dominates(b, r))
+      .sort((x, y) => x.cost - y.cost || y.score - x.score);
+    if (dominators.length > 0) {
+      r.dominatedBy = dominators[0].modelId;
+      r.dominatedByName = dominators[0].modelName;
+    }
+  }
+
+  const cap = rows.slice().sort((x, y) => y.score - x.score || x.cost - y.cost);
+  const par = rows
+    .slice()
+    .sort((x, y) => x.layer - y.layer || y.score - x.score || x.cost - y.cost);
+
+  const fallback: ExtendedRankEntry = {
+    modelId: 'opus',
+    modelName: 'Claude Opus',
+    score: 0,
+    cost: 0,
+    layer: 1,
+  };
+  const best = cap[0] ?? fallback;
+
+  let pick = best;
+  if (rule.strategy === 'balanced') {
+    const floor = best.score * (1 - rule.tolerancePct / 100);
+    const eligible = rows
+      .filter((r) => r.layer === 1 && r.score >= floor)
+      .sort((x, y) => x.cost - y.cost || y.score - x.score);
+    if (eligible.length > 0) {
+      pick = eligible[0];
+    }
+  }
+
+  return { rows, cap, par, best, pick };
+}
+
+export function routeWhy(rule: RoutingRule, rank: ExtendedRankData): string {
+  const p = rank.pick;
+  if (p.modelId === rank.best.modelId || rank.best.score <= 0) {
+    return `综合分第 1 · ${p.score.toFixed(1)}`;
+  }
+  const dropPct = Math.round((1 - p.score / rank.best.score) * 100);
+  const ratio = p.cost > 0 ? Math.max(1, Math.round(rank.best.cost / p.cost)) : 1;
+  return `比最强低 ${dropPct}% · 每次便宜 ${ratio} 倍`;
+}
+
+export function resolveRouteModel(
+  rule: RoutingRule,
+  snapshot: Pick<WorkspaceSnapshot, 'models' | 'benchmarks' | 'modelPrices'>,
+  cachedK = 0,
+): { modelId: string; modelName: string; isManual: boolean; why: string; rank: ExtendedRankData } {
+  const rank = computeRouteRank(rule, snapshot, cachedK);
+  if (rule.manualModel && rule.manualModel !== 'auto') {
+    const name = snapshot.models.find((m) => m.id === rule.manualModel)?.name ?? rule.manualModel;
+    return {
+      modelId: rule.manualModel,
+      modelName: name,
+      isManual: true,
+      why: '你在设置里指定的',
+      rank,
+    };
+  }
+  return {
+    modelId: rank.pick.modelId,
+    modelName: rank.pick.modelName,
+    isManual: false,
+    why: routeWhy(rule, rank),
+    rank,
+  };
+}
+
+/**
+ * Rebalance benchmark weights so they always sum to 100.
+ * Setting nextWeight = 0 removes the benchmark (as long as at least 1 remains).
+ */
+export function rebalanceWeights(
+  current: Record<string, number>,
+  benchId: string,
+  nextWeight: number,
+): Record<string, number> {
+  const w: Record<string, number> = { ...current };
+  const clamped = Math.max(0, Math.min(100, Math.round(nextWeight)));
+  const others = Object.keys(w).filter((k) => k !== benchId);
+
+  if (clamped === 0) {
+    if (others.length === 0) return w;
+    delete w[benchId];
+  } else {
+    w[benchId] = clamped;
+  }
+
+  const remainingTotal = 100 - (clamped === 0 ? 0 : clamped);
+  if (others.length === 0) {
+    w[benchId] = 100;
+    return w;
+  }
+
+  const othersSum = others.reduce((acc, k) => acc + (w[k] ?? 0), 0);
+  for (const k of others) {
+    w[k] = othersSum > 0
+      ? Math.round((w[k] / othersSum) * remainingTotal)
+      : Math.round(remainingTotal / others.length);
+  }
+
+  const sum = Object.values(w).reduce((acc, v) => acc + v, 0);
+  const fixKey = others[0] ?? benchId;
+  if (w[fixKey] !== undefined) {
+    w[fixKey] = Math.max(0, w[fixKey] + (100 - sum));
+  }
+  return w;
+}
+
+export function benchRankOrder(bench: ModelBenchmark): string[] {
+  return Object.entries(bench.scores)
+    .filter(([, v]) => typeof v === 'number' && !Number.isNaN(v))
+    .sort((x, y) => y[1] - x[1])
+    .map(([m]) => m);
+}
+
+export function formatScore(bench: ModelBenchmark | undefined, value: number | undefined): string {
+  if (value === undefined || Number.isNaN(value) || !bench) return '';
+  return bench.unit === 'Elo' ? String(Math.round(value)) : value.toFixed(1);
+}
+
+export function formatCost(c: number): string {
+  if (c >= 10) return '$' + c.toFixed(0);
+  return '$' + c.toFixed(2);
+}
+
+export function formatTokensK(k: number): string {
+  if (k <= 0) return '0';
+  if (k >= 1000) {
+    const m = k / 1000;
+    return `${Number.isInteger(m) ? m : m.toFixed(1)}M`;
+  }
+  return `${k}K`;
+}
+
+export function formatUsd(n: number): string {
+  if (n >= 1000) return '$' + Math.round(n).toLocaleString('en-US');
+  if (n >= 100) return '$' + n.toFixed(0);
+  if (n >= 1) return '$' + n.toFixed(2);
+  return '$' + n.toFixed(3);
+}
+
+export function formatSec(n: number): string {
+  return n > 0 ? `${n.toFixed(2)}s` : '—';
+}
+
+export function formatTps(n: number): string {
+  return n > 0 ? `${Math.round(n)} tok/s` : '—';
+}
+
+export function formatKCount(n: number): string {
+  if (!n || n <= 0) return '—';
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}K`;
+  return String(Math.round(n));
+}

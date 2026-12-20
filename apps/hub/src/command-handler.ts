@@ -1,0 +1,2845 @@
+import crypto from 'node:crypto';
+import type { DefaultIntegrationsGateway } from '@dynamic/integrations';
+import { evaluateMergeGate } from '@dynamic/integrations';
+import type { KernelHost } from '@dynamic/kernel';
+import {
+  buildHandoffPacket,
+  detectAllClis,
+  refreshBenchmarks,
+  resolveProviderForModel,
+  type ModelGatewayRegistry,
+} from '@dynamic/model-gateway';
+import {
+  DEFAULT_ORCHESTRATION_GUIDE,
+  type CanonicalEvent,
+  type CliProviderKind,
+  type CliStreamChunk,
+  type EventActor,
+  type IssuePriority,
+  type IssueStatus,
+  type ProtoNode,
+  type ProtoPage,
+  type ScheduleItem,
+  type TranscriptItem,
+  type TriageItem,
+  type WorkerJob,
+  type WorkspaceSnapshot,
+} from '@dynamic/protocol';
+import {
+  createStageHandoff,
+  parseNaturalSchedule,
+  PolicyGate,
+  projectWorkerStream,
+  resolveChannelContext,
+  rewriteRoutingRuleFromGuide,
+  selectModelForTask,
+  selectWorkerDevice,
+  type RouterBotV1Engine,
+} from '@dynamic/router-bot-v1';
+import type { WorkerHub } from './worker-hub.js';
+
+export interface CommandRequest {
+  type: string;
+  payload?: Record<string, unknown>;
+  actor?: EventActor;
+}
+
+export interface CommandResponse<T = unknown> {
+  ok: boolean;
+  snapshot: WorkspaceSnapshot;
+  events: CanonicalEvent[];
+  toast?: string;
+  message?: string;
+  data?: T;
+  error?: string;
+}
+
+export interface CommandHandlerOptions {
+  kernel: KernelHost;
+  workerHub: WorkerHub;
+  gatewayRegistry: ModelGatewayRegistry;
+  integrationsGateway: DefaultIntegrationsGateway;
+  routerBot: RouterBotV1Engine;
+}
+
+const DEFAULT_USER_ACTOR: EventActor = {
+  kind: 'user',
+  id: 'user-local',
+  name: '你',
+};
+
+const SYSTEM_ACTOR: EventActor = {
+  kind: 'system',
+  id: 'hub-command',
+  name: 'Dynamic Hub',
+};
+
+function shortNow(): string {
+  const now = new Date();
+  return `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+}
+
+function isSandboxEnabled(settings: unknown): boolean {
+  if (!settings || typeof settings !== 'object') return false;
+  const sb = (settings as { sandbox?: { enabled?: unknown } }).sandbox;
+  return sb?.enabled === true;
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+function asOptionalString(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+function asNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function asBoolean(value: unknown): boolean | undefined {
+  return typeof value === 'boolean' ? value : undefined;
+}
+
+function asStringArray(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value.filter((item): item is string => typeof item === 'string');
+}
+
+function slugId(prefix: string): string {
+  return `${prefix}-${crypto.randomBytes(3).toString('hex')}`;
+}
+
+function bumpVersionString(ver: string): string {
+  const match = /^v(\d+)$/i.exec(ver.trim());
+  if (match) {
+    return `v${Number.parseInt(match[1], 10) + 1}`;
+  }
+  return `${ver}.1`;
+}
+
+function extractChunksFromWorkerData(data: unknown): CliStreamChunk[] {
+  if (!data || typeof data !== 'object') return [];
+  const rec = data as Record<string, unknown>;
+  if (Array.isArray(rec.chunks)) {
+    return rec.chunks as CliStreamChunk[];
+  }
+  if (typeof rec.text === 'string' && rec.text.trim()) {
+    return [{ kind: 'text', text: rec.text }];
+  }
+  return [];
+}
+
+function synthesizeDiffFromReview(
+  review: WorkspaceSnapshot['reviews'][string] | undefined,
+  pr: number,
+): string {
+  if (!review) {
+    return `diff --git a/pr-${pr}.ts b/pr-${pr}.ts\n--- a/pr-${pr}.ts\n+++ b/pr-${pr}.ts\n@@ -1,1 +1,2 @@\n+// Re-review PR #${pr}\n`;
+  }
+
+  const parts: string[] = [];
+  const seenFiles = new Set<string>();
+
+  for (const f of review.findings) {
+    seenFiles.add(f.file);
+    parts.push(`diff --git a/${f.file} b/${f.file}`);
+    parts.push(`--- a/${f.file}`);
+    parts.push(`+++ b/${f.file}`);
+    parts.push(`@@ -${Math.max(1, f.line - 1)},3 +${Math.max(1, f.line)},${Math.max(1, f.code.length)} @@`);
+    if (f.code.length > 0) {
+      for (const line of f.code) {
+        parts.push(`${line.sign}${line.code}`);
+      }
+    } else {
+      parts.push(`+// ${f.title}`);
+    }
+  }
+
+  for (const file of review.files) {
+    if (seenFiles.has(file.path)) continue;
+    parts.push(`diff --git a/${file.path} b/${file.path}`);
+    parts.push(`--- a/${file.path}`);
+    parts.push(`+++ b/${file.path}`);
+    parts.push(`@@ -1,1 +1,2 @@`);
+    parts.push(`+// Updated ${file.path} (+${file.add} -${file.del})`);
+  }
+
+  if (parts.length === 0) {
+    return `diff --git a/pr-${pr}.ts b/pr-${pr}.ts\n--- a/pr-${pr}.ts\n+++ b/pr-${pr}.ts\n@@ -1,1 +1,2 @@\n+// Clean diff for PR #${pr}\n`;
+  }
+
+  return `${parts.join('\n')}\n`;
+}
+
+function buildStructuredTriageDraft(
+  raw: string,
+  snapshot: WorkspaceSnapshot,
+): { draft: TriageItem['draft']; dup?: string } {
+  const text = raw.trim();
+  const lower = text.toLowerCase();
+
+  let project = snapshot.projects[0]?.id ?? 'default';
+  for (const proj of snapshot.projects) {
+    if (
+      text.includes(proj.name) ||
+      lower.includes(proj.id.toLowerCase()) ||
+      (proj.repo && lower.includes(proj.repo.toLowerCase()))
+    ) {
+      project = proj.id;
+      break;
+    }
+  }
+
+  let pri: IssuePriority = 3;
+  if (/紧急|立刻|马上|p0|p1|崩溃|阻塞|线上故障|urgent|critical/i.test(text)) {
+    pri = 1;
+  } else if (/尽快|重要|优先|bug|报错|修复|失败|高优/i.test(text)) {
+    pri = 2;
+  } else if (/以后|有空|低优|backlog|优化建议/i.test(text)) {
+    pri = 4;
+  }
+
+  const labels: string[] = [];
+  if (/bug|报错|修复|异常|崩溃|失败|500|404/i.test(text)) labels.push('bug');
+  if (/原型|界面|样式|设计|按钮|弹窗|layout|ui|ux/i.test(text)) labels.push('design');
+  if (/性能|卡顿|慢|缓存|内存|延迟|perf/i.test(text)) labels.push('perf');
+  if (/前端|页面|组件|react|css|ios|android|web/i.test(text)) labels.push('fe');
+  if (/后端|接口|数据库|sql|api|redis|鉴权|服务/i.test(text)) labels.push('be');
+  if (labels.length === 0) labels.push('feat');
+
+  const firstSentence = text.split(/[。！？\n]/)[0]?.trim() || text;
+  const title = firstSentence.length > 36 ? `${firstSentence.slice(0, 36)}…` : firstSentence;
+
+  const subs = [
+    '确认需求边界与验收标准',
+    labels.includes('bug') ? '复现问题并定位根因' : '完成核心实现并补充测试',
+    '提交改动并验证回归无副作用',
+  ];
+
+  // Duplicate detection by normalized substring / keyword overlap against open issues
+  let dup: string | undefined;
+  const tokens = Array.from(
+    new Set(
+      text
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+        .split(/\s+/)
+        .filter((t) => t.length >= 2),
+    ),
+  );
+  for (const issue of snapshot.issues) {
+    if (issue.status === 'done' || issue.status === 'canceled') continue;
+    const issueLower = `${issue.title} ${issue.desc ?? ''}`.toLowerCase();
+    if (title.length >= 4 && issueLower.includes(title.toLowerCase().slice(0, 8))) {
+      dup = issue.id;
+      break;
+    }
+    if (tokens.length >= 2) {
+      const overlap = tokens.filter((t) => issueLower.includes(t)).length;
+      if (overlap >= Math.max(2, Math.ceil(tokens.length * 0.6))) {
+        dup = issue.id;
+        break;
+      }
+    }
+  }
+
+  return {
+    draft: {
+      title,
+      project,
+      pri,
+      labels,
+      desc: text,
+      subs,
+    },
+    dup,
+  };
+}
+
+/**
+ * Unified Command Dispatcher for `/api/commands` covering every UI action from
+ * `web-shell`, `web-chat`, `web-work`, and `web-settings`.
+ */
+export class CommandHandler {
+  private readonly kernel: KernelHost;
+  private readonly workerHub: WorkerHub;
+  private readonly gatewayRegistry: ModelGatewayRegistry;
+  private readonly integrationsGateway: DefaultIntegrationsGateway;
+  private readonly routerBot: RouterBotV1Engine;
+
+  constructor(options: CommandHandlerOptions) {
+    this.kernel = options.kernel;
+    this.workerHub = options.workerHub;
+    this.gatewayRegistry = options.gatewayRegistry;
+    this.integrationsGateway = options.integrationsGateway;
+    this.routerBot = options.routerBot;
+  }
+
+  async execute(request: CommandRequest): Promise<CommandResponse> {
+    const type = request.type?.trim();
+    if (!type) {
+      return {
+        ok: false,
+        snapshot: this.kernel.getSnapshot(),
+        events: [],
+        error: 'Command type is required',
+      };
+    }
+
+    const payload = asRecord(request.payload);
+    const actor = request.actor ?? DEFAULT_USER_ACTOR;
+    const emitted: CanonicalEvent[] = [];
+    const unsubscribe = this.kernel.eventBus.onEvent((ev) => {
+      emitted.push(ev);
+    });
+
+    try {
+      const outcome = await this.dispatch(type, payload, actor);
+      const snapshot = this.kernel.getSnapshot();
+      return {
+        ok: outcome.ok,
+        snapshot,
+        events: emitted,
+        ...(outcome.toast !== undefined ? { toast: outcome.toast } : {}),
+        ...(outcome.message !== undefined
+          ? { message: outcome.message }
+          : outcome.toast !== undefined
+            ? { message: outcome.toast }
+            : {}),
+        ...(outcome.data !== undefined ? { data: outcome.data } : {}),
+        ...(outcome.error !== undefined ? { error: outcome.error } : {}),
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        snapshot: this.kernel.getSnapshot(),
+        events: emitted,
+        error: msg,
+        toast: msg,
+      };
+    } finally {
+      unsubscribe();
+    }
+  }
+
+  private async dispatch(
+    type: string,
+    payload: Record<string, unknown>,
+    actor: EventActor,
+  ): Promise<{
+    ok: boolean;
+    toast?: string;
+    message?: string;
+    data?: unknown;
+    error?: string;
+  }> {
+    switch (type) {
+      /* ====================================================================
+       * 1. Chat / Channels / Projects / Bot
+       * ================================================================== */
+      case 'chat.send': {
+        const channelId = asString(payload.channelId) ?? 'main';
+        const text = asString(payload.text)?.trim();
+        if (!text) return { ok: false, error: '消息内容不能为空' };
+
+        await this.kernel.commitEvent(
+          {
+            type: 'chat.message.created',
+            actor,
+            entityType: 'chat',
+            entityId: channelId,
+            payload: {
+              channelId,
+              k: 'user',
+              text,
+              clearUnread: true,
+              ...(Array.isArray(payload.attachments)
+                ? { attachments: payload.attachments }
+                : {}),
+            },
+          },
+          { dispatch: true },
+        );
+        return { ok: true };
+      }
+
+      case 'channel.create': {
+        const name = asString(payload.name)?.trim();
+        if (!name) return { ok: false, error: '频道名称不能为空' };
+        const id = asString(payload.id) ?? slugId('ch');
+        const project = asString(payload.project);
+
+        await this.kernel.commitEvent(
+          {
+            type: 'channel.created',
+            actor,
+            entityType: 'channel',
+            entityId: id,
+            payload: {
+              id,
+              name,
+              kind: 'ch',
+              ...(project ? { project } : {}),
+              preview: '频道已创建',
+            },
+          },
+          { dispatch: false },
+        );
+        return { ok: true, data: { id, channelId: id } };
+      }
+
+      case 'channel.update': {
+        const id = asString(payload.id);
+        if (!id) return { ok: false, error: '缺少频道 ID' };
+
+        await this.kernel.commitEvent(
+          {
+            type: 'channel.updated',
+            actor,
+            entityType: 'channel',
+            entityId: id,
+            payload,
+          },
+          { dispatch: false },
+        );
+        return { ok: true };
+      }
+
+      case 'channel.delete': {
+        const id = asString(payload.id);
+        if (!id) return { ok: false, error: '缺少频道 ID' };
+        if (id === 'main') return { ok: false, error: '不能删除主 Bot 对话频道' };
+
+        await this.kernel.commitEvent(
+          {
+            type: 'channel.deleted',
+            actor,
+            entityType: 'channel',
+            entityId: id,
+            payload: {},
+          },
+          { dispatch: false },
+        );
+        return { ok: true };
+      }
+
+      case 'project.create': {
+        const name = asString(payload.name)?.trim();
+        if (!name) return { ok: false, error: '项目名称不能为空' };
+        const id = asString(payload.id) ?? slugId('proj');
+        const repo = payload.repo === null ? null : (asString(payload.repo) ?? null);
+        const ds = payload.ds === null ? null : (asString(payload.ds) ?? null);
+        const frame = asString(payload.frame) ?? 'web';
+
+        await this.kernel.commitEvent(
+          {
+            type: 'project.created',
+            actor,
+            entityType: 'project',
+            entityId: id,
+            payload: { id, name, repo, ds, frame },
+          },
+          { dispatch: false },
+        );
+
+        let channelId: string | undefined;
+        if (payload.createChannel !== false) {
+          channelId = slugId('ch');
+          await this.kernel.commitEvent(
+            {
+              type: 'channel.created',
+              actor,
+              entityType: 'channel',
+              entityId: channelId,
+              payload: {
+                id: channelId,
+                name,
+                kind: 'ch',
+                project: id,
+                preview: `项目「${name}」频道已创建`,
+              },
+            },
+            { dispatch: false },
+          );
+        }
+
+        return { ok: true, data: { id, projectId: id, channelId } };
+      }
+
+      case 'project.update': {
+        const id = asString(payload.id);
+        if (!id) return { ok: false, error: '缺少项目 ID' };
+
+        await this.kernel.commitEvent(
+          {
+            type: 'project.updated',
+            actor,
+            entityType: 'project',
+            entityId: id,
+            payload,
+          },
+          { dispatch: false },
+        );
+        return { ok: true };
+      }
+
+      case 'bot.update': {
+        const id = asString(payload.id);
+        if (!id) return { ok: false, error: '缺少 Bot ID' };
+
+        await this.kernel.commitEvent(
+          {
+            type: 'bot.updated',
+            actor,
+            entityType: 'bot',
+            entityId: id,
+            payload,
+          },
+          { dispatch: false },
+        );
+        return { ok: true };
+      }
+
+      case 'bot.memory.add': {
+        const id = asString(payload.id);
+        const text = asString(payload.text)?.trim();
+        if (!id || !text) return { ok: false, error: '缺少 Bot ID 或记忆内容' };
+
+        await this.kernel.commitEvent(
+          {
+            type: 'bot.memory.added',
+            actor,
+            entityType: 'bot',
+            entityId: id,
+            payload: {
+              kind: asString(payload.kind) ?? 'pref',
+              text,
+              meta: asString(payload.meta) ?? '你 · 刚刚',
+            },
+          },
+          { dispatch: false },
+        );
+        return { ok: true };
+      }
+
+      case 'bot.memory.remove': {
+        const id = asString(payload.id);
+        const memoryId = asString(payload.memoryId);
+        if (!id || !memoryId) return { ok: false, error: '缺少 Bot ID 或记忆 ID' };
+
+        await this.kernel.commitEvent(
+          {
+            type: 'bot.memory.removed',
+            actor,
+            entityType: 'bot',
+            entityId: id,
+            payload: { memoryId },
+          },
+          { dispatch: false },
+        );
+        return { ok: true };
+      }
+
+      /* ====================================================================
+       * 2. Threads / Asks / Approvals
+       * ================================================================== */
+      case 'thread.followUp': {
+        const threadId = asString(payload.threadId) ?? asString(payload.id);
+        const text = asString(payload.text)?.trim();
+        if (!threadId || !text) return { ok: false, error: '缺少线程 ID 或补充内容' };
+
+        const snapshot = this.kernel.getSnapshot();
+        const thread = snapshot.threads.find((t) => t.id === threadId);
+        if (!thread) return { ok: false, error: `未找到线程 ${threadId}` };
+
+        const now = shortNow();
+        const latestSessionId = thread.sessions[thread.sessions.length - 1];
+
+        await this.kernel.commitEvent(
+          {
+            type: 'thread.timeline.appended',
+            actor,
+            entityType: 'thread',
+            entityId: threadId,
+            payload: {
+              threadId,
+              item: {
+                id: slugId('tl'),
+                time: now,
+                icon: 'user',
+                title: `你补充：${text}`,
+                ...(latestSessionId ? { session: latestSessionId } : {}),
+              },
+            },
+          },
+          { dispatch: false },
+        );
+
+        if (latestSessionId) {
+          await this.kernel.commitEvent(
+            {
+              type: 'transcript.entry.appended',
+              actor,
+              entityType: 'transcript',
+              entityId: latestSessionId,
+              payload: {
+                sessionId: latestSessionId,
+                item: {
+                  id: slugId('tr-user'),
+                  k: 'user',
+                  via: true,
+                  text,
+                },
+              },
+            },
+            { dispatch: false },
+          );
+        }
+
+        if (thread.status !== 'run') {
+          await this.kernel.commitEvent(
+            {
+              type: 'thread.updated',
+              actor,
+              entityType: 'thread',
+              entityId: threadId,
+              payload: { status: 'run' },
+            },
+            { dispatch: false },
+          );
+        }
+
+        if (latestSessionId) {
+          const session = snapshot.sessions.find((s) => s.id === latestSessionId);
+          if (session) {
+            await this.runSessionTurn(session.id, text, actor);
+          }
+        }
+
+        return { ok: true };
+      }
+
+      case 'approval.approve': {
+        const snapshot = this.kernel.getSnapshot();
+        const id = asString(payload.id);
+        const prParam = asNumber(payload.pr);
+
+        const ask =
+          (id ? snapshot.asks.find((a) => a.id === id) : undefined) ??
+          (prParam !== undefined
+            ? snapshot.asks.find(
+                (a) => a.kind === 'merge' && (a.pr === prParam || a.ci === prParam),
+              )
+            : undefined);
+
+        const pr = prParam ?? ask?.pr ?? ask?.ci;
+        const isMerge = ask?.kind === 'merge' || pr !== undefined;
+
+        if (isMerge && pr !== undefined) {
+          const ciRun = snapshot.ciRuns[String(pr)];
+          const review = snapshot.reviews[String(pr)];
+          const policyGate = new PolicyGate(snapshot.settings);
+          const gate = evaluateMergeGate(ciRun, review, snapshot.settings);
+          const check = policyGate.canExecuteMergeApproval(ciRun, review, snapshot.settings);
+
+          if (!gate.canMerge || !check.ok) {
+            const reason =
+              check.gate.blockedReason ?? `暂不能合并 PR #${pr}：${gate.buttonLabel}`;
+            return {
+              ok: false,
+              error: reason,
+              toast: gate.buttonLabel,
+              data: { gate },
+            };
+          }
+        }
+
+        const approvalId = ask?.id ?? id ?? (pr !== undefined ? `merge-pr-${pr}` : slugId('apr'));
+
+        await this.kernel.commitEvent(
+          {
+            type: 'approval.resolved',
+            actor,
+            entityType: 'approval',
+            entityId: approvalId,
+            payload: {
+              askId: ask?.id ?? approvalId,
+              decision: 'approve',
+              state: 'approved',
+              note: asString(payload.note),
+            },
+          },
+          { dispatch: true },
+        );
+
+        if (isMerge && pr !== undefined) {
+          await this.kernel.commitEvent(
+            {
+              type: 'review.merged',
+              actor,
+              entityType: 'review',
+              entityId: String(pr),
+              payload: { pr },
+            },
+            { dispatch: false },
+          );
+
+          if (ask?.task) {
+            await this.kernel.commitEvent(
+              {
+                type: 'thread.timeline.appended',
+                actor,
+                entityType: 'thread',
+                entityId: ask.task,
+                payload: {
+                  threadId: ask.task,
+                  item: {
+                    id: slugId('tl-merge'),
+                    time: shortNow(),
+                    icon: 'check',
+                    title: `你批准合并 PR #${pr} 到 main`,
+                    ...(ask.session ? { session: ask.session } : {}),
+                  },
+                },
+              },
+              { dispatch: false },
+            );
+          }
+
+          return { ok: true, toast: `PR #${pr} 已合并到 main`, data: { pr, merged: true } };
+        }
+
+        return { ok: true, toast: '已批准执行' };
+      }
+
+      case 'approval.reject': {
+        const id = asString(payload.id);
+        if (!id) return { ok: false, error: '缺少审批 ID' };
+        const reason = asString(payload.reason) ?? asString(payload.note) ?? '';
+        const snapshot = this.kernel.getSnapshot();
+        const ask = snapshot.asks.find((a) => a.id === id);
+
+        await this.kernel.commitEvent(
+          {
+            type: 'approval.resolved',
+            actor,
+            entityType: 'approval',
+            entityId: id,
+            payload: {
+              askId: id,
+              decision: 'reject',
+              state: 'rejected',
+              note: reason || undefined,
+            },
+          },
+          { dispatch: false },
+        );
+
+        if (ask?.task) {
+          await this.kernel.commitEvent(
+            {
+              type: 'thread.timeline.appended',
+              actor,
+              entityType: 'thread',
+              entityId: ask.task,
+              payload: {
+                threadId: ask.task,
+                item: {
+                  id: slugId('tl-rej'),
+                  time: shortNow(),
+                  icon: 'alert',
+                  title: reason ? `你拒绝了操作：${reason}` : '你拒绝了该操作',
+                  bad: true,
+                },
+              },
+            },
+            { dispatch: false },
+          );
+        }
+
+        return { ok: true, toast: '已拒绝，已通知线程暂停并等待调整' };
+      }
+
+      case 'ask.resolve': {
+        const id = asString(payload.id);
+        const decision = asString(payload.decision) ?? 'decide';
+        if (!id) return { ok: false, error: '缺少 Ask ID' };
+
+        const snapshot = this.kernel.getSnapshot();
+        const ask = snapshot.asks.find((a) => a.id === id);
+        const choice = asString(payload.choice);
+        const note = asString(payload.note);
+        const secretValue = asString(payload.secretValue);
+
+        // SECURITY: Secrets go ONLY into EventStore's AES-256-GCM encrypted vault,
+        // NEVER into plain canonical events or logs!
+        let storedSecretKey: string | undefined;
+        if (decision === 'secret' && secretValue) {
+          const projectScope = ask?.project ?? 'global';
+          const keyName = ask?.key ?? `ask-${id}`;
+          storedSecretKey = `${projectScope}:${keyName}`;
+          this.kernel.eventStore.setSecret(storedSecretKey, secretValue);
+        }
+
+        await this.kernel.commitEvent(
+          {
+            type: 'approval.resolved',
+            actor,
+            entityType: 'approval',
+            entityId: id,
+            payload: {
+              askId: id,
+              decision,
+              state: decision === 'skip' ? 'skipped' : 'resolved',
+              ...(choice ? { choice } : {}),
+              ...(note ? { note } : {}),
+              ...(storedSecretKey ? { secretVaultKey: storedSecretKey } : {}),
+            },
+          },
+          { dispatch: false },
+        );
+
+        if (ask?.task) {
+          const timelineTitle =
+            decision === 'secret'
+              ? `已安全提供密钥 ${ask.key ?? ''}（加密存储于本地保险库）`
+              : decision === 'login'
+                ? `已完成 ${ask.where ?? '第三方服务'} 登录授权`
+                : decision === 'skip'
+                  ? '已跳过该项，先继续其余步骤'
+                  : choice
+                    ? `你选择了方案：${choice}`
+                    : '已处理待确认事项';
+
+          await this.kernel.commitEvent(
+            {
+              type: 'thread.timeline.appended',
+              actor,
+              entityType: 'thread',
+              entityId: ask.task,
+              payload: {
+                threadId: ask.task,
+                item: {
+                  id: slugId('tl-ask'),
+                  time: shortNow(),
+                  icon: 'check',
+                  title: timelineTitle,
+                  ...(ask.session ? { session: ask.session } : {}),
+                },
+              },
+            },
+            { dispatch: false },
+          );
+        }
+
+        const toast =
+          decision === 'secret'
+            ? `已安全保存 ${ask?.key ?? '密钥'} 到加密保险库，会话继续执行`
+            : decision === 'login'
+              ? '已确认登录，会话继续执行'
+              : decision === 'skip'
+                ? '已跳过，AI 会先做其余部分'
+                : '已确认选择，会话继续执行';
+
+        return { ok: true, toast, data: { storedSecretKey } };
+      }
+
+      /* ====================================================================
+       * 3. Sessions
+       * ================================================================== */
+      case 'session.create': {
+        const snapshot = this.kernel.getSnapshot();
+        const prompt = asString(payload.prompt)?.trim() ?? '';
+        const model = asString(payload.model) ?? snapshot.settings.mainModel;
+        const device = asString(payload.device) ?? snapshot.settings.defaultDevice ?? 'local';
+        const project = asString(payload.project);
+        const thread = asString(payload.thread);
+        const sessionId = `S-${snapshot.counters.nextSession}`;
+        const rawTitle = asString(payload.title) ?? (prompt ? prompt.slice(0, 28) : '新会话');
+        const title = rawTitle.startsWith(sessionId) ? rawTitle : `${sessionId} ${rawTitle}`;
+        const cliProvider =
+          (asString(payload.cliProvider) as CliProviderKind | undefined) ??
+          resolveProviderForModel(model, snapshot.models);
+
+        const initialTranscript: TranscriptItem[] = prompt
+          ? [
+              {
+                id: slugId('tr-user'),
+                k: 'user',
+                text: prompt,
+              },
+            ]
+          : [];
+
+        await this.kernel.commitEvent(
+          {
+            type: 'session.created',
+            actor,
+            entityType: 'session',
+            entityId: sessionId,
+            payload: {
+              session: {
+                id: sessionId,
+                ...(thread ? { thread } : {}),
+                title,
+                model,
+                device,
+                status: 'run',
+                time: shortNow(),
+                state: prompt ? '执行中' : '就绪',
+                cliProvider,
+                sandbox: asString(payload.sandbox) ?? 'workspace-write',
+              },
+              transcript: initialTranscript,
+            },
+          },
+          { dispatch: false },
+        );
+
+        let turnResult: { ok: boolean; error?: string } | undefined;
+        if (prompt) {
+          turnResult = await this.runSessionTurn(sessionId, prompt, actor, project);
+        }
+
+        return {
+          ok: true,
+          data: { id: sessionId, sessionId, turnResult },
+          ...(turnResult && !turnResult.ok && turnResult.error
+            ? { toast: turnResult.error }
+            : {}),
+        };
+      }
+
+      case 'session.send': {
+        const id = asString(payload.id) ?? asString(payload.sessionId);
+        const text = asString(payload.text)?.trim();
+        if (!id || !text) return { ok: false, error: '缺少会话 ID 或输入内容' };
+
+        const snapshot = this.kernel.getSnapshot();
+        const session = snapshot.sessions.find((s) => s.id === id);
+        if (!session) return { ok: false, error: `未找到会话 ${id}` };
+
+        await this.kernel.commitEvent(
+          {
+            type: 'transcript.entry.appended',
+            actor,
+            entityType: 'transcript',
+            entityId: id,
+            payload: {
+              sessionId: id,
+              state: '执行中',
+              item: {
+                id: slugId('tr-user'),
+                k: 'user',
+                text,
+              },
+            },
+          },
+          { dispatch: false },
+        );
+
+        const turnResult = await this.runSessionTurn(id, text, actor);
+        return {
+          ok: true,
+          data: turnResult,
+          ...(turnResult && !turnResult.ok && turnResult.error
+            ? { toast: turnResult.error }
+            : {}),
+        };
+      }
+
+      case 'session.update': {
+        const id = asString(payload.id);
+        if (!id) return { ok: false, error: '缺少会话 ID' };
+
+        await this.kernel.commitEvent(
+          {
+            type: 'session.updated',
+            actor,
+            entityType: 'session',
+            entityId: id,
+            payload,
+          },
+          { dispatch: false },
+        );
+        return { ok: true };
+      }
+
+      case 'session.pause': {
+        const id = asString(payload.id);
+        if (!id) return { ok: false, error: '缺少会话 ID' };
+        this.workerHub.cancelJob(undefined, id);
+
+        await this.kernel.commitEvent(
+          {
+            type: 'session.paused',
+            actor,
+            entityType: 'session',
+            entityId: id,
+            payload: {},
+          },
+          { dispatch: false },
+        );
+        return { ok: true, toast: '会话已暂停' };
+      }
+
+      case 'session.resume': {
+        const id = asString(payload.id);
+        if (!id) return { ok: false, error: '缺少会话 ID' };
+
+        await this.kernel.commitEvent(
+          {
+            type: 'session.resumed',
+            actor,
+            entityType: 'session',
+            entityId: id,
+            payload: {},
+          },
+          { dispatch: false },
+        );
+        return { ok: true, toast: '会话继续运行' };
+      }
+
+      case 'session.stop': {
+        const id = asString(payload.id);
+        if (!id) return { ok: false, error: '缺少会话 ID' };
+        this.workerHub.cancelJob(undefined, id);
+
+        await this.kernel.commitEvent(
+          {
+            type: 'session.stopped',
+            actor,
+            entityType: 'session',
+            entityId: id,
+            payload: { status: 'done', state: '已结束' },
+          },
+          { dispatch: false },
+        );
+        return { ok: true, toast: '会话已结束' };
+      }
+
+      case 'session.switchModel': {
+        const id = asString(payload.id);
+        const nextModel = asString(payload.model);
+        if (!id || !nextModel) return { ok: false, error: '缺少会话 ID 或目标模型' };
+
+        const snapshot = this.kernel.getSnapshot();
+        const session = snapshot.sessions.find((s) => s.id === id);
+        if (!session) return { ok: false, error: `未找到会话 ${id}` };
+
+        const prevModel = session.model;
+        const nextProvider = resolveProviderForModel(nextModel, snapshot.models);
+        const fromLabel = snapshot.models.find((m) => m.id === prevModel)?.name ?? prevModel;
+        const toLabel = snapshot.models.find((m) => m.id === nextModel)?.name ?? nextModel;
+
+        let handoffPacket;
+        let transcriptItem: Extract<TranscriptItem, { k: 'handoff' }>;
+
+        if (session.thread) {
+          const stage = createStageHandoff({
+            snapshot,
+            threadId: session.thread,
+            fromSessionId: session.id,
+            fromModelId: prevModel,
+            toModelId: nextModel,
+            currentPhase: '会话模型切换',
+            nextObjective: `使用 ${toLabel} 继续推进 ${session.title}`,
+          });
+          handoffPacket = stage.packet;
+          transcriptItem = stage.transcriptItem;
+        } else {
+          const built = buildHandoffPacket({
+            taskId: session.id,
+            fromModel: prevModel,
+            toModel: nextModel,
+            fromModelLabel: fromLabel,
+            toModelLabel: toLabel,
+            taskGoal: session.title,
+            currentPhase: '会话模型切换',
+            completedSummary: [`已完成 ${fromLabel} 阶段对话`],
+            artifacts: [],
+            lockedDecisions: [],
+            failedAttempts: [],
+            openQuestions: [],
+            nextObjective: `使用 ${toLabel} 继续当前会话`,
+            packetLimit: snapshot.settings.packetLimit,
+          });
+          handoffPacket = built.packet;
+          const tokenLabel = built.packet.tokensEstimate ?? `${built.estimatedTokens}`;
+          transcriptItem = {
+            id: `tr-ho-${built.packet.id}`,
+            k: 'handoff',
+            text: `从 ${fromLabel} 切换到 ${toLabel} · 交接包 ${tokenLabel} tokens`,
+            fromModel: prevModel,
+            toModel: nextModel,
+            packetTokens: tokenLabel,
+            packetId: built.packet.id,
+          };
+        }
+
+        await this.kernel.commitEvent(
+          {
+            type: 'session.model.switched',
+            actor,
+            entityType: 'session',
+            entityId: id,
+            payload: {
+              previousModel: prevModel,
+              model: nextModel,
+              cliProvider: nextProvider,
+              handoff: handoffPacket,
+              transcriptItem,
+            },
+          },
+          { dispatch: false },
+        );
+
+        return {
+          ok: true,
+          toast: `已切换到 ${toLabel}，交接包 ${handoffPacket.tokensEstimate ?? ''}`,
+          data: { handoff: handoffPacket },
+        };
+      }
+
+      case 'session.switchDevice': {
+        const id = asString(payload.id);
+        const device = asString(payload.device);
+        if (!id || !device) return { ok: false, error: '缺少会话 ID 或目标设备' };
+
+        await this.kernel.commitEvent(
+          {
+            type: 'session.device.switched',
+            actor,
+            entityType: 'session',
+            entityId: id,
+            payload: { device },
+          },
+          { dispatch: false },
+        );
+        return { ok: true, toast: `执行节点已切换到 ${device}` };
+      }
+
+      case 'session.delete': {
+        const id = asString(payload.id);
+        if (!id) return { ok: false, error: '缺少会话 ID' };
+        this.workerHub.cancelJob(undefined, id);
+
+        await this.kernel.commitEvent(
+          {
+            type: 'session.deleted',
+            actor,
+            entityType: 'session',
+            entityId: id,
+            payload: {},
+          },
+          { dispatch: false },
+        );
+        return { ok: true };
+      }
+
+      /* ====================================================================
+       * 4. Tasks / Triage / Schedules
+       * ================================================================== */
+      case 'issue.create': {
+        const snapshot = this.kernel.getSnapshot();
+        const title = asString(payload.title)?.trim();
+        if (!title) return { ok: false, error: '任务标题不能为空' };
+        const id = `DYN-${snapshot.counters.nextIssue}`;
+
+        await this.kernel.commitEvent(
+          {
+            type: 'issue.created',
+            actor,
+            entityType: 'issue',
+            entityId: id,
+            payload: {
+              id,
+              title,
+              project: asString(payload.project) ?? snapshot.projects[0]?.id ?? 'default',
+              status: asString(payload.status) ?? 'todo',
+              pri: asNumber(payload.pri) ?? 3,
+              who: payload.who === null ? null : (asString(payload.who) ?? null),
+              labels: asStringArray(payload.labels) ?? [],
+              desc: asOptionalString(payload.desc),
+              subs: payload.subs,
+            },
+          },
+          { dispatch: false },
+        );
+        return { ok: true, data: { id } };
+      }
+
+      case 'issue.update': {
+        const id = asString(payload.id);
+        if (!id) return { ok: false, error: '缺少任务 ID' };
+
+        await this.kernel.commitEvent(
+          {
+            type: 'issue.updated',
+            actor,
+            entityType: 'issue',
+            entityId: id,
+            payload,
+          },
+          { dispatch: false },
+        );
+        return { ok: true };
+      }
+
+      case 'issue.delete': {
+        const id = asString(payload.id);
+        if (!id) return { ok: false, error: '缺少任务 ID' };
+
+        await this.kernel.commitEvent(
+          {
+            type: 'issue.deleted',
+            actor,
+            entityType: 'issue',
+            entityId: id,
+            payload: {},
+          },
+          { dispatch: false },
+        );
+        return { ok: true };
+      }
+
+      case 'issue.comment': {
+        const id = asString(payload.id);
+        const text = asString(payload.text)?.trim();
+        if (!id || !text) return { ok: false, error: '缺少任务 ID 或评论内容' };
+
+        await this.kernel.commitEvent(
+          {
+            type: 'issue.updated',
+            actor,
+            entityType: 'issue',
+            entityId: id,
+            payload: { comment: text },
+          },
+          { dispatch: false },
+        );
+        return { ok: true };
+      }
+
+      case 'issue.run': {
+        const id = asString(payload.id);
+        if (!id) return { ok: false, error: '缺少任务 ID' };
+        const snapshot = this.kernel.getSnapshot();
+        const issue = snapshot.issues.find((it) => it.id === id);
+        if (!issue) return { ok: false, error: `未找到任务 ${id}` };
+
+        const project = snapshot.projects.find((p) => p.id === issue.project) ?? null;
+        const channel =
+          snapshot.channels.find((c) => c.project === issue.project && !c.archived)?.id ??
+          'main';
+        const requestedModel =
+          asString(payload.model) ??
+          (issue.who && issue.who !== 'me' ? issue.who : undefined);
+        const modelPick = selectModelForTask({
+          snapshot,
+          ruleId: issue.labels.includes('fe') || issue.labels.includes('design') ? 'front' : 'backend',
+          manualOverrideModelId: requestedModel,
+        });
+        const devicePick = selectWorkerDevice(snapshot, {
+          prompt: `${issue.title}\n${issue.desc ?? ''}`,
+          project,
+          cliProvider: modelPick.cliProvider,
+          preferredDeviceId: asString(payload.device),
+        });
+
+        const threadId = `T-${snapshot.counters.nextThread}`;
+        const sessionId = `S-${snapshot.counters.nextSession}`;
+        const now = shortNow();
+        const prompt = `${issue.id} ${issue.title}${issue.desc ? `\n\n${issue.desc}` : ''}`;
+
+        await this.kernel.commitEvent(
+          {
+            type: 'thread.created',
+            actor,
+            entityType: 'thread',
+            entityId: threadId,
+            payload: {
+              thread: {
+                id: threadId,
+                title: issue.title,
+                channel,
+                project: issue.project,
+                status: 'run',
+                model: modelPick.modelId,
+                device: devicePick.deviceId,
+                progress: 0.05,
+                tokens: '0',
+                cache: '0%',
+                started: now,
+                ...(project?.repo ? { branch: `agent/${threadId.toLowerCase()}` } : {}),
+                sessions: [sessionId],
+              },
+              brief: {
+                taskId: threadId,
+                quote: prompt,
+                reason: modelPick.rationale,
+                summary: [
+                  `来源任务：${issue.id} ${issue.title}`,
+                  `模型：${modelPick.modelName}`,
+                  `节点：${devicePick.reason}`,
+                ],
+              },
+              timeline: [
+                {
+                  id: slugId('tl'),
+                  time: now,
+                  icon: 'fork',
+                  title: `从任务 ${issue.id} 启动执行线程，交给 ${devicePick.deviceId} 上的 ${modelPick.modelName}`,
+                  session: sessionId,
+                },
+              ],
+            },
+          },
+          { dispatch: false },
+        );
+
+        await this.kernel.commitEvent(
+          {
+            type: 'session.created',
+            actor,
+            entityType: 'session',
+            entityId: sessionId,
+            payload: {
+              session: {
+                id: sessionId,
+                thread: threadId,
+                title: `${sessionId} ${issue.title}`,
+                model: modelPick.modelId,
+                device: devicePick.deviceId,
+                status: 'run',
+                time: now,
+                state: '开始执行',
+                cliProvider: modelPick.cliProvider,
+                sandbox: 'workspace-write',
+              },
+              transcript: [
+                { id: slugId('tr-user'), k: 'user', via: true, text: prompt },
+                { id: slugId('tr-brief'), k: 'brief', task: threadId },
+              ],
+            },
+          },
+          { dispatch: false },
+        );
+
+        await this.kernel.commitEvent(
+          {
+            type: 'issue.updated',
+            actor,
+            entityType: 'issue',
+            entityId: issue.id,
+            payload: {
+              status: 'progress',
+              who: modelPick.modelId,
+              thread: threadId,
+            },
+          },
+          { dispatch: false },
+        );
+
+        return {
+          ok: true,
+          toast: `${issue.id} 已交给 ${modelPick.modelName} 执行（线程 ${threadId}）`,
+          data: { threadId, sessionId },
+        };
+      }
+
+      case 'triage.create': {
+        const snapshot = this.kernel.getSnapshot();
+        const raw = asString(payload.raw)?.trim();
+        if (!raw) return { ok: false, error: '需求内容不能为空' };
+        const id = asString(payload.id) ?? slugId('tr');
+        const structured = buildStructuredTriageDraft(raw, snapshot);
+        const dup = asString(payload.dup) ?? structured.dup;
+        const baseDraft =
+          payload.draft && typeof payload.draft === 'object'
+            ? (payload.draft as TriageItem['draft'])
+            : structured.draft;
+        const draft: TriageItem['draft'] = {
+          ...baseDraft,
+          ...(dup && !baseDraft.dup ? { dup } : {}),
+        };
+
+        const item: TriageItem = {
+          id,
+          raw,
+          source: asString(payload.source) ?? '刚刚',
+          draft,
+        };
+
+        await this.kernel.commitEvent(
+          {
+            type: 'triage.created',
+            actor,
+            entityType: 'triage',
+            entityId: id,
+            payload: { item },
+          },
+          { dispatch: false },
+        );
+        return { ok: true, data: { id, dup: item.draft.dup } };
+      }
+
+      case 'triage.update': {
+        const id = asString(payload.id);
+        if (!id) return { ok: false, error: '缺少待整理条目 ID' };
+        const snapshot = this.kernel.getSnapshot();
+        const existing = snapshot.triage.find((t) => t.id === id);
+        if (!existing) return { ok: false, error: `未找到待整理条目 ${id}` };
+
+        const updated: TriageItem = {
+          ...existing,
+          draft:
+            payload.draft && typeof payload.draft === 'object'
+              ? { ...existing.draft, ...(payload.draft as Partial<TriageItem['draft']>) }
+              : existing.draft,
+        };
+
+        await this.kernel.commitEvent(
+          {
+            type: 'triage.created',
+            actor,
+            entityType: 'triage',
+            entityId: id,
+            payload: { item: updated },
+          },
+          { dispatch: false },
+        );
+        return { ok: true };
+      }
+
+      case 'triage.accept': {
+        const id = asString(payload.id);
+        if (!id) return { ok: false, error: '缺少待整理条目 ID' };
+        const snapshot = this.kernel.getSnapshot();
+        const item = snapshot.triage.find((t) => t.id === id);
+        if (!item) return { ok: false, error: `未找到待整理条目 ${id}` };
+
+        const draftPatch =
+          payload.draft && typeof payload.draft === 'object'
+            ? (payload.draft as Partial<TriageItem['draft']>)
+            : {};
+        const mergedDraft = { ...item.draft, ...draftPatch };
+        const title = asString(payload.title) ?? mergedDraft.title;
+        const status = (asString(payload.status) as IssueStatus | undefined) ?? 'todo';
+        const issueId = `DYN-${snapshot.counters.nextIssue}`;
+        const now = shortNow();
+
+        await this.kernel.commitEvent(
+          {
+            type: 'triage.accepted',
+            actor,
+            entityType: 'triage',
+            entityId: id,
+            payload: {
+              issueId,
+              status,
+              issue: {
+                id: issueId,
+                title,
+                project: mergedDraft.project,
+                status,
+                pri: mergedDraft.pri,
+                who: null,
+                labels: [...mergedDraft.labels],
+                created: now,
+                updated: now,
+                from: item.source,
+                desc: mergedDraft.desc,
+                subs: mergedDraft.subs.map((text) => ({ text, done: false })),
+              },
+            },
+          },
+          { dispatch: false },
+        );
+
+        return { ok: true, data: { id: issueId } };
+      }
+
+      case 'triage.acceptAll': {
+        const snapshot = this.kernel.getSnapshot();
+        const status = (asString(payload.status) as IssueStatus | undefined) ?? 'todo';
+        const ids: string[] = [];
+
+        for (const item of snapshot.triage) {
+          const cur = this.kernel.getSnapshot();
+          const issueId = `DYN-${cur.counters.nextIssue}`;
+          await this.kernel.commitEvent(
+            {
+              type: 'triage.accepted',
+              actor,
+              entityType: 'triage',
+              entityId: item.id,
+              payload: { issueId, status },
+            },
+            { dispatch: false },
+          );
+          ids.push(issueId);
+        }
+
+        return {
+          ok: true,
+          toast: `已接受 ${ids.length} 个需求，放进${status === 'backlog' ? '以后再说' : '待办'}`,
+          data: { count: ids.length, ids },
+        };
+      }
+
+      case 'triage.merge': {
+        const id = asString(payload.id);
+        const targetIssueId = asString(payload.targetIssueId);
+        if (!id || !targetIssueId) {
+          return { ok: false, error: '缺少待整理条目 ID 或目标任务 ID' };
+        }
+
+        await this.kernel.commitEvent(
+          {
+            type: 'triage.accepted',
+            actor,
+            entityType: 'triage',
+            entityId: id,
+            payload: { mergeIntoIssueId: targetIssueId },
+          },
+          { dispatch: false },
+        );
+        return { ok: true, toast: `已合并进 ${targetIssueId}` };
+      }
+
+      case 'triage.dismiss': {
+        const id = asString(payload.id);
+        if (!id) return { ok: false, error: '缺少待整理条目 ID' };
+
+        await this.kernel.commitEvent(
+          {
+            type: 'triage.dismissed',
+            actor,
+            entityType: 'triage',
+            entityId: id,
+            payload: {},
+          },
+          { dispatch: false },
+        );
+        return { ok: true };
+      }
+
+      case 'schedule.create': {
+        const snapshot = this.kernel.getSnapshot();
+        const rawText = asString(payload.raw) ?? asString(payload.prompt) ?? '';
+        const parsed = rawText ? parseNaturalSchedule(rawText) : null;
+        const id = asString(payload.id) ?? slugId('sch');
+
+        const prompt = asString(payload.prompt) ?? parsed?.prompt ?? rawText;
+        if (!prompt) return { ok: false, error: '定时任务描述不能为空' };
+
+        const schedule: ScheduleItem = {
+          id,
+          name: asString(payload.name) ?? parsed?.name ?? prompt.slice(0, 24),
+          prompt,
+          freq: (asString(payload.freq) as ScheduleItem['freq'] | undefined) ?? parsed?.freq ?? 'daily',
+          ...(asString(payload.every) ?? parsed?.every
+            ? { every: asString(payload.every) ?? parsed?.every }
+            : {}),
+          ...(asString(payload.day) ?? parsed?.day
+            ? { day: asString(payload.day) ?? parsed?.day }
+            : {}),
+          time: asString(payload.time) ?? parsed?.time ?? '09:00',
+          channel: asString(payload.channel) ?? 'main',
+          model: asString(payload.model) ?? snapshot.settings.mainModel,
+          device: asString(payload.device) ?? snapshot.settings.defaultDevice ?? 'local',
+          notify: (asString(payload.notify) as ScheduleItem['notify'] | undefined) ?? parsed?.notify ?? 'found',
+          until: (asString(payload.until) as ScheduleItem['until'] | undefined) ?? parsed?.until ?? 'never',
+          on: asBoolean(payload.on) ?? true,
+          runs: [],
+        };
+
+        await this.kernel.commitEvent(
+          {
+            type: 'schedule.created',
+            actor,
+            entityType: 'schedule',
+            entityId: id,
+            payload: { schedule },
+          },
+          { dispatch: false },
+        );
+        return { ok: true, data: { id, schedule } };
+      }
+
+      case 'schedule.update': {
+        const id = asString(payload.id);
+        if (!id) return { ok: false, error: '缺少定时任务 ID' };
+
+        await this.kernel.commitEvent(
+          {
+            type: 'schedule.updated',
+            actor,
+            entityType: 'schedule',
+            entityId: id,
+            payload,
+          },
+          { dispatch: false },
+        );
+        return { ok: true };
+      }
+
+      case 'schedule.run': {
+        const id = asString(payload.id);
+        if (!id) return { ok: false, error: '缺少定时任务 ID' };
+        const snapshot = this.kernel.getSnapshot();
+        const schedule = snapshot.schedules.find((s) => s.id === id);
+        if (!schedule) return { ok: false, error: `未找到定时任务 ${id}` };
+
+        const now = shortNow();
+        const runId = slugId('run');
+        await this.kernel.commitEvent(
+          {
+            type: 'schedule.run.recorded',
+            actor,
+            entityType: 'schedule',
+            entityId: id,
+            payload: {
+              run: {
+                id: runId,
+                time: now,
+                st: 'ok',
+                sum: `手动触发执行完成：${schedule.name}`,
+                ...(schedule.thread ? { thread: schedule.thread } : {}),
+              },
+            },
+          },
+          { dispatch: false },
+        );
+
+        return { ok: true, toast: `「${schedule.name}」已执行并记录结果`, data: { runId } };
+      }
+
+      case 'schedule.duplicate': {
+        const id = asString(payload.id);
+        if (!id) return { ok: false, error: '缺少定时任务 ID' };
+        const newId = slugId('sch');
+
+        await this.kernel.commitEvent(
+          {
+            type: 'schedule.created',
+            actor,
+            entityType: 'schedule',
+            entityId: newId,
+            payload: { duplicateFromId: id },
+          },
+          { dispatch: false },
+        );
+
+        // Keep duplicated copy paused by default so it doesn't fire unexpectedly
+        await this.kernel.commitEvent(
+          {
+            type: 'schedule.updated',
+            actor,
+            entityType: 'schedule',
+            entityId: newId,
+            payload: { on: false },
+          },
+          { dispatch: false },
+        );
+
+        return { ok: true, toast: '已复制，副本先暂停着', data: { id: newId } };
+      }
+
+      case 'schedule.delete': {
+        const id = asString(payload.id);
+        if (!id) return { ok: false, error: '缺少定时任务 ID' };
+
+        await this.kernel.commitEvent(
+          {
+            type: 'schedule.deleted',
+            actor,
+            entityType: 'schedule',
+            entityId: id,
+            payload: {},
+          },
+          { dispatch: false },
+        );
+        return { ok: true };
+      }
+
+      /* ====================================================================
+       * 5. Review / CI
+       * ================================================================== */
+      case 'review.comment.action': {
+        const pr = asNumber(payload.pr);
+        const commentId = asString(payload.findingId) ?? asString(payload.commentId);
+        const action = asString(payload.action);
+        if (pr === undefined || !commentId || !action) {
+          return { ok: false, error: '缺少 PR 编号、意见 ID 或动作' };
+        }
+
+        await this.kernel.commitEvent(
+          {
+            type: 'review.comment.action',
+            actor,
+            entityType: 'review',
+            entityId: String(pr),
+            payload: { pr, commentId, findingId: commentId, action },
+          },
+          { dispatch: false },
+        );
+        return { ok: true };
+      }
+
+      case 'review.fixAll': {
+        const pr = asNumber(payload.pr);
+        if (pr === undefined) return { ok: false, error: '缺少 PR 编号' };
+        const snapshot = this.kernel.getSnapshot();
+        const review = snapshot.reviews[String(pr)];
+        if (!review) return { ok: false, error: `未找到 PR #${pr} 的审查记录` };
+
+        const openFindings = review.findings.filter((f) => f.state === 'open');
+        for (const f of openFindings) {
+          await this.kernel.commitEvent(
+            {
+              type: 'review.comment.action',
+              actor,
+              entityType: 'review',
+              entityId: String(pr),
+              payload: { pr, commentId: f.id, findingId: f.id, action: 'fix' },
+            },
+            { dispatch: false },
+          );
+        }
+
+        if (review.thread && openFindings.length > 0) {
+          await this.kernel.commitEvent(
+            {
+              type: 'thread.timeline.appended',
+              actor,
+              entityType: 'thread',
+              entityId: review.thread,
+              payload: {
+                threadId: review.thread,
+                item: {
+                  id: slugId('tl-fixall'),
+                  time: shortNow(),
+                  icon: 'review',
+                  title: `已将 PR #${pr} 的 ${openFindings.length} 条审查意见交给线程修复`,
+                  review: pr,
+                },
+              },
+            },
+            { dispatch: false },
+          );
+        }
+
+        return {
+          ok: true,
+          toast: `${openFindings.length} 条意见已交给 ${review.thread || '编码线程'} 修复`,
+          data: { count: openFindings.length },
+        };
+      }
+
+      case 'review.rerun': {
+        const pr = asNumber(payload.pr);
+        if (pr === undefined) return { ok: false, error: '缺少 PR 编号' };
+        const snapshot = this.kernel.getSnapshot();
+        const existing = snapshot.reviews[String(pr)];
+
+        await this.kernel.commitEvent(
+          {
+            type: 'review.started',
+            actor,
+            entityType: 'review',
+            entityId: String(pr),
+            payload: { pr },
+          },
+          { dispatch: false },
+        );
+
+        let diffText = asString(payload.diff);
+        if (!diffText) {
+          const ghDiff = await this.integrationsGateway.github.getPullRequestDiff(pr);
+          if (ghDiff.available && ghDiff.data?.raw) {
+            diffText = ghDiff.data.raw;
+          }
+        }
+        if (!diffText) {
+          diffText = synthesizeDiffFromReview(existing, pr);
+        }
+
+        const updatedSnap = this.kernel.getSnapshot();
+        const reviewResult = await this.routerBot.runDiffReview(
+          {
+            pr,
+            title: existing?.title ?? `PR #${pr}`,
+            threadId: existing?.thread ?? `T-${pr}`,
+            projectId: existing?.project ?? '',
+            repo: existing?.repo ?? '',
+            branch: existing?.branch ?? '',
+            diff: diffText,
+            reviewSettings: updatedSnap.settings.review,
+            round: (existing?.round ?? 0) + 1,
+            useModelDriver: false,
+          },
+          this.kernel.getKernelContext(),
+        );
+
+        return {
+          ok: true,
+          toast: `PR #${pr} 独立审查完成（${reviewResult.verdict === 'approve' ? '通过' : '建议先修改'}）`,
+          data: {
+            verdict: reviewResult.verdict,
+            risk: reviewResult.risk,
+            findingsCount: reviewResult.findings.length,
+          },
+        };
+      }
+
+      case 'ci.rerun': {
+        const pr = asNumber(payload.pr);
+        if (pr === undefined) return { ok: false, error: '缺少 PR 编号' };
+
+        await this.kernel.commitEvent(
+          {
+            type: 'ci.run.retried',
+            actor,
+            entityType: 'ci',
+            entityId: String(pr),
+            payload: { pr },
+          },
+          { dispatch: false },
+        );
+
+        // If `gh` CLI is available and inside a real GitHub repo, pull live check status
+        const ghChecks = await this.integrationsGateway.github.getPullRequestChecks(pr);
+        if (ghChecks.available && ghChecks.data && ghChecks.data.runs.length > 0) {
+          const latest = ghChecks.data.runs[ghChecks.data.runs.length - 1];
+          await this.kernel.commitEvent(
+            {
+              type: 'ci.run.updated',
+              actor: SYSTEM_ACTOR,
+              entityType: 'ci',
+              entityId: String(pr),
+              payload: {
+                pr,
+                result: latest.result,
+                dur: latest.dur,
+                checks: latest.checks,
+              },
+            },
+            { dispatch: true },
+          );
+        }
+
+        return { ok: true, toast: `PR #${pr} 已触发重新运行 CI` };
+      }
+
+      /* ====================================================================
+       * 6. Proto / Design Systems
+       * ================================================================== */
+      case 'proto.page.confirm': {
+        const id = asString(payload.id);
+        if (!id) return { ok: false, error: '缺少页面 ID' };
+
+        await this.kernel.commitEvent(
+          {
+            type: 'proto.page.confirmed',
+            actor,
+            entityType: 'proto',
+            entityId: id,
+            payload: { note: '已确认定稿' },
+          },
+          { dispatch: false },
+        );
+        return { ok: true };
+      }
+
+      case 'proto.page.revise': {
+        const id = asString(payload.id);
+        const instruction = asString(payload.instruction)?.trim();
+        if (!id || !instruction) return { ok: false, error: '缺少页面 ID 或修改说明' };
+        const snapshot = this.kernel.getSnapshot();
+        const page = snapshot.protoPages.find((p) => p.id === id);
+        if (!page) return { ok: false, error: `未找到原型页 ${id}` };
+
+        const nextVer = bumpVersionString(page.ver);
+        const prevBlocks = structuredClone(page.blocks);
+        const newNode: ProtoNode = {
+          type: 'notice',
+          arg: `已按意见更新（${nextVer}）：${instruction}`,
+          opts: {
+            t: 'rev-1',
+            tag: 'add',
+            m: 1,
+          },
+        };
+        const nextBlocks = [...structuredClone(page.blocks), newNode];
+
+        await this.kernel.commitEvent(
+          {
+            type: 'proto.page.updated',
+            actor,
+            entityType: 'proto',
+            entityId: id,
+            payload: {
+              ver: nextVer,
+              state: 'review',
+              prev: prevBlocks,
+              blocks: nextBlocks,
+              changes: [
+                {
+                  marker: 1,
+                  target: 'rev-1',
+                  text: `按修改意见更新：${instruction}`,
+                },
+              ],
+              history: [
+                { ver: nextVer, time: shortNow(), note: instruction },
+                ...page.history,
+              ],
+            },
+          },
+          { dispatch: false },
+        );
+
+        return { ok: true, toast: `已更新「${page.name}」到 ${nextVer}` };
+      }
+
+      case 'proto.page.regen': {
+        const id = asString(payload.id);
+        if (!id) return { ok: false, error: '缺少页面 ID' };
+        const snapshot = this.kernel.getSnapshot();
+        const page = snapshot.protoPages.find((p) => p.id === id);
+        if (!page) return { ok: false, error: `未找到原型页 ${id}` };
+
+        const nextVer = bumpVersionString(page.ver);
+        await this.kernel.commitEvent(
+          {
+            type: 'proto.page.updated',
+            actor,
+            entityType: 'proto',
+            entityId: id,
+            payload: {
+              ver: nextVer,
+              state: 'review',
+              history: [
+                { ver: nextVer, time: shortNow(), note: '重新生成页面布局' },
+                ...page.history,
+              ],
+            },
+          },
+          { dispatch: false },
+        );
+        return { ok: true, toast: `已重新生成「${page.name}」（${nextVer}）` };
+      }
+
+      case 'proto.page.fix': {
+        const id = asString(payload.id);
+        if (!id) return { ok: false, error: '缺少页面 ID' };
+        const fixAll = asBoolean(payload.all) === true;
+        const issueId = asString(payload.issueId);
+
+        await this.kernel.commitEvent(
+          {
+            type: 'proto.page.updated',
+            actor,
+            entityType: 'proto',
+            entityId: id,
+            payload: fixAll ? { fixAllIssues: true } : { fixIssueId: issueId },
+          },
+          { dispatch: false },
+        );
+        return { ok: true };
+      }
+
+      case 'proto.page.generate': {
+        const projectId = asString(payload.project);
+        if (!projectId) return { ok: false, error: '缺少项目 ID' };
+        const snapshot = this.kernel.getSnapshot();
+        const project = snapshot.projects.find((p) => p.id === projectId);
+        if (!project) return { ok: false, error: `未找到项目 ${projectId}` };
+
+        let featureId = project.features[0]?.id;
+        if (!featureId) {
+          featureId = 'core';
+          await this.kernel.commitEvent(
+            {
+              type: 'project.updated',
+              actor,
+              entityType: 'project',
+              entityId: projectId,
+              payload: { addFeature: { id: featureId, name: '核心流程' } },
+            },
+            { dispatch: false },
+          );
+        }
+
+        const pageId = slugId('pg');
+        const newPage: ProtoPage = {
+          id: pageId,
+          project: projectId,
+          feature: featureId,
+          name: `${project.name} 概览页`,
+          ver: 'v1',
+          state: 'new',
+          by: '主 Bot',
+          blocks: [
+            { type: 'nav', arg: project.name },
+            { type: 'h', arg: '核心工作台' },
+            { type: 'sub', arg: '已按项目设计规范自动生成初稿' },
+            { type: 'btn', arg: '开始使用', opts: { style: 'primary' } },
+          ],
+          history: [{ ver: 'v1', time: shortNow(), note: '主 Bot 生成首批原型页' }],
+        };
+
+        await this.kernel.commitEvent(
+          {
+            type: 'proto.page.created',
+            actor,
+            entityType: 'proto',
+            entityId: pageId,
+            payload: { page: newPage },
+          },
+          { dispatch: false },
+        );
+
+        return { ok: true, data: { id: pageId } };
+      }
+
+      case 'proto.handoff.coding': {
+        const projectId = asString(payload.project);
+        const pageIds = asStringArray(payload.pageIds) ?? [];
+        const snapshot = this.kernel.getSnapshot();
+        const project = projectId
+          ? (snapshot.projects.find((p) => p.id === projectId) ?? null)
+          : null;
+        const pages = snapshot.protoPages.filter((p) => pageIds.includes(p.id));
+        const pageNames = pages.map((p) => p.name).join('、') || '已确认原型页';
+
+        const modelPick = selectModelForTask({ snapshot, ruleId: 'front' });
+        const devicePick = selectWorkerDevice(snapshot, {
+          prompt: `实现前端原型页面：${pageNames}`,
+          project,
+          cliProvider: modelPick.cliProvider,
+        });
+
+        const threadId = `T-${snapshot.counters.nextThread}`;
+        const sessionId = `S-${snapshot.counters.nextSession}`;
+        const channel =
+          (projectId
+            ? snapshot.channels.find((c) => c.project === projectId && !c.archived)?.id
+            : undefined) ?? 'main';
+        const now = shortNow();
+
+        await this.kernel.commitEvent(
+          {
+            type: 'thread.created',
+            actor,
+            entityType: 'thread',
+            entityId: threadId,
+            payload: {
+              thread: {
+                id: threadId,
+                title: `实现原型：${pageNames}`,
+                channel,
+                ...(projectId ? { project: projectId } : {}),
+                status: 'run',
+                model: modelPick.modelId,
+                device: devicePick.deviceId,
+                progress: 0.05,
+                tokens: '0',
+                cache: '0%',
+                started: now,
+                ...(project?.repo ? { branch: `agent/${threadId.toLowerCase()}-proto` } : {}),
+                sessions: [sessionId],
+              },
+              brief: {
+                taskId: threadId,
+                quote: `按已确认原型实现：${pageNames}`,
+                reason: modelPick.rationale,
+                summary: [
+                  `关联原型页：${pageNames}`,
+                  `模型：${modelPick.modelName}`,
+                  `节点：${devicePick.reason}`,
+                ],
+              },
+              timeline: [
+                {
+                  id: slugId('tl'),
+                  time: now,
+                  icon: 'fork',
+                  title: `已从原型工作台交接 ${pages.length || pageIds.length} 个页面给开发实现`,
+                  session: sessionId,
+                },
+              ],
+            },
+          },
+          { dispatch: false },
+        );
+
+        await this.kernel.commitEvent(
+          {
+            type: 'session.created',
+            actor,
+            entityType: 'session',
+            entityId: sessionId,
+            payload: {
+              session: {
+                id: sessionId,
+                thread: threadId,
+                title: `${sessionId} 实现原型：${pageNames}`,
+                model: modelPick.modelId,
+                device: devicePick.deviceId,
+                status: 'run',
+                time: now,
+                state: '等待编码执行',
+                cliProvider: modelPick.cliProvider,
+                sandbox: 'workspace-write',
+              },
+              transcript: [
+                {
+                  id: slugId('tr-user'),
+                  k: 'user',
+                  via: true,
+                  text: `请按照已确认的设计规范与原型实现以下页面：${pageNames}`,
+                },
+                { id: slugId('tr-brief'), k: 'brief', task: threadId },
+              ],
+            },
+          },
+          { dispatch: false },
+        );
+
+        for (const p of pages) {
+          await this.kernel.commitEvent(
+            {
+              type: 'proto.page.updated',
+              actor,
+              entityType: 'proto',
+              entityId: p.id,
+              payload: { task: threadId },
+            },
+            { dispatch: false },
+          );
+        }
+
+        return { ok: true, data: { threadId, sessionId } };
+      }
+
+      case 'design-system.create': {
+        const name = asString(payload.name)?.trim() || '未命名规范';
+        const id = asString(payload.id) ?? slugId('ds');
+        const from = asString(payload.from);
+        const baseId = asString(payload.baseId);
+        const bindProject = asString(payload.bindProject);
+
+        await this.kernel.commitEvent(
+          {
+            type: 'design-system.created',
+            actor,
+            entityType: 'design-system',
+            entityId: id,
+            payload: {
+              id,
+              name,
+              ...(from === 'copy' && baseId ? { duplicateFromId: baseId } : {}),
+              platform: asString(payload.platform) ?? 'Web',
+              ...(payload.tokens ? { tokens: payload.tokens } : {}),
+              ...(Array.isArray(payload.comps) ? { comps: payload.comps } : {}),
+            },
+          },
+          { dispatch: false },
+        );
+
+        if (bindProject) {
+          await this.kernel.commitEvent(
+            {
+              type: 'project.updated',
+              actor,
+              entityType: 'project',
+              entityId: bindProject,
+              payload: { ds: id },
+            },
+            { dispatch: false },
+          );
+        }
+
+        return { ok: true, data: { id } };
+      }
+
+      case 'design-system.update': {
+        const id = asString(payload.id);
+        if (!id) return { ok: false, error: '缺少设计规范 ID' };
+
+        await this.kernel.commitEvent(
+          {
+            type: 'design-system.updated',
+            actor,
+            entityType: 'design-system',
+            entityId: id,
+            payload,
+          },
+          { dispatch: false },
+        );
+        return { ok: true };
+      }
+
+      case 'design-system.duplicate': {
+        const id = asString(payload.id);
+        if (!id) return { ok: false, error: '缺少设计规范 ID' };
+        const newId = slugId('ds');
+
+        await this.kernel.commitEvent(
+          {
+            type: 'design-system.created',
+            actor,
+            entityType: 'design-system',
+            entityId: newId,
+            payload: { duplicateFromId: id },
+          },
+          { dispatch: false },
+        );
+        return { ok: true, data: { id: newId } };
+      }
+
+      case 'design-system.delete': {
+        const id = asString(payload.id);
+        if (!id) return { ok: false, error: '缺少设计规范 ID' };
+
+        await this.kernel.commitEvent(
+          {
+            type: 'design-system.updated',
+            actor,
+            entityType: 'design-system',
+            entityId: id,
+            payload: { deleted: true },
+          },
+          { dispatch: false },
+        );
+        return { ok: true };
+      }
+
+      /* ====================================================================
+       * 7. Settings / Bench / Route / Devices / Integrations / Release
+       * ================================================================== */
+      case 'settings.update': {
+        const patch =
+          payload.patch && typeof payload.patch === 'object'
+            ? asRecord(payload.patch)
+            : payload;
+
+        await this.kernel.commitEvent(
+          {
+            type: 'setting.updated',
+            actor,
+            entityType: 'setting',
+            entityId: 'settings',
+            payload: { patch },
+          },
+          { dispatch: false },
+        );
+
+        const nextSettings = this.kernel.getSnapshot().settings;
+        this.integrationsGateway.updateSettings(nextSettings);
+        this.gatewayRegistry.setSandboxMode(isSandboxEnabled(nextSettings));
+
+        return { ok: true };
+      }
+
+      case 'benchmark.refresh': {
+        const snapshot = this.kernel.getSnapshot();
+        const scorePatches =
+          payload.scorePatches && typeof payload.scorePatches === 'object'
+            ? (payload.scorePatches as Record<string, Record<string, number>>)
+            : {};
+
+        const refreshed = refreshBenchmarks({
+          previousBenchmarks: snapshot.benchmarks,
+          scorePatches,
+          models: snapshot.models,
+          prices: snapshot.modelPrices,
+          routingRules: snapshot.routingRules,
+          updatedAt: shortNow(),
+        });
+
+        await this.kernel.commitEvent(
+          {
+            type: 'benchmark.refreshed',
+            actor,
+            entityType: 'benchmark',
+            entityId: 'benchmarks',
+            payload: {
+              benchmarks: refreshed.updatedBenchmarks,
+              updatedAt: refreshed.updatedAt,
+            },
+          },
+          { dispatch: false },
+        );
+
+        return {
+          ok: true,
+          toast: refreshed.summary,
+          message: refreshed.summary,
+          data: {
+            summary: refreshed.summary,
+            changes: refreshed.changes,
+            changedCount: refreshed.changedCount,
+            updatedAt: refreshed.updatedAt,
+          },
+        };
+      }
+
+      case 'route.update': {
+        const id = asString(payload.id);
+        if (!id) return { ok: false, error: '缺少路由规则 ID' };
+
+        await this.kernel.commitEvent(
+          {
+            type: 'route.updated',
+            actor,
+            entityType: 'route',
+            entityId: id,
+            payload,
+          },
+          { dispatch: false },
+        );
+        return { ok: true };
+      }
+
+      case 'route.rewriteWeights': {
+        const id = asString(payload.id);
+        if (!id) return { ok: false, error: '缺少路由规则 ID' };
+        const snapshot = this.kernel.getSnapshot();
+        const rewritten = rewriteRoutingRuleFromGuide({
+          snapshot,
+          ruleId: id,
+          instruction: asString(payload.instruction),
+        });
+
+        await this.kernel.commitEvent(
+          {
+            type: 'route.updated',
+            actor,
+            entityType: 'route',
+            entityId: id,
+            payload: {
+              strategy: rewritten.rule.strategy,
+              tolerancePct: rewritten.rule.tolerancePct,
+              weights: rewritten.rule.weights,
+              typicalTokensK: rewritten.rule.typicalTokensK,
+            },
+          },
+          { dispatch: false },
+        );
+
+        return {
+          ok: true,
+          toast: rewritten.summary,
+          message: rewritten.summary,
+          data: rewritten,
+        };
+      }
+
+      case 'guide.update': {
+        const reset = asBoolean(payload.reset) === true;
+        const content = reset
+          ? DEFAULT_ORCHESTRATION_GUIDE
+          : (asOptionalString(payload.content) ?? DEFAULT_ORCHESTRATION_GUIDE);
+
+        await this.kernel.commitEvent(
+          {
+            type: 'guide.updated',
+            actor,
+            entityType: 'guide',
+            entityId: 'orchestration-guide',
+            payload: {
+              content,
+              reset,
+              updatedAt: shortNow(),
+            },
+          },
+          { dispatch: false },
+        );
+        return { ok: true };
+      }
+
+      case 'device.wake': {
+        const id = asString(payload.id);
+        if (!id) return { ok: false, error: '缺少设备 ID' };
+
+        await this.kernel.commitEvent(
+          {
+            type: 'device.status.updated',
+            actor,
+            entityType: 'device',
+            entityId: id,
+            payload: { status: 'online', latency: '18ms' },
+          },
+          { dispatch: false },
+        );
+        return { ok: true };
+      }
+
+      case 'device.connect': {
+        const id = asString(payload.id);
+        if (!id) return { ok: false, error: '缺少设备 ID' };
+
+        await this.kernel.commitEvent(
+          {
+            type: 'device.status.updated',
+            actor,
+            entityType: 'device',
+            entityId: id,
+            payload: { status: 'online', latency: '12ms' },
+          },
+          { dispatch: false },
+        );
+        return { ok: true };
+      }
+
+      case 'device.rescan': {
+        const id = asString(payload.id);
+        if (!id) return { ok: false, error: '缺少设备 ID' };
+
+        const detectedMap = await detectAllClis();
+        const detected = Object.values(detectedMap);
+        const installedClis = detected.filter((c) => c.installed);
+        const cliProviders = Array.from(
+          new Set(
+            installedClis
+              .map((c) => c.providerKind)
+              .filter((k): k is CliProviderKind => Boolean(k)),
+          ),
+        );
+        const tools = installedClis.map((c) => c.name);
+
+        await this.kernel.commitEvent(
+          {
+            type: 'device.status.updated',
+            actor,
+            entityType: 'device',
+            entityId: id,
+            payload: {
+              cliProviders,
+              tools,
+            },
+          },
+          { dispatch: false },
+        );
+
+        const summary =
+          installedClis.length > 0
+            ? `已重新扫描，检测到 ${installedClis.map((c) => c.name).join('、')}`
+            : '已重新扫描，当前宿主机未检测到已安装的原生 CLI';
+
+        return {
+          ok: true,
+          toast: summary,
+          data: { detectedClis: detected },
+        };
+      }
+
+      case 'device.restart': {
+        const id = asString(payload.id);
+        if (!id) return { ok: false, error: '缺少设备 ID' };
+
+        await this.kernel.commitEvent(
+          {
+            type: 'device.status.updated',
+            actor,
+            entityType: 'device',
+            entityId: id,
+            payload: { status: 'online', uptime: '0m' },
+          },
+          { dispatch: false },
+        );
+        return { ok: true };
+      }
+
+      case 'device.remove': {
+        const id = asString(payload.id);
+        if (!id) return { ok: false, error: '缺少设备 ID' };
+
+        await this.kernel.commitEvent(
+          {
+            type: 'device.removed',
+            actor,
+            entityType: 'device',
+            entityId: id,
+            payload: {},
+          },
+          { dispatch: false },
+        );
+        return { ok: true };
+      }
+
+      case 'device.exec': {
+        const deviceId = asString(payload.deviceId) ?? asString(payload.id) ?? 'auto';
+        const command = asString(payload.command)?.trim();
+        if (!command) return { ok: false, error: '命令不能为空' };
+
+        const job: WorkerJob = {
+          id: slugId('job-exec'),
+          kind: 'exec.run',
+          sandbox: 'workspace-write',
+          payload: {
+            command,
+            ...(asString(payload.cwd) ? { cwd: asString(payload.cwd) } : {}),
+          },
+          timeoutMs: 30_000,
+        };
+
+        const result = await this.workerHub.dispatchJob(deviceId, job);
+        const dataRec = asRecord(result.data);
+        return {
+          ok: result.ok,
+          data: {
+            stdout: typeof dataRec.stdout === 'string' ? dataRec.stdout : '',
+            stderr: typeof dataRec.stderr === 'string' ? dataRec.stderr : '',
+            exitCode: typeof dataRec.exitCode === 'number' ? dataRec.exitCode : result.ok ? 0 : 1,
+            output:
+              typeof dataRec.output === 'string'
+                ? dataRec.output
+                : typeof dataRec.stdout === 'string'
+                  ? dataRec.stdout
+                  : (result.error ?? ''),
+            deviceId: result.deviceId,
+          },
+          ...(result.error ? { error: result.error } : {}),
+        };
+      }
+
+      case 'integration.toggle': {
+        const id = asString(payload.id);
+        if (!id) return { ok: false, error: '缺少集成 ID' };
+        const snapshot = this.kernel.getSnapshot();
+        const existing = snapshot.integrations.find((it) => it.id === id);
+        const nextOn = asBoolean(payload.on) ?? !(existing?.on ?? false);
+
+        await this.kernel.commitEvent(
+          {
+            type: 'integration.toggled',
+            actor,
+            entityType: 'integration',
+            entityId: id,
+            payload: { on: nextOn },
+          },
+          { dispatch: false },
+        );
+        this.integrationsGateway.setEnabled(id, nextOn);
+        return { ok: true };
+      }
+
+      case 'integration.add': {
+        const name = asString(payload.name)?.trim();
+        if (!name) return { ok: false, error: '集成名称不能为空' };
+        const id = asString(payload.id) ?? slugId('int');
+        const integration = {
+          id,
+          name,
+          cat: (asString(payload.cat) as 'cli' | 'mcp' | 'hook' | 'ci' | undefined) ?? 'mcp',
+          icon: asString(payload.icon) ?? 'plug',
+          where: asStringArray(payload.where) ?? [],
+          on: asBoolean(payload.on) ?? true,
+        };
+
+        await this.kernel.commitEvent(
+          {
+            type: 'integration.added',
+            actor,
+            entityType: 'integration',
+            entityId: id,
+            payload: { integration },
+          },
+          { dispatch: false },
+        );
+        this.integrationsGateway.upsertIntegration(integration);
+        return { ok: true, data: { id } };
+      }
+
+      case 'release.check': {
+        const snapshot = this.kernel.getSnapshot();
+        const check = await this.integrationsGateway.releaseManager.checkForUpdates(
+          snapshot.settings,
+          {
+            repo: asString(payload.repo),
+            token: asString(payload.token),
+          },
+        );
+
+        if (check.updateAvailable && check.availableVersion) {
+          await this.kernel.commitEvent(
+            {
+              type: 'release.updated',
+              actor,
+              entityType: 'release',
+              entityId: 'release',
+              payload: {
+                availableVersion: check.availableVersion,
+                ...(check.latestEntry ? { addRelease: check.latestEntry } : {}),
+              },
+            },
+            { dispatch: false },
+          );
+          return {
+            ok: true,
+            toast: `发现新版本 v${check.availableVersion}`,
+            data: check,
+          };
+        }
+
+        const existingAvail = snapshot.release.availableVersion;
+        return {
+          ok: true,
+          toast: existingAvail
+            ? `发现新版本 v${existingAvail}`
+            : `当前已是最新版本 v${snapshot.release.currentVersion}`,
+          data: check,
+        };
+      }
+
+      case 'release.update': {
+        const snapshot = this.kernel.getSnapshot();
+        const force = asBoolean(payload.force) === true;
+        const targetVersion =
+          asString(payload.targetVersion) ?? snapshot.release.availableVersion;
+        if (!targetVersion) {
+          return { ok: false, error: '当前没有可更新的新版本', toast: '当前已是最新版本' };
+        }
+
+        const runningSessions = snapshot.sessions.filter(
+          (s) => !s.archived && s.status === 'run',
+        ).length;
+        const gate = this.integrationsGateway.releaseManager.canUpdateNow(
+          runningSessions,
+          snapshot.settings,
+          { force },
+        );
+
+        if (!gate.allowed) {
+          await this.kernel.commitEvent(
+            {
+              type: 'release.updated',
+              actor,
+              entityType: 'release',
+              entityId: 'release',
+              payload: { phase: 'waiting_idle' },
+            },
+            { dispatch: false },
+          );
+          return {
+            ok: false,
+            error: gate.reason,
+            toast: gate.reason,
+            data: { waiting: true, runningSessions },
+          };
+        }
+
+        this.integrationsGateway.releaseManager.applyUpdate(targetVersion);
+        await this.kernel.commitEvent(
+          {
+            type: 'release.updated',
+            actor,
+            entityType: 'release',
+            entityId: 'release',
+            payload: {
+              action: 'update',
+              targetVersion,
+            },
+          },
+          { dispatch: false },
+        );
+
+        return {
+          ok: true,
+          toast: `已更新到 v${targetVersion}`,
+          data: { version: targetVersion },
+        };
+      }
+
+      case 'release.rollback': {
+        const snapshot = this.kernel.getSnapshot();
+        const targetVersion =
+          asString(payload.targetVersion) ?? snapshot.release.keptVersions[0];
+        if (!targetVersion) {
+          return { ok: false, error: '没有可回滚的历史版本' };
+        }
+
+        const rb = this.integrationsGateway.releaseManager.rollback(
+          targetVersion,
+          snapshot.settings,
+          { automatic: false },
+        );
+        if (rb.ok) {
+          this.integrationsGateway.updateSettings(rb.settings);
+        }
+
+        await this.kernel.commitEvent(
+          {
+            type: 'release.rolled-back',
+            actor,
+            entityType: 'release',
+            entityId: 'release',
+            payload: { targetVersion },
+          },
+          { dispatch: false },
+        );
+
+        return {
+          ok: true,
+          toast: `已回滚到 v${targetVersion}，自动更新已暂停`,
+          data: { version: targetVersion, autoUpdatePaused: true },
+        };
+      }
+
+      default:
+        return {
+          ok: false,
+          error: `Unsupported command type: ${type}`,
+        };
+    }
+  }
+
+  /**
+   * Executes a single turn for a session via `WorkerHub` (remote Worker WS or local
+   * `ModelGatewayRegistry` strictly honoring `settings.sandbox.enabled`), streaming
+   * live chunks over `/ws` and projecting outputs into the session transcript + usage log.
+   */
+  private async runSessionTurn(
+    sessionId: string,
+    prompt: string,
+    actor: EventActor,
+    projectOverride?: string,
+  ): Promise<{ ok: boolean; text?: string; error?: string }> {
+    const snapshot = this.kernel.getSnapshot();
+    const session = snapshot.sessions.find((s) => s.id === sessionId);
+    if (!session) {
+      return { ok: false, error: `未找到会话 ${sessionId}` };
+    }
+
+    const thread = session.thread
+      ? snapshot.threads.find((t) => t.id === session.thread)
+      : undefined;
+    const channelContext = resolveChannelContext({
+      snapshot,
+      channelId: thread?.channel ?? 'main',
+      overrideProjectId: projectOverride ?? thread?.project,
+      activeThreadId: thread?.id,
+    });
+
+    const job: WorkerJob = {
+      id: slugId(`job-${sessionId}`),
+      kind: 'cli.turn',
+      sessionId,
+      ...(thread ? { threadId: thread.id } : {}),
+      ...(channelContext.repo ? { repoPath: channelContext.repo } : {}),
+      sandbox: session.sandbox ?? 'workspace-write',
+      payload: {
+        model: session.model,
+        provider: session.cliProvider ?? resolveProviderForModel(session.model, snapshot.models),
+        prompt,
+        systemPrompt: channelContext.systemPrompt,
+        ...(isSandboxEnabled(snapshot.settings) ? { sandboxMode: true } : {}),
+      },
+    };
+
+    const result = await this.workerHub.dispatchJob(session.device || 'auto', job);
+    const chunks = extractChunksFromWorkerData(result.data);
+    if (!result.ok && result.error && chunks.length === 0) {
+      chunks.push({ kind: 'error', message: result.error });
+    }
+
+    const now = shortNow();
+    if (chunks.length > 0) {
+      const projected = projectWorkerStream(chunks, {
+        threadId: thread?.id ?? sessionId,
+        sessionId,
+        time: now,
+      });
+
+      for (const item of projected.transcriptItems) {
+        await this.kernel.commitEvent(
+          {
+            type: 'transcript.entry.appended',
+            actor: { kind: 'bot', id: session.model, name: session.model },
+            entityType: 'transcript',
+            entityId: sessionId,
+            payload: { sessionId, item },
+          },
+          { dispatch: false },
+        );
+      }
+
+      if (thread) {
+        for (const tl of projected.timelineItems) {
+          await this.kernel.commitEvent(
+            {
+              type: 'thread.timeline.appended',
+              actor: { kind: 'bot', id: session.model, name: session.model },
+              entityType: 'thread',
+              entityId: thread.id,
+              payload: { threadId: thread.id, item: tl },
+            },
+            { dispatch: false },
+          );
+        }
+      }
+
+      // Log token usage telemetry if a usage chunk was emitted
+      for (const ch of chunks) {
+        if (ch.kind === 'usage') {
+          await this.kernel.commitEvent(
+            {
+              type: 'usage.logged',
+              actor: SYSTEM_ACTOR,
+              entityType: 'usage',
+              entityId: slugId('req'),
+              payload: {
+                session: sessionId,
+                model: session.model,
+                input: ch.input,
+                cache: ch.cache,
+                output: ch.output,
+                ok: result.ok,
+                ttft: ch.ttft ?? 0,
+                tps: ch.tps ?? 0,
+                dur: result.durationMs ? Math.round((result.durationMs / 1000) * 10) / 10 : 0,
+                ...(ch.cost !== undefined ? { cost: ch.cost } : {}),
+              },
+            },
+            { dispatch: false },
+          );
+        }
+      }
+    }
+
+    await this.kernel.commitEvent(
+      {
+        type: 'session.updated',
+        actor,
+        entityType: 'session',
+        entityId: sessionId,
+        payload: {
+          status: result.ok ? 'done' : 'fail',
+          state: result.ok ? '已完成' : (result.error ?? '执行失败'),
+          time: now,
+        },
+      },
+      { dispatch: false },
+    );
+
+    const dataRec = asRecord(result.data);
+    return {
+      ok: result.ok,
+      text: typeof dataRec.text === 'string' ? dataRec.text : undefined,
+      error: result.error,
+    };
+  }
+}

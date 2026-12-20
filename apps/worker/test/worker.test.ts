@@ -1,0 +1,622 @@
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  DeviceNodeSchema,
+  WorkerJobResultSchema,
+  WsClientMessageSchema,
+  type CliProviderAdapter,
+  type WsClientMessage,
+} from '@dynamic/protocol';
+import {
+  assertValidRepoRelativePath,
+  detectLineEnding,
+  discoverNodeCapabilities,
+  execRun,
+  fsGlob,
+  fsPatch,
+  fsRead,
+  gitCommit,
+  gitDiff,
+  gitStatus,
+  gitWorktreeCreate,
+  gitWorktreeRemove,
+  normalizeLineEndings,
+  normalizeToPosix,
+  PathTraversalError,
+  resolveSafeRepoPath,
+  resolveWorkerConfigFromEnv,
+  toRepoRelativePosix,
+  WorkerCliRunner,
+  WorkerDaemon,
+  type WorkerWebSocketLike,
+} from '../src/index.js';
+
+const tempDirs: string[] = [];
+
+async function createTempDir(prefix = 'dynamic-worker-test-'): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+class MockWorkerSocket implements WorkerWebSocketLike {
+  readyState = 0; // CONNECTING
+  readonly sent: WsClientMessage[] = [];
+  closed = false;
+
+  private readonly listeners = new Map<string, Set<(...args: unknown[]) => void>>();
+
+  addEventListener(type: string, listener: (...args: unknown[]) => void): void {
+    let set = this.listeners.get(type);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(type, set);
+    }
+    set.add(listener);
+  }
+
+  send(data: string): void {
+    const parsed = WsClientMessageSchema.parse(JSON.parse(data));
+    this.sent.push(parsed);
+  }
+
+  close(code = 1000, reason = ''): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.readyState = 3; // CLOSED
+    this.emit('close', { code, reason });
+  }
+
+  simulateOpen(): void {
+    this.readyState = 1; // OPEN
+    this.emit('open');
+  }
+
+  simulateServerMessage(msg: unknown): void {
+    this.emit('message', { data: JSON.stringify(msg) });
+  }
+
+  simulateDrop(code = 1006): void {
+    this.readyState = 3;
+    this.emit('close', { code, reason: 'network drop' });
+  }
+
+  private emit(type: string, payload?: unknown): void {
+    const set = this.listeners.get(type);
+    if (!set) return;
+    for (const fn of set) {
+      fn(payload);
+    }
+  }
+}
+
+async function waitForCondition(
+  predicate: () => boolean,
+  timeoutMs = 5000,
+  intervalMs = 20,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
+}
+
+describe('path-utils: Cross-platform POSIX normalization & traversal defense', () => {
+  it('normalizes Windows backslashes and POSIX paths safely inside repoRoot', () => {
+    const root = path.resolve(os.tmpdir(), 'dynamic-repo-root');
+    expect(normalizeToPosix('src\\app\\Home.tsx')).toBe('src/app/Home.tsx');
+    expect(assertValidRepoRelativePath('src\\app\\..\\components/Button.tsx')).toBe(
+      'src/components/Button.tsx',
+    );
+
+    const nativeFromPosix = resolveSafeRepoPath(root, 'src/app/Home.tsx');
+    const nativeFromWin = resolveSafeRepoPath(root, 'src\\app\\Home.tsx');
+    expect(nativeFromPosix).toBe(path.join(root, 'src', 'app', 'Home.tsx'));
+    expect(nativeFromWin).toBe(nativeFromPosix);
+
+    expect(toRepoRelativePosix(root, nativeFromPosix)).toBe('src/app/Home.tsx');
+  });
+
+  it('rejects path traversal, absolute paths, drive letters, UNC paths, and null bytes', () => {
+    const root = path.resolve(os.tmpdir(), 'dynamic-repo-root');
+    const forbiddenInputs = [
+      '../secret.txt',
+      'src/../../etc/passwd',
+      '..\\..\\Windows\\win.ini',
+      '/etc/passwd',
+      '\\Windows\\System32',
+      'C:\\Users\\admin\\.ssh\\id_rsa',
+      'D:/Dynamic/secret',
+      'C:relative-drive.txt',
+      '\\\\server\\share\\file.txt',
+      '//server/share/file.txt',
+      'src/file\0.ts',
+      '',
+    ];
+
+    for (const bad of forbiddenInputs) {
+      expect(() => resolveSafeRepoPath(root, bad), `Expected rejection for "${bad}"`).toThrow(
+        PathTraversalError,
+      );
+    }
+
+    expect(() => toRepoRelativePosix(root, path.resolve(root, '..', 'outside.txt'))).toThrow(
+      PathTraversalError,
+    );
+  });
+
+  it('detects and normalizes LF / CRLF line endings', () => {
+    expect(detectLineEnding('a\nb\nc')).toBe('lf');
+    expect(detectLineEnding('a\r\nb\r\nc')).toBe('crlf');
+    expect(detectLineEnding('a\r\nb\nc')).toBe('mixed');
+    expect(detectLineEnding('single-line')).toBe('none');
+
+    expect(normalizeLineEndings('a\r\nb\rc\n', 'lf')).toBe('a\nb\nc\n');
+    expect(normalizeLineEndings('a\nb\n', 'crlf')).toBe('a\r\nb\r\n');
+  });
+});
+
+describe('primitives/fs: fsRead, fsPatch, fsGlob', () => {
+  it('reads, patches (replace, search-replace, line-range, unified diff), and globs safely', async () => {
+    const root = await createTempDir();
+
+    // Create nested file via fsPatch replace
+    const created = await fsPatch(root, 'src/app/Home.tsx', {
+      mode: 'replace',
+      content: 'export const title = "Hello";\nexport const count = 1;\nexport const ready = false;\n',
+      createIfMissing: true,
+    });
+    expect(created.ok).toBe(true);
+    expect(created.created).toBe(true);
+    expect(created.path).toBe('src/app/Home.tsx');
+
+    // Full read & ranged read
+    const fullRead = await fsRead(root, 'src/app/Home.tsx');
+    expect(fullRead.totalLines).toBe(4);
+    expect(fullRead.content).toContain('export const title = "Hello";');
+
+    const ranged = await fsRead(root, 'src/app/Home.tsx', { startLine: 2, endLine: 3 });
+    expect(ranged.startLine).toBe(2);
+    expect(ranged.endLine).toBe(3);
+    expect(ranged.content).toBe('export const count = 1;\nexport const ready = false;');
+
+    // Search-replace patch
+    const patched = await fsPatch(root, 'src/app/Home.tsx', {
+      mode: 'search-replace',
+      edits: [{ search: 'ready = false', replace: 'ready = true' }],
+    });
+    expect(patched.ok).toBe(true);
+    expect(patched.diff.some((d) => d.kind === 'add' && d.code.includes('ready = true'))).toBe(true);
+
+    // Unified diff patch
+    const unified = [
+      '@@ -1,3 +1,3 @@',
+      ' export const title = "Hello";',
+      '-export const count = 1;',
+      '+export const count = 42;',
+      ' export const ready = true;',
+    ].join('\n');
+    await fsPatch(root, 'src/app/Home.tsx', { mode: 'unified', diff: unified });
+
+    const afterUnified = await fsRead(root, 'src/app/Home.tsx');
+    expect(afterUnified.content).toContain('export const count = 42;');
+
+    // Glob
+    await fsPatch(root, 'src/utils/math.ts', 'export const add = (a: number, b: number) => a + b;\n');
+    await fsPatch(root, 'node_modules/pkg/index.js', 'module.exports = {};\n');
+
+    const tsFiles = await fsGlob(root, 'src/**/*.{ts,tsx}');
+    expect(tsFiles).toEqual(['src/app/Home.tsx', 'src/utils/math.ts']);
+
+    // Traversal rejection
+    await expect(fsRead(root, '../outside.txt')).rejects.toThrow(PathTraversalError);
+    await expect(fsPatch(root, '../outside.txt', 'nope')).rejects.toThrow(PathTraversalError);
+    await expect(fsGlob(root, '../**/*')).rejects.toThrow(PathTraversalError);
+  });
+});
+
+describe('primitives/git: status, diff, commit, worktree', () => {
+  it('runs real local git status, diff, commit, worktree create & remove cleanly', async () => {
+    const repo = await createTempDir('dynamic-git-test-');
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repo, windowsHide: true });
+    execFileSync('git', ['config', 'user.name', 'Dynamic Tester'], { cwd: repo, windowsHide: true });
+    execFileSync('git', ['config', 'user.email', 'tester@dynamic.local'], { cwd: repo, windowsHide: true });
+
+    await fsPatch(repo, 'README.md', '# Dynamic Test\nline 2\n');
+    const c1 = await gitCommit(repo, 'initial commit', { stageAll: true });
+    expect(c1.ok).toBe(true);
+    expect(c1.commitHash).toBeTruthy();
+
+    await fsPatch(repo, 'README.md', '# Dynamic Test\nline 2 updated\nline 3\n');
+    const status = await gitStatus(repo);
+    expect(status.ok).toBe(true);
+    expect(status.branch).toBe('main');
+    expect(status.clean).toBe(false);
+    expect(status.unstaged.map((e) => e.path)).toContain('README.md');
+
+    const diff = await gitDiff(repo);
+    expect(diff.ok).toBe(true);
+    expect(diff.totalAdd).toBeGreaterThanOrEqual(2);
+    expect(diff.files.some((f) => f.path === 'README.md')).toBe(true);
+
+    const c2 = await gitCommit(repo, 'update readme', { paths: ['README.md'] });
+    expect(c2.ok).toBe(true);
+
+    // Worktree create & remove
+    const wtDir = path.join(await createTempDir('dynamic-wt-parent-'), 'wt-feat');
+    const wtCreate = await gitWorktreeCreate(repo, 'agent/test-branch', wtDir);
+    expect(wtCreate.ok).toBe(true);
+    expect(wtCreate.branch).toBe('agent/test-branch');
+    expect(wtCreate.headCommit).toBe(c2.commitHash);
+
+    const wtRead = await fsRead(wtDir, 'README.md');
+    expect(wtRead.content).toContain('line 2 updated');
+
+    const wtRemove = await gitWorktreeRemove(repo, wtDir, { force: true });
+    expect(wtRemove.ok).toBe(true);
+  });
+});
+
+describe('primitives/exec: cross-platform execRun', () => {
+  it('executes a real command on the current OS and streams stdout', async () => {
+    const chunks: string[] = [];
+    const res = await execRun({
+      command: process.execPath,
+      args: ['-e', 'console.log("dynamic-worker-ok"); console.error("warn-line");'],
+      onData: (chunk) => chunks.push(`${chunk.stream}:${chunk.data}`),
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.exitCode).toBe(0);
+    expect(res.stdout.trim()).toBe('dynamic-worker-ok');
+    expect(res.stderr.trim()).toBe('warn-line');
+    expect(chunks.some((c) => c.includes('dynamic-worker-ok'))).toBe(true);
+  });
+
+  it('aborts a long-running command via AbortSignal', async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 120);
+
+    const res = await execRun({
+      command: process.execPath,
+      args: ['-e', 'setTimeout(() => console.log("late"), 10000);'],
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+
+    expect(res.ok).toBe(false);
+    expect(res.aborted).toBe(true);
+  });
+});
+
+describe('capabilities: node discovery', () => {
+  it('discovers OS, arch, host metrics, and local CLIs cleanly without throwing', async () => {
+    const discovered = await discoverNodeCapabilities({
+      workerId: 'test-node-1',
+      workerName: 'Test Node',
+      cliTimeoutMs: 1500,
+      skipTailscale: true,
+    });
+
+    expect(() => DeviceNodeSchema.parse(discovered.device)).not.toThrow();
+    expect(discovered.device.id).toBe('test-node-1');
+    expect(['macos', 'windows', 'linux']).toContain(discovered.device.os);
+    expect(discovered.device.arch).toBe(os.arch());
+    expect(discovered.device.capabilities).toContain('fs');
+    expect(discovered.device.capabilities).toContain('git');
+    expect(discovered.device.capabilities).toContain('exec');
+    expect(discovered.device.mem[1]).toBeGreaterThan(0);
+    expect(discovered.device.disk[1]).toBeGreaterThan(0);
+  });
+});
+
+describe('WorkerDaemon: WebSocket RPC dispatch, explicit sandbox opt-in, reconnect & env config', () => {
+  it('resolves Hub URL and isolation config from environment variables', () => {
+    const devCfg = resolveWorkerConfigFromEnv({
+      DYNAMIC_PORT: '5174',
+      DYNAMIC_WORKER_TOKEN: 'dev-secret',
+      DYNAMIC_WORKER_ID: 'win-dev-1',
+    });
+    expect(devCfg.hubUrl).toBe('ws://127.0.0.1:5174/ws/worker');
+    expect(devCfg.token).toBe('dev-secret');
+    expect(devCfg.workerId).toBe('win-dev-1');
+
+    const explicitCfg = resolveWorkerConfigFromEnv({
+      DYNAMIC_HUB_URL: 'wss://dynamic.tailnet.ts.net/ws/worker',
+      DYNAMIC_PORT: '5174',
+    });
+    expect(explicitCfg.hubUrl).toBe('wss://dynamic.tailnet.ts.net/ws/worker');
+  });
+
+  it('registers on connect and executes fs.read, exec.run, explicit sandbox cli.turn, and rejects missing native CLI', async () => {
+    const root = await createTempDir('dynamic-daemon-');
+    await fsPatch(root, 'hello.txt', 'hello from worker test\n');
+
+    const sockets: MockWorkerSocket[] = [];
+
+    // Mock an unavailable native `claude` driver so we verify ZERO silent fallback to sandbox
+    const missingClaudeDriver: CliProviderAdapter = {
+      provider: 'claude',
+      probe: async () => ({
+        provider: 'claude',
+        installed: false,
+        supportsStreaming: true,
+        supportsResume: true,
+        supportsAcp: false,
+        defaultSandbox: 'workspace-write',
+      }),
+      runTurn: async () => {
+        throw new Error('Should never run when probe().installed === false');
+      },
+    };
+
+    const cliRunner = new WorkerCliRunner({
+      gatewayOptions: {
+        drivers: { claude: missingClaudeDriver },
+      },
+      sandboxStepDelayMs: 0,
+    });
+
+    const daemon = new WorkerDaemon({
+      hubUrl: 'ws://127.0.0.1:5173/ws/worker',
+      token: 'tok-test-123',
+      workerId: 'worker-test-node',
+      defaultCwd: root,
+      reconnectInitialDelayMs: 60,
+      reconnectMaxDelayMs: 240,
+      heartbeatIntervalMs: 60_000,
+      cliRunner,
+      capabilitiesOptions: {
+        skipTailscale: true,
+        cliTimeoutMs: 1000,
+      },
+      transportFactory: () => {
+        const sock = new MockWorkerSocket();
+        sockets.push(sock);
+        return sock;
+      },
+    });
+
+    await daemon.start();
+    expect(sockets).toHaveLength(1);
+    const sock = sockets[0];
+    sock.simulateOpen();
+
+    // 1. Registered capabilities with token
+    expect(sock.sent).toHaveLength(1);
+    const regMsg = sock.sent[0];
+    expect(regMsg.type).toBe('ws:worker.register');
+    if (regMsg.type === 'ws:worker.register') {
+      expect(regMsg.device.id).toBe('worker-test-node');
+      expect(regMsg.token).toBe('tok-test-123');
+    }
+
+    // 2. Dispatch fs.read job
+    sock.simulateServerMessage({
+      type: 'ws:worker.job',
+      job: {
+        id: 'job-fs-1',
+        kind: 'fs.read',
+        repoPath: root,
+        payload: { path: 'hello.txt' },
+      },
+    });
+
+    await waitForCondition(() =>
+      sock.sent.some((m) => m.type === 'ws:worker.result' && m.result.jobId === 'job-fs-1'),
+    );
+    const fsMsg = sock.sent.find(
+      (m): m is Extract<WsClientMessage, { type: 'ws:worker.result' }> =>
+        m.type === 'ws:worker.result' && m.result.jobId === 'job-fs-1',
+    )!;
+    expect(WorkerJobResultSchema.parse(fsMsg.result).ok).toBe(true);
+    expect((fsMsg.result.data as { content: string }).content).toBe('hello from worker test\n');
+
+    // 3. Dispatch exec.run job
+    sock.simulateServerMessage({
+      type: 'ws:worker.job',
+      job: {
+        id: 'job-exec-1',
+        kind: 'exec.run',
+        repoPath: root,
+        payload: {
+          command: process.execPath,
+          args: ['-e', 'process.stdout.write("rpc-exec-42")'],
+        },
+      },
+    });
+
+    await waitForCondition(() =>
+      sock.sent.some((m) => m.type === 'ws:worker.result' && m.result.jobId === 'job-exec-1'),
+    );
+    const execMsg = sock.sent.find(
+      (m): m is Extract<WsClientMessage, { type: 'ws:worker.result' }> =>
+        m.type === 'ws:worker.result' && m.result.jobId === 'job-exec-1',
+    )!;
+    expect(execMsg.result.ok).toBe(true);
+    expect((execMsg.result.data as { stdout: string }).stdout).toBe('rpc-exec-42');
+
+    // 4. Dispatch cli.turn WITH explicit sandboxMode: true -> streams chunks & succeeds
+    sock.simulateServerMessage({
+      type: 'ws:worker.job',
+      job: {
+        id: 'job-cli-sandbox',
+        kind: 'cli.turn',
+        sessionId: 'sess-sb-1',
+        repoPath: root,
+        payload: {
+          model: 'opus',
+          provider: 'claude',
+          prompt: 'Verify explicit sandbox streaming',
+          sandboxMode: true,
+        },
+      },
+    });
+
+    await waitForCondition(() =>
+      sock.sent.some((m) => m.type === 'ws:worker.result' && m.result.jobId === 'job-cli-sandbox'),
+    );
+    const cliChunks = sock.sent.filter(
+      (m): m is Extract<WsClientMessage, { type: 'ws:worker.chunk' }> =>
+        m.type === 'ws:worker.chunk' && m.jobId === 'job-cli-sandbox',
+    );
+    expect(cliChunks.length).toBeGreaterThanOrEqual(4);
+    expect(cliChunks.some((c) => c.chunk.kind === 'thinking')).toBe(true);
+    expect(cliChunks.some((c) => c.chunk.kind === 'done')).toBe(true);
+
+    const cliSandboxResult = sock.sent.find(
+      (m): m is Extract<WsClientMessage, { type: 'ws:worker.result' }> =>
+        m.type === 'ws:worker.result' && m.result.jobId === 'job-cli-sandbox',
+    )!;
+    expect(cliSandboxResult.result.ok).toBe(true);
+
+    // 5. Dispatch cli.turn WITHOUT sandboxMode -> MUST reject missing CLI (no silent sandbox fallback!)
+    sock.simulateServerMessage({
+      type: 'ws:worker.job',
+      job: {
+        id: 'job-cli-native-missing',
+        kind: 'cli.turn',
+        sessionId: 'sess-native-1',
+        repoPath: root,
+        payload: {
+          model: 'opus',
+          provider: 'claude',
+          prompt: 'Run real claude CLI',
+        },
+      },
+    });
+
+    await waitForCondition(() =>
+      sock.sent.some(
+        (m) => m.type === 'ws:worker.result' && m.result.jobId === 'job-cli-native-missing',
+      ),
+    );
+    const nativeFail = sock.sent.find(
+      (m): m is Extract<WsClientMessage, { type: 'ws:worker.result' }> =>
+        m.type === 'ws:worker.result' && m.result.jobId === 'job-cli-native-missing',
+    )!;
+    expect(nativeFail.result.ok).toBe(false);
+    expect(nativeFail.result.error).toContain('CLI claude 未安装或未登录');
+
+    // 6. Verify exponential backoff & automatic reconnect after drop
+    expect(daemon.computeReconnectDelayMs(0)).toBe(60);
+    expect(daemon.computeReconnectDelayMs(1)).toBe(120);
+    expect(daemon.computeReconnectDelayMs(2)).toBe(240);
+    expect(daemon.computeReconnectDelayMs(5)).toBe(240);
+
+    sock.simulateDrop();
+    expect(daemon.getState()).toBe('reconnecting');
+
+    await waitForCondition(() => sockets.length === 2, 2000);
+    sockets[1].simulateOpen();
+    expect(daemon.getState()).toBe('connected');
+    expect(sockets[1].sent.some((m) => m.type === 'ws:worker.register')).toBe(true);
+
+    await daemon.stop();
+    expect(daemon.getState()).toBe('stopped');
+  });
+
+  it('handles terminal.open / terminal.input / terminal.close and job.abort via WorkerDaemon', async () => {
+    const root = await createTempDir('dynamic-term-');
+    const sockets: MockWorkerSocket[] = [];
+
+    const daemon = new WorkerDaemon({
+      hubUrl: 'ws://127.0.0.1:5173/ws/worker',
+      workerId: 'worker-term-node',
+      defaultCwd: root,
+      capabilitiesOptions: { skipTailscale: true, cliTimeoutMs: 1000 },
+      transportFactory: () => {
+        const sock = new MockWorkerSocket();
+        sockets.push(sock);
+        return sock;
+      },
+    });
+
+    await daemon.start();
+    const sock = sockets[0];
+    sock.simulateOpen();
+
+    // Open interactive shell session
+    const openRes = await daemon.executeJob({
+      id: 'job-term-open',
+      kind: 'terminal.open',
+      repoPath: root,
+      payload: { ptyId: 'pty-test-1', cols: 100, rows: 30 },
+    });
+    expect(openRes.ok).toBe(true);
+    expect((openRes.data as { ptyId: string }).ptyId).toBe('pty-test-1');
+
+    // Send input and wait for streamed ws:terminal.data output
+    const newline = process.platform === 'win32' ? '\r\n' : '\n';
+    const inputRes = await daemon.executeJob({
+      id: 'job-term-in',
+      kind: 'terminal.input',
+      payload: { ptyId: 'pty-test-1', data: `echo dynamic-pty-ping${newline}` },
+    });
+    expect(inputRes.ok).toBe(true);
+
+    await waitForCondition(
+      () =>
+        sock.sent.some(
+          (m) =>
+            m.type === 'ws:terminal.data' &&
+            m.ptyId === 'pty-test-1' &&
+            m.data.includes('dynamic-pty-ping'),
+        ),
+      5000,
+    );
+
+    // Resize and close terminal
+    const resizeRes = await daemon.executeJob({
+      id: 'job-term-resize',
+      kind: 'terminal.resize',
+      payload: { ptyId: 'pty-test-1', cols: 132, rows: 40 },
+    });
+    expect(resizeRes.ok).toBe(true);
+
+    const closeRes = await daemon.executeJob({
+      id: 'job-term-close',
+      kind: 'terminal.close',
+      payload: { ptyId: 'pty-test-1' },
+    });
+    expect(closeRes.ok).toBe(true);
+
+    // Test job.abort on a long-running exec.run
+    const slowJobPromise = daemon.executeJob({
+      id: 'job-slow-exec',
+      kind: 'exec.run',
+      repoPath: root,
+      payload: {
+        command: process.execPath,
+        args: ['-e', 'setTimeout(() => console.log("never"), 10000);'],
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 80));
+    const abortRes = await daemon.executeJob({
+      id: 'job-abort-1',
+      kind: 'job.abort',
+      payload: { targetJobId: 'job-slow-exec' },
+    });
+    expect(abortRes.ok).toBe(true);
+    expect((abortRes.data as { aborted: boolean }).aborted).toBe(true);
+
+    const slowRes = await slowJobPromise;
+    expect(slowRes.ok).toBe(false);
+    expect((slowRes.data as { aborted: boolean }).aborted).toBe(true);
+
+    await daemon.stop();
+  });
+});

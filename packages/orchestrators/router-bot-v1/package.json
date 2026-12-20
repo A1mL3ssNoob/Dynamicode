@@ -1,0 +1,57 @@
+{
+  "name": "@dynamic/router-bot-v1",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./intent-router": {
+      "types": "./dist/intent-router.d.ts",
+      "import": "./dist/intent-router.js"
+    },
+    "./context-handoff": {
+      "types": "./dist/context-handoff.d.ts",
+      "import": "./dist/context-handoff.js"
+    },
+    "./planner-scheduler": {
+      "types": "./dist/planner-scheduler.d.ts",
+      "import": "./dist/planner-scheduler.js"
+    },
+    "./policy-gate": {
+      "types": "./dist/policy-gate.d.ts",
+      "import": "./dist/policy-gate.js"
+    },
+    "./egress-filter": {
+      "types": "./dist/egress-filter.d.ts",
+      "import": "./dist/egress-filter.js"
+    },
+    "./review-agent": {
+      "types": "./dist/review-agent.d.ts",
+      "import": "./dist/review-agent.js"
+    },
+    "./schedule-runner": {
+      "types": "./dist/schedule-runner.d.ts",
+      "import": "./dist/schedule-runner.js"
+    },
+    "./engine": {
+      "types": "./dist/engine.d.ts",
+      "import": "./dist/engine.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@dynamic/integrations": "workspace:*",
+    "@dynamic/model-gateway": "workspace:*",
+    "@dynamic/protocol": "workspace:*",
+    "zod": "^3.24.2"
+  }
+}

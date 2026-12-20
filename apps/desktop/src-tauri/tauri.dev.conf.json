@@ -1,0 +1,16 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Dynamic ADE (Dev)",
+  "identifier": "dev.dynamic.ade.dev",
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Dynamic ADE (Dev)"
+      }
+    ]
+  },
+  "bundle": {
+    "createUpdaterArtifacts": false
+  }
+}
