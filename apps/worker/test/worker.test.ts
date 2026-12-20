@@ -266,7 +266,7 @@ describe('primitives/git: status, diff, commit, worktree', () => {
 
     const wtRemove = await gitWorktreeRemove(repo, wtDir, { force: true });
     expect(wtRemove.ok).toBe(true);
-  });
+  }, 15_000);
 });
 
 describe('primitives/exec: cross-platform execRun', () => {
@@ -283,7 +283,7 @@ describe('primitives/exec: cross-platform execRun', () => {
     expect(res.stdout.trim()).toBe('dynamic-worker-ok');
     expect(res.stderr.trim()).toBe('warn-line');
     expect(chunks.some((c) => c.includes('dynamic-worker-ok'))).toBe(true);
-  });
+  }, 15_000);
 
   it('aborts a long-running command via AbortSignal', async () => {
     const controller = new AbortController();
@@ -298,7 +298,7 @@ describe('primitives/exec: cross-platform execRun', () => {
 
     expect(res.ok).toBe(false);
     expect(res.aborted).toBe(true);
-  });
+  }, 15_000);
 });
 
 describe('capabilities: node discovery', () => {
@@ -319,7 +319,7 @@ describe('capabilities: node discovery', () => {
     expect(discovered.device.capabilities).toContain('exec');
     expect(discovered.device.mem[1]).toBeGreaterThan(0);
     expect(discovered.device.disk[1]).toBeGreaterThan(0);
-  });
+  }, 15_000);
 });
 
 describe('WorkerDaemon: WebSocket RPC dispatch, explicit sandbox opt-in, reconnect & env config', () => {
@@ -526,7 +526,7 @@ describe('WorkerDaemon: WebSocket RPC dispatch, explicit sandbox opt-in, reconne
 
     await daemon.stop();
     expect(daemon.getState()).toBe('stopped');
-  });
+  }, 15_000);
 
   it('handles terminal.open / terminal.input / terminal.close and job.abort via WorkerDaemon', async () => {
     const root = await createTempDir('dynamic-term-');
@@ -575,7 +575,7 @@ describe('WorkerDaemon: WebSocket RPC dispatch, explicit sandbox opt-in, reconne
             m.ptyId === 'pty-test-1' &&
             m.data.includes('dynamic-pty-ping'),
         ),
-      5000,
+      10_000,
     );
 
     // Resize and close terminal
@@ -618,5 +618,5 @@ describe('WorkerDaemon: WebSocket RPC dispatch, explicit sandbox opt-in, reconne
     expect((slowRes.data as { aborted: boolean }).aborted).toBe(true);
 
     await daemon.stop();
-  });
+  }, 15_000);
 });

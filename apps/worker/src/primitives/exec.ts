@@ -106,8 +106,27 @@ export function resolveDefaultShell(
 
     return {
       executable: psExe,
-      execArgs: (cmd) => ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', cmd],
-      interactiveArgs: ['-NoLogo', '-NoProfile', '-Command', '-'],
+      execArgs: (cmd) => [
+        '-NoLogo',
+        '-NoProfile',
+        '-NonInteractive',
+        '-InputFormat',
+        'Text',
+        '-OutputFormat',
+        'Text',
+        '-Command',
+        cmd,
+      ],
+      interactiveArgs: [
+        '-NoLogo',
+        '-NoProfile',
+        '-InputFormat',
+        'Text',
+        '-OutputFormat',
+        'Text',
+        '-Command',
+        '-',
+      ],
       kind: 'powershell',
     };
   }
@@ -152,12 +171,18 @@ export function terminateProcessTree(child: ChildProcess): void {
 
   if (process.platform === 'win32') {
     try {
-      execFile('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true }, () => {
-        // Ignore taskkill exit errors if process already exited
+      execFile('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true }, (err) => {
+        if (err && child.exitCode === null && !child.killed) {
+          try {
+            child.kill();
+          } catch {
+            // Ignore already exited
+          }
+        }
       });
     } catch {
       try {
-        child.kill('SIGTERM');
+        child.kill();
       } catch {
         // Ignore
       }
@@ -491,6 +516,8 @@ export class TerminalSessionManager {
     this.sessions.delete(ptyId);
     try {
       entry.child.stdin?.end();
+      entry.child.stdout?.destroy();
+      entry.child.stderr?.destroy();
     } catch {
       // Ignore
     }
