@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { createReadStream, createWriteStream } from 'node:fs';
+import { createReadStream, createWriteStream, unlinkSync } from 'node:fs';
 import { mkdir, rename, rm } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { z } from 'zod';
@@ -109,6 +109,7 @@ export type FetchLike = (
 export interface ReleaseManagerOptions {
   initialState: ReleaseState;
   repo?: string;
+  runningVersion?: string;
   currentBuildTag?: string;
   maxKeptVersions?: number;
   fetchImpl?: FetchLike;
@@ -699,6 +700,109 @@ export class ReleaseManager {
     this.downloadTimeoutMs = options.downloadTimeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS;
     this.platform = options.platform ?? process.platform;
     this.arch = options.arch ?? process.arch;
+
+    if (options.runningVersion) {
+      this.reconcileRunningVersion(options.runningVersion, this.currentBuildTag);
+    }
+  }
+
+  /**
+   * Reconcile persisted ReleaseState with the actual running binary version.
+   *
+   * - Always updates `currentVersion` to `runningVersion`.
+   * - Ensures `runningVersion` is present in `keptVersions` (prepended, capped to `maxKeptVersions`).
+   * - Clears stale `available*` / `downloadedPath` / `phase` state (and best-effort removes the
+   *   stale downloaded installer file on disk) whenever the pending update is NOT strictly newer
+   *   than `runningVersion`.
+   *
+   * Returns `true` if any field changed so callers (e.g. Hub on startup) can persist it.
+   */
+  reconcileRunningVersion(runningVersion: string, currentBuildTag?: string): boolean {
+    const normalizedRunning = runningVersion.trim().replace(/^v/i, '');
+    if (!normalizedRunning) return false;
+
+    const effectiveBuildTag = currentBuildTag ?? this.currentBuildTag;
+    let changed = false;
+
+    const previousVersion = this.state.currentVersion;
+    if (previousVersion !== normalizedRunning) {
+      this.state.currentVersion = normalizedRunning;
+      changed = true;
+    }
+
+    if (!this.state.keptVersions.includes(normalizedRunning)) {
+      const nextKept = [
+        normalizedRunning,
+        ...(previousVersion && previousVersion !== normalizedRunning ? [previousVersion] : []),
+        ...this.state.keptVersions,
+      ];
+      const deduped: string[] = [];
+      for (const ver of nextKept) {
+        if (ver && !deduped.includes(ver)) {
+          deduped.push(ver);
+        }
+        if (deduped.length >= this.maxKeptVersions) break;
+      }
+      this.state.keptVersions = deduped;
+      changed = true;
+    }
+
+    const hasPendingUpdateState =
+      this.state.availableVersion !== null ||
+      this.state.availableTag !== undefined ||
+      this.state.availableUrl !== undefined ||
+      this.state.availableAssetName !== undefined ||
+      this.state.availableAssetSize !== undefined ||
+      this.state.availableDownloadUrl !== undefined ||
+      this.state.availableSha256 !== undefined ||
+      this.state.downloadedPath !== undefined ||
+      this.state.downloadProgress !== undefined ||
+      this.state.phase === 'ready' ||
+      this.state.phase === 'downloading' ||
+      this.state.phase === 'installing';
+
+    if (hasPendingUpdateState) {
+      const candidateTag = this.state.availableTag ?? this.state.availableVersion ?? '';
+      const assetVersion =
+        (this.state.availableAssetName
+          ? extractSemverFromAssetName(this.state.availableAssetName)
+          : null) ??
+        (this.state.downloadedPath
+          ? extractSemverFromAssetName(this.state.downloadedPath)
+          : null) ??
+        (this.state.availableVersion && isSemverLike(this.state.availableVersion)
+          ? this.state.availableVersion
+          : null) ??
+        undefined;
+
+      const stillNewer =
+        Boolean(candidateTag || assetVersion) &&
+        isReleaseNewer(candidateTag, normalizedRunning, effectiveBuildTag, assetVersion);
+
+      if (!stillNewer) {
+        if (this.state.downloadedPath) {
+          try {
+            unlinkSync(this.state.downloadedPath);
+          } catch {
+            // Best-effort cleanup; ignore missing file or permission errors.
+          }
+        }
+        this.state.availableVersion = null;
+        this.state.availableTag = undefined;
+        this.state.availableUrl = undefined;
+        this.state.availableAssetName = undefined;
+        this.state.availableAssetSize = undefined;
+        this.state.availableDownloadUrl = undefined;
+        this.state.availableSha256 = undefined;
+        this.state.downloadedPath = undefined;
+        this.state.downloadProgress = undefined;
+        this.state.phase = null;
+        this.state.error = null;
+        changed = true;
+      }
+    }
+
+    return changed;
   }
 
   getState(): ReleaseState {

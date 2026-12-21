@@ -8,6 +8,7 @@ import {
   formatScore,
   resolveRouteModel,
 } from './pareto';
+import { formatElapsed, useElapsedSeconds } from './useElapsedSeconds';
 
 export interface BenchViewProps {
   snapshot: WorkspaceSnapshot;
@@ -27,12 +28,32 @@ const OVERVIEW_DOMAINS: OverviewDomainCol[] = [
   {
     id: 'code',
     label: '编程',
-    benchIds: ['swe', 'swe-bash', 'swe-multilingual', 'lcb', 'swe-lite', 'tb', 'mainbot-code', 'code'],
+    benchIds: ['lcb', 'swe', 'swe-bash', 'swe-multilingual', 'mainbot-code', 'code'],
   },
   {
     id: 'reason',
     label: '推理',
     benchIds: ['livebench-reasoning', 'gpqa', 'hle', 'mainbot-reason', 'reason'],
+  },
+  {
+    id: 'front',
+    label: '前端',
+    benchIds: ['livebench-design', 'webdev', 'mainbot-front', 'front'],
+  },
+  {
+    id: 'agent',
+    label: '工具',
+    benchIds: ['livebench-agent', 'tau', 'osworld', 'browse', 'mainbot-agent', 'agent'],
+  },
+  {
+    id: 'data',
+    label: '数据',
+    benchIds: ['livebench-data', 'livebench-research', 'simpleqa', 'mainbot-data', 'mainbot-fact', 'data', 'fact'],
+  },
+  {
+    id: 'math',
+    label: '数学',
+    benchIds: ['livebench-math', 'math', 'aime', 'mainbot-math'],
   },
   {
     id: 'long',
@@ -42,22 +63,7 @@ const OVERVIEW_DOMAINS: OverviewDomainCol[] = [
   {
     id: 'vision',
     label: '视觉',
-    benchIds: ['swe-multimodal', 'livebench-design', 'mmmu', 'screenspot', 'mainbot-vision', 'vision'],
-  },
-  {
-    id: 'math',
-    label: '数学',
-    benchIds: ['livebench-math', 'math', 'aime', 'mainbot-math'],
-  },
-  {
-    id: 'agent',
-    label: '工具',
-    benchIds: ['livebench-agent', 'tau', 'osworld', 'browse', 'mainbot-agent', 'agent'],
-  },
-  {
-    id: 'fact',
-    label: '数据',
-    benchIds: ['livebench-data', 'livebench-research', 'simpleqa', 'mainbot-data', 'mainbot-fact', 'data', 'fact'],
+    benchIds: ['swe-multimodal', 'mmmu', 'screenspot', 'mainbot-vision', 'vision'],
   },
   { id: 'speed', label: '成本', benchIds: [], isCost: true },
 ];
@@ -84,16 +90,24 @@ function resolveModelAgent(model: ModelDefinition): string {
   return model.vendor;
 }
 
-function pickDomainScore(
+/**
+ * Choose ONE single unified benchmark for an entire Overview column so every row
+ * in that column is strictly evaluated under the exact same benchmark cohort
+ * (never mixing e.g. SWE-bench Verified for one row and LiveBench for another).
+ */
+function resolveColumnBenchmark(
   snapshot: WorkspaceSnapshot,
   col: OverviewDomainCol,
-  modelId: string,
-): { score: number; bench: ModelBenchmark; targetBenchId: string } | null {
+  models: ModelDefinition[],
+): ModelBenchmark | null {
+  if (col.isCost) return null;
   for (const bId of col.benchIds) {
     const b = snapshot.benchmarks[bId];
-    if (b && typeof b.scores[modelId] === 'number' && !Number.isNaN(b.scores[modelId])) {
-      return { score: b.scores[modelId], bench: b, targetBenchId: b.id };
-    }
+    if (!b) continue;
+    const hasAnyVisibleScore = models.some(
+      (m) => typeof b.scores[m.id] === 'number' && !Number.isNaN(b.scores[m.id]),
+    );
+    if (hasAnyVisibleScore) return b;
   }
   return null;
 }
@@ -121,8 +135,27 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
   const [sortCol, setSortCol] = useState<string>('default');
   const [sortDir, setSortDir] = useState<SortDir>('desc');
   const [refreshMode, setRefreshMode] = useState<'fast' | 'mainbot' | null>(null);
+  const [lastRefreshMainBot, setLastRefreshMainBot] = useState(false);
+  const [refreshSummary, setRefreshSummary] = useState<string | null>(null);
   const [refreshError, setRefreshError] = useState<string | null>(null);
   const [showHidden, setShowHidden] = useState(false);
+  const [unscoredOpen, setUnscoredOpen] = useState(false);
+  const [researchSessionId, setResearchSessionId] = useState<string | null>(null);
+  const refreshElapsed = useElapsedSeconds(refreshMode !== null);
+
+  // Detect any active or recently created Main Bot benchmark research session
+  const activeResearchSession = useMemo(() => {
+    const running = snapshot.sessions.find(
+      (s) =>
+        s.status === 'run' &&
+        (s.id === researchSessionId || s.title.includes('主 Bot 联网')),
+    );
+    if (running) return running;
+    if (researchSessionId) {
+      return snapshot.sessions.find((s) => s.id === researchSessionId) ?? null;
+    }
+    return null;
+  }, [snapshot.sessions, researchSessionId]);
 
   // Inline score editor state
   const [editingCell, setEditingCell] = useState<{
@@ -177,37 +210,55 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
   const handleRefresh = async (useMainBot: boolean) => {
     if (refreshing) return;
     setRefreshMode(useMainBot ? 'mainbot' : 'fast');
+    setLastRefreshMainBot(useMainBot);
     setRefreshError(null);
+    setRefreshSummary(null);
     const beforePicks = { ...currentPicks };
-    const res = await dispatchAction('benchmark.refresh', {
+    const res = await dispatchAction<{
+      sessionId?: string;
+      sourcesSucceeded?: string[];
+      matchedScores?: number;
+      benchCount?: number;
+    }>('benchmark.refresh', {
       useMainBot,
       sources: snapshot.settings.benchmarks.sources,
     });
+    if (useMainBot && res.data?.sessionId) {
+      setResearchSessionId(res.data.sessionId);
+    } else if (useMainBot) {
+      const nextSnap = res.snapshot ?? snapshot;
+      const latestResearch = nextSnap.sessions.find((s) =>
+        s.title.includes('主 Bot 联网'),
+      );
+      if (latestResearch) {
+        setResearchSessionId(latestResearch.id);
+      }
+    }
     setRefreshMode(null);
     if (!res.ok) {
       const errMsg = res.error || '拉取真实评测数据失败，请检查网络连接';
       setRefreshError(errMsg);
       return;
     }
+    const nextSnap = res.snapshot ?? snapshot;
+    const sourcesText = res.data?.sourcesSucceeded?.length
+      ? `来源：${res.data.sourcesSucceeded.join(' / ')}`
+      : `${Object.keys(nextSnap.benchmarks).length} 项同榜评测已同步`;
+    const changes: string[] = [];
+    for (const rule of Object.values(nextSnap.routingRules)) {
+      const after = resolveRouteModel(rule, nextSnap);
+      const prev = beforePicks[rule.id];
+      if (prev && after.modelId && prev.modelId && prev.modelId !== after.modelId) {
+        changes.push(`${rule.name}: ${prev.modelName} → ${after.modelName}`);
+      }
+    }
+    const summaryMsg =
+      changes.length > 0
+        ? `评测已更新（${sourcesText}），类别推荐变化：${changes.join('；')}`
+        : res.toast || `评测已更新（${sourcesText}）`;
+    setRefreshSummary(summaryMsg);
     if (!res.toast) {
-      const nextSnap = res.snapshot ?? snapshot;
-      const changes: string[] = [];
-      for (const rule of Object.values(nextSnap.routingRules)) {
-        const after = resolveRouteModel(rule, nextSnap);
-        const prev = beforePicks[rule.id];
-        if (prev && after.modelId && prev.modelId && prev.modelId !== after.modelId) {
-          changes.push(`${rule.name}: ${prev.modelName} → ${after.modelName}`);
-        }
-      }
-      if (changes.length > 0) {
-        showToast(`真实评测已更新，类别推荐已变化：${changes.join('；')}`);
-      } else {
-        showToast(
-          useMainBot
-            ? '主 Bot 已完成联网补全评测数据'
-            : '已从官方源拉取最新真实评测与价格数据',
-        );
-      }
+      showToast(summaryMsg);
     }
   };
 
@@ -350,12 +401,34 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
     </div>
   );
 
-  // Render 8-domain Multi-Domain Matrix (Overview)
+  // Render Multi-Domain Matrix (Overview) — strictly ONE single unified benchmark per column!
   const renderOverviewMatrix = () => {
     if (!hasModels) return renderNoModelsCard();
 
     const arrow = (col: string) =>
       sortCol === col ? (sortDir === 'desc' ? ' ↓' : ' ↑') : '';
+
+    // Resolve exactly ONE single benchmark per column across all visible models
+    const resolvedCols = OVERVIEW_DOMAINS.map((col) => ({
+      ...col,
+      bench: resolveColumnBenchmark(snapshot, col, visibleModels),
+    }));
+
+    // Hide empty non-cost columns once real benchmarks have been fetched so the matrix stays crisp & dense
+    const activeOverviewCols = hasAnyBenchmarks
+      ? resolvedCols.filter((c) => c.isCost || c.bench !== null)
+      : resolvedCols;
+
+    const nonCostActiveCols = activeOverviewCols.filter((c) => !c.isCost);
+
+    const getColScore = (
+      col: (typeof resolvedCols)[number],
+      modelId: string,
+    ): number | undefined => {
+      if (!col.bench) return undefined;
+      const v = col.bench.scores[modelId];
+      return typeof v === 'number' && !Number.isNaN(v) ? v : undefined;
+    };
 
     const sortedModels = visibleModels.slice().sort((a, b) => {
       if (sortCol === 'speed') {
@@ -363,24 +436,22 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
         const pb = snapshot.modelPrices[b.id]?.inputPerM ?? Infinity;
         return sortDir === 'asc' ? pa - pb : pb - pa;
       }
-      const colObj = OVERVIEW_DOMAINS.find((c) => c.id === sortCol);
+      const colObj = activeOverviewCols.find((c) => c.id === sortCol);
       if (colObj && !colObj.isCost) {
-        const sa = pickDomainScore(snapshot, colObj, a.id)?.score;
-        const sb = pickDomainScore(snapshot, colObj, b.id)?.score;
+        const sa = getColScore(colObj, a.id);
+        const sb = getColScore(colObj, b.id);
         if (sa === undefined && sb === undefined) return 0;
         if (sa === undefined) return 1;
         if (sb === undefined) return -1;
         return sortDir === 'desc' ? sb - sa : sa - sb;
       }
-      // Default: models with more verified scores / higher average score first
       const scoreSummary = (mId: string) => {
         let sum = 0;
         let count = 0;
-        for (const c of OVERVIEW_DOMAINS) {
-          if (c.isCost) continue;
-          const hit = pickDomainScore(snapshot, c, mId);
-          if (hit) {
-            sum += hit.score;
+        for (const c of nonCostActiveCols) {
+          const val = getColScore(c, mId);
+          if (val !== undefined) {
+            sum += val;
             count += 1;
           }
         }
@@ -390,6 +461,85 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
     });
 
     const allBenches = Object.values(snapshot.benchmarks);
+    const scoredModels = sortedModels.filter((m) =>
+      nonCostActiveCols.some((c) => getColScore(c, m.id) !== undefined),
+    );
+    const unscoredModels = sortedModels.filter(
+      (m) => !nonCostActiveCols.some((c) => getColScore(c, m.id) !== undefined),
+    );
+    const activeOverviewCohorts = Array.from(
+      new Set(
+        nonCostActiveCols
+          .map((c) => c.bench?.cohort || c.bench?.src)
+          .filter((x): x is string => Boolean(x)),
+      ),
+    );
+
+    const renderOverviewRow = (m: ModelDefinition, rankIdx: number | null) => {
+      const price = snapshot.modelPrices[m.id];
+      return (
+        <tr key={m.id} className={rankIdx === 0 ? 'top' : ''}>
+          {rankIdx !== null && <td className="rk num">{rankIdx + 1}</td>}
+          <td className="bm">{m.name}</td>
+          {activeOverviewCols.map((col) => {
+            if (col.isCost) {
+              return (
+                <td
+                  key={col.id}
+                  className="num ra"
+                  data-tip={
+                    price
+                      ? `输入 $${price.inputPerM}/M · 输出 $${price.outputPerM}/M`
+                      : '暂无价格数据'
+                  }
+                >
+                  {price ? `$${price.inputPerM}` : <span className="muted">—</span>}
+                </td>
+              );
+            }
+
+            const score = getColScore(col, m.id);
+            const targetBenchId = col.bench?.id ?? col.benchIds[0] ?? col.id;
+            const isEditing =
+              editingCell?.modelId === m.id &&
+              editingCell?.benchmarkId === targetBenchId &&
+              editingCell?.domain === col.id;
+
+            return (
+              <td
+                key={col.id}
+                className="num ra"
+                style={{ cursor: 'pointer' }}
+                data-tip={
+                  col.bench && score !== undefined
+                    ? `${col.bench.name} · 同榜口径：${col.bench.cohort || col.bench.src}${col.bench.fetchedAt ? ` (${col.bench.fetchedAt})` : ''} · 点击编辑`
+                    : `点击手动录入「${col.label}」分数 (0-100)`
+                }
+                onClick={() => {
+                  if (!isEditing) {
+                    startEditingCell(
+                      m.id,
+                      targetBenchId,
+                      col.id,
+                      score,
+                      col.bench?.unit ?? '%',
+                    );
+                  }
+                }}
+              >
+                {isEditing ? (
+                  renderInlineEditor()
+                ) : col.bench && score !== undefined ? (
+                  <span>{formatScore(col.bench, score)}</span>
+                ) : (
+                  <span className="muted">—</span>
+                )}
+              </td>
+            );
+          })}
+        </tr>
+      );
+    };
 
     return (
       <>
@@ -397,18 +547,31 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
           <div className="card row" style={{ padding: '12px 14px', marginBottom: 12 }}>
             <Icon name="info" size="sm" />
             <span className="grow muted" style={{ fontSize: 13.5 }}>
-              尚未拉取官方评测。点右上角「更新评测」从 SWE-bench / LiveBench / OpenRouter 拉取，或点「主 Bot 联网补全」，也可点击任意单元格手动录入。
+              尚未拉取官方评测。点右上角「更新评测」从 SWE-bench / LiveBench / OpenRouter 拉取，或点「主 Bot 联网补全」，也可点击下方任意模型手动录入。
             </span>
           </div>
         )}
 
+        {activeOverviewCohorts.length > 0 && (
+          <div className="row" style={{ gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
+            <span className="muted" style={{ fontSize: 12.5 }}>
+              同榜口径：
+            </span>
+            {activeOverviewCohorts.map((c) => (
+              <span key={c} className="tag" style={{ fontSize: 12 }}>
+                {c}
+              </span>
+            ))}
+          </div>
+        )}
+
         <div className="card table-scroll">
-          <table className="bench-table">
+          <table className="bench-table rank-table">
             <thead>
               <tr>
                 <th className="rk">#</th>
                 <th>模型</th>
-                {OVERVIEW_DOMAINS.map((col) => (
+                {activeOverviewCols.map((col) => (
                   <th key={col.id} className="ra">
                     <button
                       type="button"
@@ -418,86 +581,64 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
                       {col.label}
                       {arrow(col.id)}
                     </button>
+                    {col.bench && (
+                      <div className="wt" style={{ fontSize: 11, marginTop: 2 }}>
+                        {col.bench.cohort || col.bench.name}
+                      </div>
+                    )}
                   </th>
                 ))}
               </tr>
             </thead>
             <tbody>
-              {sortedModels.map((m, idx) => {
-                const price = snapshot.modelPrices[m.id];
-                return (
-                  <tr key={m.id} className={idx === 0 && hasAnyBenchmarks ? 'top' : ''}>
-                    <td className="rk num">{idx + 1}</td>
-                    <td className="bm">{m.name}</td>
-                    {OVERVIEW_DOMAINS.map((col) => {
-                      if (col.isCost) {
-                        return (
-                          <td
-                            key={col.id}
-                            className="num ra"
-                            data-tip={
-                              price
-                                ? `输入 $${price.inputPerM}/M · 输出 $${price.outputPerM}/M`
-                                : '暂无价格数据'
-                            }
-                          >
-                            {price ? (
-                              `$${price.inputPerM}`
-                            ) : (
-                              <span className="muted">—</span>
-                            )}
-                          </td>
-                        );
-                      }
-
-                      const hit = pickDomainScore(snapshot, col, m.id);
-                      const targetBenchId =
-                        hit?.targetBenchId ??
-                        col.benchIds.find((id) => Boolean(snapshot.benchmarks[id])) ??
-                        col.id;
-                      const isEditing =
-                        editingCell?.modelId === m.id &&
-                        editingCell?.benchmarkId === targetBenchId &&
-                        editingCell?.domain === col.id;
-
-                      return (
-                        <td
-                          key={col.id}
-                          className="num ra"
-                          style={{ cursor: 'pointer' }}
-                          data-tip={
-                            hit
-                              ? `${hit.bench.name} · 来源：${hit.bench.src}${hit.bench.fetchedAt ? ` (${hit.bench.fetchedAt})` : ''} · 点击编辑`
-                              : `点击手动录入「${col.label}」分数 (0-100)`
-                          }
-                          onClick={() => {
-                            if (!isEditing) {
-                              startEditingCell(
-                                m.id,
-                                targetBenchId,
-                                col.id,
-                                hit?.score,
-                                hit?.bench.unit ?? '%',
-                              );
-                            }
-                          }}
-                        >
-                          {isEditing ? (
-                            renderInlineEditor()
-                          ) : hit ? (
-                            <span>{formatScore(hit.bench, hit.score)}</span>
-                          ) : (
-                            <span className="muted">—</span>
-                          )}
-                        </td>
-                      );
-                    })}
-                  </tr>
-                );
-              })}
+              {scoredModels.length === 0 ? (
+                <tr>
+                  <td colSpan={activeOverviewCols.length + 2}>
+                    <div className="empty" style={{ padding: '24px 12px' }}>
+                      暂无同榜实测成绩 · 仅对有真实评测分数的模型进行排名
+                    </div>
+                  </td>
+                </tr>
+              ) : (
+                scoredModels.map((m, idx) => renderOverviewRow(m, idx))
+              )}
             </tbody>
           </table>
         </div>
+
+        {unscoredModels.length > 0 && (
+          <div style={{ marginTop: 12 }}>
+            <button
+              type="button"
+              className="text-btn"
+              style={{ fontSize: 13 }}
+              onClick={() => setUnscoredOpen((v) => !v)}
+            >
+              <Icon name={unscoredOpen ? 'down' : 'right'} size="xs" />
+              另有 {unscoredModels.length} 个模型暂无同榜实测成绩 · {unscoredOpen ? '收起' : '展开查看或手动录入'}
+            </button>
+
+            {unscoredOpen && (
+              <div className="card table-scroll" style={{ marginTop: 8 }}>
+                <table className="bench-table">
+                  <thead>
+                    <tr>
+                      <th>模型（未参与排名）</th>
+                      {activeOverviewCols.map((col) => (
+                        <th key={col.id} className="ra">
+                          {col.label}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {unscoredModels.map((m) => renderOverviewRow(m, null))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="muted" style={{ marginTop: 8, fontSize: 12.5 }}>
           提示：点击表格中任意分数单元格或「—」即可行内手动录入（0–100，Enter 保存，留空清除，Esc 取消）。
@@ -513,7 +654,7 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
                     <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
                       <span style={{ fontWeight: 600 }}>{b.name}</span>
                       <span className="tag" style={{ fontSize: 12 }}>
-                        {b.src}
+                        同榜口径：{b.cohort || b.src}
                       </span>
                       {b.verified && <span className="tag add">已校验</span>}
                       {b.fetchedAt && (
@@ -727,14 +868,114 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
     const arrow = (col: string) =>
       sortCol === col ? (sortDir === 'desc' ? ' ↓' : ' ↑') : '';
 
+    const hasDomainScore = (modelId: string) =>
+      benches.some(
+        (b) => typeof b.scores[modelId] === 'number' && !Number.isNaN(b.scores[modelId]),
+      );
+    const scoredDomainModels = modelsSorted.filter((m) => hasDomainScore(m.id));
+    const unscoredDomainModels = modelsSorted.filter((m) => !hasDomainScore(m.id));
+    const domainCohorts = Array.from(
+      new Set(benches.map((b) => b.cohort || b.src).filter(Boolean)),
+    );
+
+    const renderDomainRow = (m: ModelDefinition, rankIdx: number | null) => {
+      const uses = usesForModel(m.id);
+      return (
+        <tr key={m.id} className={rankIdx === 0 ? 'top' : ''}>
+          {rankIdx !== null && <td className="rk num">{rankIdx + 1}</td>}
+          <td className="bm">{m.name}</td>
+          {displayBenches.map((col) => {
+            const b = col.bench;
+            const val = b?.scores[m.id];
+            const isEditing =
+              editingCell?.modelId === m.id &&
+              editingCell?.benchmarkId === col.id &&
+              editingCell?.domain === activeDom.id;
+
+            if (isEditing) {
+              return <td key={col.id}>{renderInlineEditor()}</td>;
+            }
+
+            if (typeof val !== 'number' || Number.isNaN(val) || !b) {
+              return (
+                <td
+                  key={col.id}
+                  style={{ cursor: 'pointer' }}
+                  data-tip={`点击手动录入 ${col.name} 分数`}
+                  onClick={() =>
+                    startEditingCell(m.id, col.id, activeDom.id, undefined, col.unit)
+                  }
+                >
+                  <span className="muted">—</span>
+                </td>
+              );
+            }
+
+            const vals = Object.values(b.scores).filter(
+              (x) => typeof x === 'number' && !Number.isNaN(x),
+            );
+            const minVal = Math.min(...vals);
+            const maxVal = Math.max(...vals);
+            const lo = minVal * (b.unit === 'Elo' ? 0.97 : 0.8);
+            const span = Math.max(0.001, maxVal - lo);
+            const pct = Math.max(4, Math.min(100, ((val - lo) / span) * 100));
+            const isFirst = rankMaps.get(b.id)?.[0] === m.id;
+            return (
+              <td
+                key={col.id}
+                style={{ cursor: 'pointer' }}
+                data-tip={`同榜口径：${b.cohort || b.src} · 点击编辑分数`}
+                onClick={() =>
+                  startEditingCell(m.id, b.id, activeDom.id, val, b.unit)
+                }
+              >
+                <div className="mcell">
+                  <span className={`num ${isFirst ? 'b1' : ''}`}>
+                    {formatScore(b, val)}
+                  </span>
+                  <span className="mbar">
+                    <i style={{ width: `${pct}%` }} />
+                  </span>
+                </div>
+              </td>
+            );
+          })}
+          <td>
+            {uses.length > 0 ? (
+              uses.map((u) => (
+                <span key={u} className="tag">
+                  {u}
+                </span>
+              ))
+            ) : (
+              <span className="muted">—</span>
+            )}
+          </td>
+        </tr>
+      );
+    };
+
     return (
       <>
         {benches.length === 0 && (
           <div className="card row" style={{ padding: '12px 14px', marginBottom: 12 }}>
             <Icon name="info" size="sm" />
             <span className="grow muted" style={{ fontSize: 13.5 }}>
-              「{activeDom.name}」暂未拉取到官方评测分数。可点「主 Bot 联网补全」检索官方成绩，或直接点击表格中的「—」手动录入。
+              「{activeDom.name}」暂未拉取到官方评测分数。可点「主 Bot 联网补全」检索官方成绩，或展开下方模型手动录入。
             </span>
+          </div>
+        )}
+
+        {domainCohorts.length > 0 && (
+          <div className="row" style={{ gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
+            <span className="muted" style={{ fontSize: 12.5 }}>
+              同榜口径：
+            </span>
+            {domainCohorts.map((c) => (
+              <span key={c} className="tag" style={{ fontSize: 12 }}>
+                {c}
+              </span>
+            ))}
           </div>
         )}
 
@@ -771,85 +1012,53 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
               </tr>
             </thead>
             <tbody>
-              {modelsSorted.map((m, idx) => {
-                const uses = usesForModel(m.id);
-                return (
-                  <tr key={m.id} className={idx === 0 && benches.length > 0 ? 'top' : ''}>
-                    <td className="rk num">{idx + 1}</td>
-                    <td className="bm">{m.name}</td>
-                    {displayBenches.map((col) => {
-                      const b = col.bench;
-                      const val = b?.scores[m.id];
-                      const isEditing =
-                        editingCell?.modelId === m.id &&
-                        editingCell?.benchmarkId === col.id &&
-                        editingCell?.domain === activeDom.id;
-
-                      if (isEditing) {
-                        return <td key={col.id}>{renderInlineEditor()}</td>;
-                      }
-
-                      if (typeof val !== 'number' || Number.isNaN(val) || !b) {
-                        return (
-                          <td
-                            key={col.id}
-                            style={{ cursor: 'pointer' }}
-                            data-tip={`点击手动录入 ${col.name} 分数`}
-                            onClick={() =>
-                              startEditingCell(m.id, col.id, activeDom.id, undefined, col.unit)
-                            }
-                          >
-                            <span className="muted">—</span>
-                          </td>
-                        );
-                      }
-
-                      const vals = Object.values(b.scores).filter(
-                        (x) => typeof x === 'number' && !Number.isNaN(x),
-                      );
-                      const minVal = Math.min(...vals);
-                      const maxVal = Math.max(...vals);
-                      const lo = minVal * (b.unit === 'Elo' ? 0.97 : 0.8);
-                      const span = Math.max(0.001, maxVal - lo);
-                      const pct = Math.max(4, Math.min(100, ((val - lo) / span) * 100));
-                      const isFirst = rankMaps.get(b.id)?.[0] === m.id;
-                      return (
-                        <td
-                          key={col.id}
-                          style={{ cursor: 'pointer' }}
-                          data-tip={`来源：${b.src} · 点击编辑分数`}
-                          onClick={() =>
-                            startEditingCell(m.id, b.id, activeDom.id, val, b.unit)
-                          }
-                        >
-                          <div className="mcell">
-                            <span className={`num ${isFirst ? 'b1' : ''}`}>
-                              {formatScore(b, val)}
-                            </span>
-                            <span className="mbar">
-                              <i style={{ width: `${pct}%` }} />
-                            </span>
-                          </div>
-                        </td>
-                      );
-                    })}
-                    <td>
-                      {uses.length > 0 ? (
-                        uses.map((u) => (
-                          <span key={u} className="tag">
-                            {u}
-                          </span>
-                        ))
-                      ) : (
-                        <span className="muted">—</span>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
+              {scoredDomainModels.length === 0 ? (
+                <tr>
+                  <td colSpan={displayBenches.length + 3}>
+                    <div className="empty" style={{ padding: '24px 12px' }}>
+                      暂无「{activeDom.name}」同榜实测成绩 · 仅对有真实分数的模型进行排名
+                    </div>
+                  </td>
+                </tr>
+              ) : (
+                scoredDomainModels.map((m, idx) => renderDomainRow(m, idx))
+              )}
             </tbody>
           </table>
         </div>
+
+        {unscoredDomainModels.length > 0 && (
+          <div style={{ marginTop: 12 }}>
+            <button
+              type="button"
+              className="text-btn"
+              style={{ fontSize: 13 }}
+              onClick={() => setUnscoredOpen((v) => !v)}
+            >
+              <Icon name={unscoredOpen ? 'down' : 'right'} size="xs" />
+              另有 {unscoredDomainModels.length} 个模型暂无同榜实测成绩 · {unscoredOpen ? '收起' : '展开查看或手动录入'}
+            </button>
+
+            {unscoredOpen && (
+              <div className="card table-scroll" style={{ marginTop: 8 }}>
+                <table className="bench-table">
+                  <thead>
+                    <tr>
+                      <th>模型（未参与排名）</th>
+                      {displayBenches.map((col) => (
+                        <th key={col.id}>{col.name}</th>
+                      ))}
+                      <th>主 Bot 用它做</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {unscoredDomainModels.map((m) => renderDomainRow(m, null))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="muted" style={{ marginTop: 8, fontSize: 12.5 }}>
           点击任意分数或「—」可手动录入或修改（0–100，Enter 保存，留空清除，Esc 取消）。
@@ -865,7 +1074,7 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
                     <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
                       <span style={{ fontWeight: 600 }}>{b.name}</span>
                       <span className="tag" style={{ fontSize: 12 }}>
-                        {b.src}
+                        同榜口径：{b.cohort || b.src}
                       </span>
                       {b.verified && <span className="tag add">官方校验</span>}
                       {b.fetchedAt && (
@@ -925,7 +1134,7 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
               {refreshMode === 'fast' ? (
                 <>
                   <span className="spinner" />
-                  正在拉取官方榜…
+                  正在拉取官方榜单… {formatElapsed(refreshElapsed)}
                 </>
               ) : (
                 <>
@@ -943,7 +1152,7 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
               {refreshMode === 'mainbot' ? (
                 <>
                   <span className="spinner" />
-                  主 Bot 正在联网补全…
+                  主 Bot 正在会话中联网查证… {formatElapsed(refreshElapsed)}
                 </>
               ) : (
                 <>
@@ -958,6 +1167,75 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
 
       <div className="main-body scroll">
         <div className="page narrow" style={{ paddingTop: 0 }}>
+          {(refreshMode === 'mainbot' || activeResearchSession) && (
+            <div
+              className="card row"
+              style={{
+                padding: '10px 14px',
+                marginBottom: 12,
+                boxShadow: '0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent)',
+              }}
+            >
+              {refreshMode === 'mainbot' || activeResearchSession?.status === 'run' ? (
+                <span className="spinner" />
+              ) : (
+                <span style={{ color: 'var(--ok)', display: 'grid' }}>
+                  <Icon name="okCircle" size="sm" />
+                </span>
+              )}
+              <div className="col grow" style={{ gap: 2 }}>
+                <span style={{ fontWeight: 600, fontSize: 13.5 }}>
+                  {refreshMode === 'mainbot'
+                    ? `主 Bot 正在会话中联网查证… ${formatElapsed(refreshElapsed)}`
+                    : activeResearchSession?.status === 'run'
+                      ? '主 Bot 正在会话中联网查证（全程透明可查）'
+                      : '主 Bot 联网补全已完成'}
+                </span>
+                <span className="muted" style={{ fontSize: 12.5 }}>
+                  {activeResearchSession
+                    ? `${activeResearchSession.title} · ${activeResearchSession.state}`
+                    : '点击右侧按钮可实时查看主 Bot 的检索提示词、工具调用与原始回复'}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => {
+                  const sid = activeResearchSession?.id || researchSessionId;
+                  navigate(sid ? `#/sessions/${encodeURIComponent(sid)}` : '#/sessions');
+                }}
+              >
+                查看主 Bot 实时会话 →
+              </button>
+            </div>
+          )}
+
+          {refreshSummary && !refreshError && (
+            <div
+              className="card row"
+              style={{
+                padding: '10px 14px',
+                marginBottom: 12,
+                boxShadow: '0 0 0 1px color-mix(in srgb, var(--ok) 35%, transparent)',
+              }}
+            >
+              <span style={{ color: 'var(--ok)', display: 'grid' }}>
+                <Icon name="okCircle" size="sm" />
+              </span>
+              <span className="grow" style={{ fontSize: 13.5 }}>
+                {refreshSummary}
+              </span>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="关闭提示"
+                onClick={() => setRefreshSummary(null)}
+              >
+                <Icon name="x" size="xs" />
+              </button>
+            </div>
+          )}
+
           {refreshError && (
             <div
               className="card row"
@@ -970,6 +1248,14 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
             >
               <Icon name="alert" size="sm" />
               <span className="grow">{refreshError}</span>
+              <button
+                type="button"
+                className="btn"
+                disabled={refreshing}
+                onClick={() => void handleRefresh(lastRefreshMainBot)}
+              >
+                重试
+              </button>
               <button
                 type="button"
                 className="icon-btn"

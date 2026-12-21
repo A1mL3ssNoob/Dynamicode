@@ -712,6 +712,87 @@ describe('ReleaseManager (idle gating, rollback, GitHub check, SHA-256)', () => 
     expect(upToDateRes.updateAvailable).toBe(false);
   });
 
+  it('reconciles stale persisted 0.1.0 snapshot when running 0.1.1 and cleans up stale downloaded installer', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dynamic-reconcile-'));
+    try {
+      const staleInstaller = join(dir, 'Dynamicode_0.1.1_x64-setup.exe');
+      writeFileSync(staleInstaller, 'fake-installer-bytes', 'utf8');
+      expect(existsSync(staleInstaller)).toBe(true);
+
+      const staleState = {
+        ...makeReleaseState(),
+        currentVersion: '0.1.0',
+        keptVersions: ['0.1.0'],
+        availableVersion: '0.1.1',
+        availableTag: 'v0.1.1',
+        availableUrl: 'https://github.com/A1mL3ssNoob/Dynamicode/releases/tag/v0.1.1',
+        availableAssetName: 'Dynamicode_0.1.1_x64-setup.exe',
+        availableAssetSize: 20,
+        availableDownloadUrl: 'https://objects.example.test/Dynamicode_0.1.1_x64-setup.exe',
+        availableSha256: 'a'.repeat(64),
+        phase: 'ready' as const,
+        downloadedPath: staleInstaller,
+        downloadProgress: 1,
+        error: null,
+      };
+
+      const mgr = new ReleaseManager({ initialState: staleState });
+      const changed = mgr.reconcileRunningVersion('0.1.1');
+      expect(changed).toBe(true);
+
+      const reconciled = mgr.getState();
+      expect(reconciled.currentVersion).toBe('0.1.1');
+      expect(reconciled.keptVersions[0]).toBe('0.1.1');
+      expect(reconciled.keptVersions).toContain('0.1.0');
+      expect(reconciled.availableVersion).toBeNull();
+      expect(reconciled.availableTag).toBeUndefined();
+      expect(reconciled.availableUrl).toBeUndefined();
+      expect(reconciled.availableAssetName).toBeUndefined();
+      expect(reconciled.availableAssetSize).toBeUndefined();
+      expect(reconciled.availableDownloadUrl).toBeUndefined();
+      expect(reconciled.availableSha256).toBeUndefined();
+      expect(reconciled.phase).toBeNull();
+      expect(reconciled.downloadedPath).toBeUndefined();
+      expect(reconciled.downloadProgress).toBeUndefined();
+      expect(reconciled.error).toBeNull();
+      expect(existsSync(staleInstaller)).toBe(false);
+
+      // Idempotent on second reconciliation
+      expect(mgr.reconcileRunningVersion('0.1.1')).toBe(false);
+
+      // Constructor automatically reconciles when options.runningVersion is supplied (including pr-3 tag)
+      const autoMgr = new ReleaseManager({
+        initialState: {
+          ...staleState,
+          availableTag: 'pr-3',
+          downloadedPath: join(dir, 'non-existent-fake.exe'),
+        },
+        runningVersion: '0.1.1',
+      });
+      expect(autoMgr.getState().currentVersion).toBe('0.1.1');
+      expect(autoMgr.getState().availableVersion).toBeNull();
+      expect(autoMgr.getState().phase).toBeNull();
+      expect(autoMgr.getState().downloadedPath).toBeUndefined();
+
+      // Preserves genuinely newer pending update (0.1.2 > 0.1.1)
+      const newerMgr = new ReleaseManager({
+        initialState: {
+          ...staleState,
+          availableVersion: '0.1.2',
+          availableTag: 'v0.1.2',
+          availableAssetName: 'Dynamicode_0.1.2_x64-setup.exe',
+          downloadedPath: join(dir, 'Dynamicode_0.1.2_x64-setup.exe'),
+        },
+        runningVersion: '0.1.1',
+      });
+      expect(newerMgr.getState().currentVersion).toBe('0.1.1');
+      expect(newerMgr.getState().availableVersion).toBe('0.1.2');
+      expect(newerMgr.getState().phase).toBe('ready');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('streams installer download, verifies SHA-256, and deletes file on mismatch', async () => {
     const chunk1 = Buffer.from('installer-part-1-');
     const chunk2 = Buffer.from('installer-part-2');

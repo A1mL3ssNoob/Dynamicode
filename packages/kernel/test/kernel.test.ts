@@ -629,6 +629,7 @@ describe('Projection Determinism & Full Domain Coverage', () => {
         sourceUrl: 'https://www.swebench.com/',
         fetchedAt: '2026-12-21T10:05:00.000Z',
         verified: true,
+        cohort: 'Verified',
       };
       await host.commitEvent({
         type: 'benchmark.updated',
@@ -674,7 +675,7 @@ describe('Projection Determinism & Full Domain Coverage', () => {
         actor: USER_ACTOR,
         entityType: 'release',
         entityId: 'release',
-        payload: { targetVersion: '0.1.1' },
+        payload: { targetVersion: '0.1.2' },
       });
       await host.commitEvent({
         type: 'setting.updated',
@@ -714,10 +715,11 @@ describe('Projection Determinism & Full Domain Coverage', () => {
       expect(liveState.protoPages.find((p) => p.id === 'login')?.state).toBe('done');
       expect(liveState.designSystems.find((d) => d.id === 'ds-lab')?.tokens.radius).toBe(10);
 
-      // Verified benchmark persisted
+      // Verified benchmark persisted (including cohort)
       expect(liveState.benchmarks.swe).toMatchObject({
         id: 'swe',
         verified: true,
+        cohort: 'Verified',
         sourceUrl: 'https://www.swebench.com/',
         fetchedAt: '2026-12-21T10:05:00.000Z',
         scores: { 'anthropic/claude-sonnet-4.5': 77.2 },
@@ -725,7 +727,7 @@ describe('Projection Determinism & Full Domain Coverage', () => {
       expect(liveState.settings.benchmarks.updatedAt).toBe('2026-12-21T10:05:00.000Z');
 
       // Release rolled back & auto-update paused; legacy sandbox field stripped
-      expect(liveState.release.currentVersion).toBe('0.1.1');
+      expect(liveState.release.currentVersion).toBe('0.1.2');
       expect(liveState.settings.release.auto).toBe(false);
       expect(liveState.settings.theme).toBe('dark');
       expect(liveState.settings.notify.urgent).toBe(false);
@@ -916,6 +918,133 @@ describe('Projection Determinism & Full Domain Coverage', () => {
       expect(host.rebuildFromEventLog()).toEqual(snap);
     } finally {
       host.close();
+    }
+  });
+
+  it('reconciles stale persisted 0.1.0 ready/0.1.1 download state cleanly to 0.1.2 and preserves cohort on benchmark.updated', async () => {
+    const tmpDir = makeTempDir('dynamic-kernel-reconcile-');
+    const dbPath = path.join(tmpDir, 'reconcile.db');
+
+    // Simulate an older persisted 0.1.0 workspace that had downloaded 0.1.1 and was stuck in phase: 'ready'
+    const host1 = new KernelHost({ config: { dbPath } });
+    try {
+      await host1.commitEvent({
+        type: 'release.updated',
+        actor: SYSTEM_ACTOR,
+        entityType: 'release',
+        entityId: 'release',
+        payload: {
+          currentVersion: '0.1.0',
+          keptVersions: ['0.1.0'],
+          availableVersion: '0.1.1',
+          availableTag: 'v0.1.1',
+          availableUrl: 'https://github.com/A1mL3ssNoob/Dynamicode/releases/tag/v0.1.1',
+          availableAssetName: 'Dynamicode_0.1.1_x64-setup.exe',
+          availableAssetSize: 40_000_000,
+          availableDownloadUrl:
+            'https://github.com/A1mL3ssNoob/Dynamicode/releases/download/v0.1.1/Dynamicode_0.1.1_x64-setup.exe',
+          availableSha256: 'b'.repeat(64),
+          downloadedPath: 'C:\\Users\\test\\.dynamic\\updates\\v0.1.1\\Dynamicode_0.1.1_x64-setup.exe',
+          downloadProgress: 1,
+          phase: 'ready',
+          error: null,
+        },
+      });
+      expect(host1.getSnapshot().release).toMatchObject({
+        currentVersion: '0.1.0',
+        availableVersion: '0.1.1',
+        phase: 'ready',
+      });
+    } finally {
+      host1.close();
+    }
+
+    // Reopen on upgraded 0.1.2 binary and commit startup reconciliation release.updated event
+    const host2 = new KernelHost({ config: { dbPath } });
+    try {
+      await host2.commitEvent({
+        type: 'release.updated',
+        actor: SYSTEM_ACTOR,
+        entityType: 'release',
+        entityId: 'release',
+        payload: {
+          currentVersion: '0.1.2',
+          keptVersions: ['0.1.2', '0.1.0'],
+          availableVersion: null,
+          availableTag: undefined,
+          availableUrl: undefined,
+          availableAssetName: undefined,
+          availableAssetSize: undefined,
+          availableDownloadUrl: undefined,
+          availableSha256: undefined,
+          downloadedPath: undefined,
+          downloadProgress: undefined,
+          phase: null,
+          error: null,
+        },
+      });
+
+      // Also verify benchmark.updated record-merge preserves cohort
+      await host2.commitEvent({
+        type: 'benchmark.updated',
+        actor: SYSTEM_ACTOR,
+        entityType: 'benchmark',
+        entityId: 'all',
+        payload: {
+          benchmarks: {
+            livebench: {
+              id: 'livebench',
+              name: 'LiveBench',
+              what: '防污染基准',
+              src: 'LiveBench',
+              unit: '%',
+              scores: { 'anthropic/claude-opus-4.5': 71.4 },
+              cohort: '2026-12-16',
+              verified: true,
+            },
+          },
+        },
+      });
+      await host2.commitEvent({
+        type: 'benchmark.updated',
+        actor: SYSTEM_ACTOR,
+        entityType: 'benchmark',
+        entityId: 'all',
+        payload: {
+          benchmarks: {
+            livebench: {
+              cohort: '2026-12-20',
+              scores: { 'anthropic/claude-sonnet-4.5': 68.9 },
+            },
+          },
+        },
+      });
+
+      const reconciled = host2.getSnapshot();
+      expect(() => WorkspaceSnapshotSchema.parse(reconciled)).not.toThrow();
+      expect(reconciled.release.currentVersion).toBe('0.1.2');
+      expect(reconciled.release.availableVersion).toBeNull();
+      expect(reconciled.release.phase).toBeNull();
+      expect(reconciled.release.error).toBeNull();
+      expect(reconciled.release.availableTag).toBeUndefined();
+      expect(reconciled.release.availableUrl).toBeUndefined();
+      expect(reconciled.release.availableAssetName).toBeUndefined();
+      expect(reconciled.release.availableAssetSize).toBeUndefined();
+      expect(reconciled.release.availableDownloadUrl).toBeUndefined();
+      expect(reconciled.release.availableSha256).toBeUndefined();
+      expect(reconciled.release.downloadedPath).toBeUndefined();
+      expect(reconciled.release.downloadProgress).toBeUndefined();
+
+      expect(reconciled.benchmarks.livebench.cohort).toBe('2026-12-20');
+      expect(reconciled.benchmarks.livebench.scores).toEqual({
+        'anthropic/claude-opus-4.5': 71.4,
+        'anthropic/claude-sonnet-4.5': 68.9,
+      });
+
+      // Must survive full replay from SQLite event log identically
+      expect(host2.rebuildFromEventLog()).toEqual(reconciled);
+    } finally {
+      host2.close();
     }
   });
 

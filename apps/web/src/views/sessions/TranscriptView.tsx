@@ -8,7 +8,9 @@ import type {
 } from '@dynamic/protocol';
 import { Icon } from '../../components/Icons';
 import { MarkdownText } from '../../components/MarkdownText';
+import { isTurnActive, TurnStatusPill } from '../../components/TurnStatusPill';
 import { useApp } from '../../store/AppContext';
+import type { ClientTurnState } from '../../types/view-context';
 import { AskCardView } from '../chat/AskCardView';
 import { getAskById, useChatUiState } from '../chat/chatHelpers';
 import {
@@ -284,6 +286,11 @@ export interface TranscriptViewProps {
   paused: boolean;
   typing: boolean;
   snapshot: WorkspaceSnapshot;
+  turnState?: ClientTurnState;
+  wsDisconnected?: boolean;
+  onStopTurn?: () => void;
+  onRetryTurn?: (prompt: string) => void;
+  onDismissTurn?: () => void;
 }
 
 /**
@@ -297,6 +304,11 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
   paused,
   typing,
   snapshot,
+  turnState,
+  wsDisconnected = false,
+  onStopTurn,
+  onRetryTurn,
+  onDismissTurn,
 }) => {
   const { openKeys, toggleOpenKey, streamingChunks } = useApp();
   const chatUi = useChatUiState();
@@ -311,9 +323,17 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
         (liveStream.text && liveStream.text.length > 0)),
   );
 
+  // Show immediate 0ms optimistic user bubble if the newly sent prompt hasn't landed at tail yet
+  const lastItem = items[items.length - 1];
+  const showOptimisticUser = Boolean(
+    turnState?.optimisticPrompt &&
+      isTurnActive(turnState.phase) &&
+      !(lastItem && lastItem.k === 'user' && lastItem.text.trim() === turnState.optimisticPrompt.trim()),
+  );
+
   return (
     <div className="transcript">
-      {items.length === 0 && !typing && !hasLiveStream && (
+      {items.length === 0 && !typing && !hasLiveStream && !turnState && (
         <div className="empty" style={{ padding: '56px 20px' }}>
           <div className="serif">{session.title}</div>
           <p>当前会话还没有对话记录。在下方输入指令即可直接开始。</p>
@@ -465,6 +485,13 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
         );
       })}
 
+      {/* Immediate 0ms optimistic user prompt before Hub snapshot commits */}
+      {showOptimisticUser && turnState?.optimisticPrompt && (
+        <div className="tr-user" style={{ opacity: 0.78 }}>
+          {turnState.optimisticPrompt}
+        </div>
+      )}
+
       {/* Live incremental streaming output from active CLI turn */}
       {hasLiveStream && liveStream && (
         <>
@@ -496,7 +523,18 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
         </>
       )}
 
-      {typing && !hasLiveStream && (
+      {/* Live T3-Code / Codex-style turn status pill */}
+      {turnState && (
+        <TurnStatusPill
+          turn={turnState}
+          wsDisconnected={wsDisconnected}
+          onStop={onStopTurn}
+          onRetry={onRetryTurn}
+          onDismiss={onDismissTurn}
+        />
+      )}
+
+      {typing && !hasLiveStream && !turnState && (
         <div className="tr-think">
           <div className="tr-think-head live">
             <span className="spinner" />

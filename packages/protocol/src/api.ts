@@ -291,6 +291,19 @@ export type AddIntegrationRequest = z.infer<typeof AddIntegrationRequestSchema>;
  * 2. WebSocket Envelopes (Server <-> Web Client & Worker)
  * ========================================================================== */
 
+export const TurnPhaseSchema = z.enum([
+  'queued',
+  'connecting',
+  'waiting_model',
+  'thinking',
+  'tool_calling',
+  'streaming',
+  'completed',
+  'failed',
+  'aborted',
+]);
+export type TurnPhase = z.infer<typeof TurnPhaseSchema>;
+
 export const WsServerMessageSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('ws:snapshot'),
@@ -304,6 +317,19 @@ export const WsServerMessageSchema = z.discriminatedUnion('type', [
     type: z.literal('ws:session.chunk'),
     sessionId: z.string().min(1),
     chunk: CliStreamChunkSchema,
+  }),
+  z.object({
+    type: z.literal('ws:turn.status'),
+    sessionId: z.string().min(1),
+    channelId: z.string().optional(),
+    phase: TurnPhaseSchema,
+    detail: z.string().optional(),
+    model: z.string().optional(),
+    effort: ReasoningEffortSchema.optional(),
+    toolName: z.string().optional(),
+    startedAt: z.string(),
+    updatedAt: z.string(),
+    error: z.string().optional(),
   }),
   z.object({
     type: z.literal('ws:worker.job'),

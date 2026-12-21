@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type { ChatMessage, WorkspaceSnapshot } from '@dynamic/protocol';
 import { Icon } from '../../components/Icons';
 import { MarkdownText } from '../../components/MarkdownText';
@@ -10,7 +10,9 @@ import {
   StatusBadge,
   ToggleSwitch,
 } from '../../components/Primitives';
+import { isTurnActive, TurnStatusPill } from '../../components/TurnStatusPill';
 import { useApp } from '../../store/AppContext';
+import type { ClientTurnState } from '../../types/view-context';
 import { CiChip, ReviewChip } from './AskCardView';
 import { ChatComposer } from './ChatComposer';
 import { ThreadStrip } from './ChatRightPanel';
@@ -350,12 +352,21 @@ export const ChatView: React.FC<ChatViewProps> = ({ channelId, snapshot }) => {
     rightPanel,
     toggleRightPanel,
     dispatchAction,
+    turnStates,
+    wsState,
+    startOptimisticTurn,
+    failOptimisticTurn,
+    clearTurnState,
+    getModelName,
     mobileListOpen,
     setMobileListOpen,
   } = useApp();
   const ui = useChatUiState();
   const scrollRef = useRef<HTMLDivElement>(null);
   const markedReadRef = useRef<string | null>(null);
+  const [dispatchedSessionByChannel, setDispatchedSessionByChannel] = useState<
+    Record<string, string>
+  >({});
 
   const channel = getChannelById(channelId, snapshot) ?? snapshot.channels[0];
   const activeId = channel?.id ?? 'main';
@@ -366,6 +377,23 @@ export const ChatView: React.FC<ChatViewProps> = ({ channelId, snapshot }) => {
   const project = getChannelProject(channel, snapshot);
   const messages = snapshot.chatMessages[activeId] ?? [];
 
+  const turnKey = `channel:${activeId}`;
+  const rawChannelTurn = turnStates[turnKey];
+  const linkedSessionId =
+    (rawChannelTurn && rawChannelTurn.sessionId && !rawChannelTurn.sessionId.startsWith('channel:')
+      ? rawChannelTurn.sessionId
+      : undefined) ?? dispatchedSessionByChannel[activeId];
+  const channelTurnState: ClientTurnState | undefined = rawChannelTurn
+    ? {
+        ...rawChannelTurn,
+        model: rawChannelTurn.model ? getModelName(rawChannelTurn.model) : undefined,
+      }
+    : undefined;
+  const wsDisconnected = wsState === 'reconnecting' || wsState === 'closed';
+  const turnPhaseKey = channelTurnState
+    ? `${channelTurnState.phase}:${channelTurnState.updatedAt}`
+    : '';
+
   // Mark channel as read when opened
   useEffect(() => {
     if (channel && channel.unread > 0 && markedReadRef.current !== channel.id) {
@@ -374,22 +402,53 @@ export const ChatView: React.FC<ChatViewProps> = ({ channelId, snapshot }) => {
     }
   }, [channel, dispatchAction]);
 
-  // Stick scroll to bottom when switching channel or receiving new messages
+  // Stick scroll to bottom when switching channel, receiving messages, or turn updates
   useEffect(() => {
     const el = scrollRef.current;
     if (el) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [activeId, messages.length, ui.typingChannelId]);
+  }, [activeId, messages.length, ui.typingChannelId, turnPhaseKey]);
 
   const handleSend = async (text: string) => {
+    startOptimisticTurn(turnKey, {
+      sessionId: turnKey,
+      channelId: activeId,
+      prompt: text,
+      model: snapshot.settings.mainModel || undefined,
+      effort: snapshot.settings.mainEffort,
+    });
     patchChatUiState({ typingChannelId: activeId });
     try {
-      await dispatchAction('chat.send', { channelId: activeId, text });
+      const res = await dispatchAction<{ sessionId?: string; threadId?: string }>('chat.send', {
+        channelId: activeId,
+        text,
+      });
+      if (!res.ok) {
+        failOptimisticTurn(turnKey, res.error || '发送失败，请检查引擎连接');
+      } else if (res.data?.sessionId) {
+        const sid = res.data.sessionId;
+        setDispatchedSessionByChannel((prev) => ({ ...prev, [activeId]: sid }));
+      } else {
+        // Synchronous direct answer / schedule creation already committed to snapshot
+        clearTurnState(turnKey);
+      }
     } finally {
       patchChatUiState({ typingChannelId: null });
     }
   };
+
+  // Immediate 0ms optimistic user bubble if newly sent prompt hasn't landed in chatMessages yet
+  const lastChatMsg = messages[messages.length - 1];
+  const showOptimisticUser = Boolean(
+    channelTurnState?.optimisticPrompt &&
+      isTurnActive(channelTurnState.phase) &&
+      !(
+        lastChatMsg &&
+        lastChatMsg.k === 'user' &&
+        lastChatMsg.text.trim() === channelTurnState.optimisticPrompt.trim()
+      ),
+  );
 
   if (!channel) {
     return (
@@ -517,7 +576,43 @@ export const ChatView: React.FC<ChatViewProps> = ({ channelId, snapshot }) => {
             }
           })}
 
-          {ui.typingChannelId === activeId && (
+          {showOptimisticUser && channelTurnState?.optimisticPrompt && (
+            <div className="msg-user" style={{ opacity: 0.78 }}>
+              {channelTurnState.optimisticPrompt}
+            </div>
+          )}
+
+          {channelTurnState && (
+            <div className="col" style={{ gap: 6 }}>
+              <TurnStatusPill
+                turn={channelTurnState}
+                wsDisconnected={wsDisconnected}
+                onStop={
+                  linkedSessionId
+                    ? () => void dispatchAction('session.stop', { id: linkedSessionId })
+                    : undefined
+                }
+                onRetry={(retryText) => void handleSend(retryText)}
+                onDismiss={() => clearTurnState(turnKey)}
+              />
+              {linkedSessionId && isTurnActive(channelTurnState.phase) && (
+                <div className="row" style={{ paddingLeft: 4 }}>
+                  <button
+                    type="button"
+                    className="text-btn"
+                    style={{ fontSize: 13 }}
+                    onClick={() => navigate(`#/sessions/${linkedSessionId}`)}
+                  >
+                    <Icon name="sessions" size="xs" />
+                    查看实时会话 {linkedSessionId}
+                    <Icon name="arrowRight" size="xs" />
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {ui.typingChannelId === activeId && !channelTurnState && (
             <div className="msg-bot">
               <div className="msg-meta">
                 <Avatar

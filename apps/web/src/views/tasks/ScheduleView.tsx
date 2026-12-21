@@ -30,6 +30,7 @@ import {
   optLabel,
   TIME_OPTIONS,
   UNTIL_OPTIONS,
+  useElapsedText,
   WEEK_DAYS,
 } from './shared';
 
@@ -195,6 +196,13 @@ export interface ScheduleDetailViewProps {
   snapshot: WorkspaceSnapshot;
 }
 
+interface ScheduleRunUiState {
+  phase: 'idle' | 'running' | 'started' | 'error';
+  sessionId?: string;
+  threadId?: string;
+  error?: string;
+}
+
 export const ScheduleDetailView: React.FC<ScheduleDetailViewProps> = ({
   schedule: sc,
   snapshot,
@@ -214,10 +222,12 @@ export const ScheduleDetailView: React.FC<ScheduleDetailViewProps> = ({
   } = useApp();
 
   const [prompt, setPrompt] = useState(sc.prompt);
-  const [runningNow, setRunningNow] = useState(false);
+  const [runState, setRunState] = useState<ScheduleRunUiState>({ phase: 'idle' });
+  const runElapsed = useElapsedText(runState.phase === 'running');
 
   useEffect(() => {
     setPrompt(sc.prompt);
+    setRunState({ phase: 'idle' });
   }, [sc.id, sc.prompt]);
 
   const channel =
@@ -480,15 +490,31 @@ export const ScheduleDetailView: React.FC<ScheduleDetailViewProps> = ({
   };
 
   const handleRunNow = async () => {
-    if (runningNow) return;
-    setRunningNow(true);
-    try {
-      const res = await dispatchAction('schedule.run', { id: sc.id });
-      if (res.ok && !res.toast) {
-        showToast(`「${sc.name}」已触发运行`);
-      }
-    } finally {
-      setRunningNow(false);
+    if (runState.phase === 'running') return;
+    setRunState({ phase: 'running' });
+    const res = await dispatchAction<{ runId?: string; threadId?: string; sessionId?: string }>(
+      'schedule.run',
+      { id: sc.id },
+    );
+    if (!res.ok) {
+      setRunState({
+        phase: 'error',
+        error: res.error || '启动定时任务失败，请检查 Coding Agent 连接后重试',
+      });
+      return;
+    }
+    const sid = res.data?.sessionId;
+    const tid = res.data?.threadId;
+    setRunState({ phase: 'started', sessionId: sid, threadId: tid });
+    if (!res.toast) {
+      showToast(
+        `「${sc.name}」已启动运行`,
+        sid
+          ? { label: '查看运行会话', go: `#/sessions/${encodeURIComponent(sid)}` }
+          : tid
+            ? { label: '查看线程', go: `#/task/${encodeURIComponent(tid)}` }
+            : undefined,
+      );
     }
   };
 
@@ -516,11 +542,20 @@ export const ScheduleDetailView: React.FC<ScheduleDetailViewProps> = ({
             <button
               type="button"
               className="btn"
-              disabled={runningNow}
+              disabled={runState.phase === 'running'}
               onClick={() => void handleRunNow()}
             >
-              {runningNow ? <span className="spinner" /> : <Icon name="play" size="sm" />}
-              现在运行
+              {runState.phase === 'running' ? (
+                <>
+                  <span className="spinner" />
+                  启动中… {runElapsed}
+                </>
+              ) : (
+                <>
+                  <Icon name="play" size="sm" />
+                  现在运行
+                </>
+              )}
             </button>
             <ToggleSwitch
               checked={sc.on}
@@ -548,6 +583,80 @@ export const ScheduleDetailView: React.FC<ScheduleDetailViewProps> = ({
 
       <div className="main-body scroll">
         <div className="page narrow" style={{ paddingTop: 8 }}>
+          {runState.phase !== 'idle' && (
+            <div
+              className="card"
+              style={{
+                padding: '10px 14px',
+                marginBottom: 14,
+                display: 'flex',
+                alignItems: 'center',
+                gap: 10,
+                background:
+                  runState.phase === 'error'
+                    ? 'var(--danger-soft)'
+                    : runState.phase === 'started'
+                      ? 'var(--ok-soft)'
+                      : 'var(--bg-200)',
+                boxShadow:
+                  runState.phase === 'error'
+                    ? 'inset 0 0 0 1px color-mix(in srgb, var(--danger) 35%, transparent)'
+                    : runState.phase === 'started'
+                      ? 'inset 0 0 0 1px color-mix(in srgb, var(--ok) 35%, transparent)'
+                      : 'inset 0 0 0 0.5px var(--border-strong)',
+              }}
+            >
+              {runState.phase === 'running' && (
+                <>
+                  <span className="spinner" />
+                  <span className="grow">
+                    正在启动定时任务会话…{' '}
+                    <span className="num muted">{runElapsed}</span>
+                  </span>
+                </>
+              )}
+              {runState.phase === 'error' && (
+                <>
+                  <Icon name="xCircle" size="sm" style={{ color: 'var(--danger)' }} />
+                  <span className="grow" style={{ color: 'var(--danger)' }}>
+                    {runState.error}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => void handleRunNow()}
+                  >
+                    重试
+                  </button>
+                </>
+              )}
+              {runState.phase === 'started' && (
+                <>
+                  <Icon name="okCircle" size="sm" style={{ color: 'var(--ok)' }} />
+                  <span className="grow" style={{ fontWeight: 500 }}>
+                    定时任务已派发执行
+                    {runState.sessionId ? `（${runState.sessionId}）` : ''}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn primary"
+                    onClick={() =>
+                      navigate(
+                        runState.sessionId
+                          ? `#/sessions/${encodeURIComponent(runState.sessionId)}`
+                          : runState.threadId
+                            ? `#/task/${encodeURIComponent(runState.threadId)}`
+                            : '#/sessions',
+                      )
+                    }
+                  >
+                    查看运行会话 →
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+
           <div className="section">
             <div className="section-head">
               <span className="section-title">要做的事</span>

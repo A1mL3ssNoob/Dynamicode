@@ -11,6 +11,7 @@ import {
 } from '../../components/Primitives';
 import { getHubBaseUrl, isTauriRuntime } from '../../api/client';
 import { useApp } from '../../store/AppContext';
+import { formatElapsed, useElapsedSeconds } from './useElapsedSeconds';
 
 export interface DevicesViewProps {
   snapshot: WorkspaceSnapshot;
@@ -48,7 +49,9 @@ export const DevicesView: React.FC<DevicesViewProps> = ({ snapshot, deviceId }) 
 
   const [wakingId, setWakingId] = useState<string | null>(null);
   const [connectingId, setConnectingId] = useState<string | null>(null);
+  const [rescanningId, setRescanningId] = useState<string | null>(null);
   const [generatedCmdFor, setGeneratedCmdFor] = useState<Record<string, string>>({});
+  const rescanElapsed = useElapsedSeconds(rescanningId !== null);
 
   const devices = snapshot.devices;
   const active: DeviceNode | undefined =
@@ -626,16 +629,30 @@ export const DevicesView: React.FC<DevicesViewProps> = ({ snapshot, deviceId }) 
                 <button
                   type="button"
                   className="text-btn"
-                  onClick={() => {
-                    void dispatchAction('device.rescan', { id: active.id }).then((res) => {
-                      if (res.ok && !res.toast) {
-                        showToast(`正在重新扫描 ${active.name} 上的 Coding Agent 与工具…`);
-                      }
-                    });
+                  disabled={rescanningId === active.id}
+                  onClick={async () => {
+                    if (rescanningId) return;
+                    setRescanningId(active.id);
+                    const res = await dispatchAction('device.rescan', { id: active.id });
+                    setRescanningId(null);
+                    if (!res.ok) {
+                      showToast(res.error || `采样 ${active.name} 失败，请重试`);
+                    } else if (!res.toast) {
+                      showToast(`已完成 ${active.name} 硬件、多盘容量与 Coding Agent 采样`);
+                    }
                   }}
                 >
-                  <Icon name="refresh" size="xs" />
-                  重新扫描
+                  {rescanningId === active.id ? (
+                    <>
+                      <span className="spinner" />
+                      正在采样多盘容量与硬件状态… {formatElapsed(rescanElapsed)}
+                    </>
+                  ) : (
+                    <>
+                      <Icon name="refresh" size="xs" />
+                      重新扫描
+                    </>
+                  )}
                 </button>
               </div>
               <div className="rows">

@@ -15,6 +15,7 @@ import {
   VendorModelPicker,
 } from '../../components/Primitives';
 import { useApp } from '../../store/AppContext';
+import { formatElapsed, useElapsedSeconds } from './useElapsedSeconds';
 
 /* ==========================================================================
  * 1. 项目 (#/settings/projects)
@@ -1316,10 +1317,13 @@ export const AccountView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
   } = useApp();
 
   const [rescanning, setRescanning] = useState(false);
+  const [rescanError, setRescanError] = useState<string | null>(null);
   const [updatingAgent, setUpdatingAgent] = useState<string | null>(null);
   const [updateLogs, setUpdateLogs] = useState<Record<string, AgentUpdateResult>>({});
   const [expandedModels, setExpandedModels] = useState<Record<string, boolean>>({});
   const [hiddenOpen, setHiddenOpen] = useState(false);
+  const rescanElapsed = useElapsedSeconds(rescanning);
+  const updateElapsed = useElapsedSeconds(updatingAgent !== null);
 
   const acc = snapshot.settings.accounts;
   const hiddenAgents = new Set(snapshot.settings.hiddenAgents ?? []);
@@ -1335,11 +1339,16 @@ export const AccountView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
   const handleRescan = async () => {
     if (rescanning) return;
     setRescanning(true);
+    setRescanError(null);
     const targetDevice =
       snapshot.devices.find((d) => d.status === 'online')?.id ?? 'auto';
     const res = await dispatchAction('device.rescan', { id: targetDevice });
     setRescanning(false);
-    if (res.ok && !res.toast) {
+    if (!res.ok) {
+      setRescanError(res.error || '检测本机 Coding Agent 失败，请重试');
+      return;
+    }
+    if (!res.toast) {
       showToast('已重新检测本机 Coding Agent 账号与可用模型');
     }
   };
@@ -1413,7 +1422,7 @@ export const AccountView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
               {rescanning ? (
                 <>
                   <span className="spinner" />
-                  正在检测…
+                  正在检测本机 Coding Agent… {formatElapsed(rescanElapsed)}
                 </>
               ) : (
                 <>
@@ -1436,6 +1445,37 @@ export const AccountView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
 
       <div className="main-body scroll">
         <div className="page narrow" style={{ paddingTop: 0 }}>
+          {rescanError && (
+            <div
+              className="card row"
+              style={{
+                padding: '10px 14px',
+                marginBottom: 12,
+                color: 'var(--danger)',
+                boxShadow: '0 0 0 1px color-mix(in srgb, var(--danger) 35%, transparent)',
+              }}
+            >
+              <Icon name="alert" size="sm" />
+              <span className="grow">{rescanError}</span>
+              <button
+                type="button"
+                className="btn"
+                disabled={rescanning}
+                onClick={() => void handleRescan()}
+              >
+                重试
+              </button>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="关闭错误提示"
+                onClick={() => setRescanError(null)}
+              >
+                <Icon name="x" size="xs" />
+              </button>
+            </div>
+          )}
+
           {/* BYOS Coding Agent Principle Banner */}
           <div className="section">
             <div className="card pad">
@@ -1575,7 +1615,7 @@ export const AccountView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
                             {isUpdating ? (
                               <>
                                 <span className="spinner" />
-                                更新中…
+                                正在执行 {spec.cliName.split(' ')[0]} update… {formatElapsed(updateElapsed)}
                               </>
                             ) : (
                               <>
@@ -1619,6 +1659,17 @@ export const AccountView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
                                   (updateLog.ok ? '更新检查完成' : '更新失败')}
                             </strong>
                             <div className="grow" />
+                            {!updateLog.ok && (
+                              <button
+                                type="button"
+                                className="text-btn"
+                                style={{ fontSize: 12, marginRight: 8 }}
+                                disabled={isUpdating}
+                                onClick={() => void handleUpdateAgent(spec.provider)}
+                              >
+                                重试
+                              </button>
+                            )}
                             <button
                               type="button"
                               className="text-btn"

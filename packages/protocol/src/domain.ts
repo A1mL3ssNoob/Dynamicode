@@ -948,6 +948,7 @@ export const ModelBenchmarkSchema = z.object({
   sourceUrl: z.string().optional(),
   fetchedAt: z.string().optional(),
   verified: z.boolean().optional(),
+  cohort: z.string().optional(),
 });
 export type ModelBenchmark = z.infer<typeof ModelBenchmarkSchema>;
 

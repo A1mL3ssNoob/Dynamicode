@@ -18,9 +18,8 @@ import {
 } from '@dynamic/protocol';
 import {
   AcpCliDriver,
+  LIVEBENCH_COHORT_LABEL,
   LIVEBENCH_LATEST_CSV_URL,
-  LIVEBENCH_V1_CATEGORIES_URL,
-  LIVEBENCH_V1_CSV_URL,
   ModelGatewayRegistry,
   OPENROUTER_MODELS_URL,
   SWEBENCH_LEADERBOARDS_URL,
@@ -636,11 +635,6 @@ describe('@dynamic/model-gateway — Live Model Catalog & Multi-Source Benchmark
     'gemini-2.5-pro,76.0,84.0,82.1,75.0,80.0,78.5,79.2',
   ].join('\n');
 
-  const mockLiveBenchV1Csv = [
-    'model,code_generation,code_completion,AMPS_Hard,math_comp,olympiad,connections,plot_unscrambling,typos,tablejoin,tablereformat',
-    'claude-4-6-opus-20260201-base,80,84,90,82,86,88,76,82,70,94',
-  ].join('\n');
-
   it('returns ZERO models when no CLI provider is authenticated', async () => {
     let fetchCalled = false;
     const mockFetch: typeof fetch = async () => {
@@ -749,7 +743,7 @@ describe('@dynamic/model-gateway — Live Model Catalog & Multi-Source Benchmark
     expect(res.warnings[0]).toContain('离线模式');
   });
 
-  it('fetches multi-source benchmarks (SWE-bench + LiveBench + OpenRouter + Main Bot Research) and preserves manual scores', async () => {
+  it('fetches strict single-cohort multi-source benchmarks (SWE-bench + LiveBench 2026-12-16 + OpenRouter + Main Bot Research) and preserves manual scores', async () => {
     expect(normalizeModelMatchTokens('Anthropic: Claude Opus 4.6')).toEqual([
       '4.6',
       'claude',
@@ -761,28 +755,29 @@ describe('@dynamic/model-gateway — Live Model Catalog & Multi-Source Benchmark
         { model_display: 'Claude 4.6 Opus' },
       ),
     ).toBe(true);
+    // Zero cross-version mismatches: 4.5 MUST NOT match 4.6 or 5.5
+    expect(
+      modelMatchesLeaderboardEntry(
+        { id: 'anthropic/claude-opus-5.5', name: 'Claude Opus 5.5', cliModelId: 'claude-opus-5-5' },
+        { model_display: 'Claude 4.5 Opus' },
+      ),
+    ).toBe(false);
+    expect(
+      modelMatchesLeaderboardEntry(
+        { id: 'anthropic/claude-opus-4.6', name: 'Claude Opus 4.6', cliModelId: 'claude-opus-4-6' },
+        { model_display: 'Claude 4.5 Opus' },
+      ),
+    ).toBe(false);
 
+    const requestedUrls: string[] = [];
     const mockFetch: typeof fetch = async (input) => {
       const url = String(input);
+      requestedUrls.push(url);
       if (url === SWEBENCH_LEADERBOARDS_URL) {
         return new Response(JSON.stringify(mockSweBenchPayload), { status: 200 });
       }
       if (url === LIVEBENCH_LATEST_CSV_URL) {
         return new Response(mockLiveBenchV2Csv, { status: 200 });
-      }
-      if (url === LIVEBENCH_V1_CSV_URL) {
-        return new Response(mockLiveBenchV1Csv, { status: 200 });
-      }
-      if (url === LIVEBENCH_V1_CATEGORIES_URL) {
-        return new Response(
-          JSON.stringify({
-            Coding: ['code_generation', 'code_completion'],
-            Mathematics: ['AMPS_Hard', 'math_comp', 'olympiad'],
-            Language: ['connections', 'plot_unscrambling', 'typos'],
-            'Data Analysis': ['tablejoin', 'tablereformat'],
-          }),
-          { status: 200 },
-        );
       }
       if (url === OPENROUTER_MODELS_URL) {
         return new Response(JSON.stringify(mockOpenRouterPayload), { status: 200 });
@@ -810,6 +805,8 @@ describe('@dynamic/model-gateway — Live Model Catalog & Multi-Source Benchmark
     const lbExtracted = extractLiveBenchScores(mockLiveBenchV2Csv, models);
     expect(lbExtracted.coding['anthropic/claude-opus-5.5']).toBe(91.2);
     expect(lbExtracted.reasoning['anthropic/claude-opus-5.5']).toBe(88);
+    // Single-cohort purity: Claude Opus 4.6 is NOT in 2026-12-16 CSV -> strictly absent
+    expect('anthropic/claude-opus-4.6' in lbExtracted.coding).toBe(false);
 
     const manualBench: ModelBenchmark = {
       id: 'manual-custom',
@@ -862,18 +859,26 @@ describe('@dynamic/model-gateway — Live Model Catalog & Multi-Source Benchmark
       mainBotResearcher,
     });
 
+    // Strict single-cohort guarantee: NEVER fetches legacy 2025 v1 LiveBench endpoints
+    expect(requestedUrls.some((u) => u.includes('table_2025_11_25'))).toBe(false);
+
     expect(res.errors).toEqual([]);
     expect(res.sourcesSucceeded).toEqual([
       'SWE-bench Official',
-      'LiveBench Official',
+      'LiveBench Official (2026-12-16)',
       'OpenRouter Pricing API',
       '主 Bot 官网与公开榜抓取',
     ]);
-    // SWE-bench Verified matched Claude Opus 4.6; Claude Opus 5.5 omitted (not on SWE-bench)
+    // SWE-bench Verified cohort & matched scores
+    expect(res.benchmarks.swe.cohort).toBe('SWE-bench Verified');
     expect(res.benchmarks.swe.scores['anthropic/claude-opus-4.6']).toBe(80.8);
     expect('anthropic/claude-opus-5.5' in res.benchmarks.swe.scores).toBe(false);
-    // LiveBench Official matched Claude Opus 5.5 across coding, reasoning, data_analysis, etc.
+    // LiveBench 2026-12-16 single cohort: matches Claude Opus 5.5, leaves Claude Opus 4.6 blank
+    expect(res.benchmarks.lcb.cohort).toBe(LIVEBENCH_COHORT_LABEL);
+    expect(res.benchmarks.lcb.src).toBe('LiveBench Official (2026-12-16)');
     expect(res.benchmarks.lcb.scores['anthropic/claude-opus-5.5']).toBe(91.2);
+    expect('anthropic/claude-opus-4.6' in res.benchmarks.lcb.scores).toBe(false);
+    expect(res.benchmarks['livebench-reasoning'].cohort).toBe(LIVEBENCH_COHORT_LABEL);
     expect(res.benchmarks['livebench-reasoning'].scores['anthropic/claude-opus-5.5']).toBe(88);
     expect(res.benchmarks['livebench-data'].scores['anthropic/claude-opus-5.5']).toBe(85.4);
     // Main Bot research accepted ONLY the https:// verified vision score

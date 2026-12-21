@@ -12,8 +12,7 @@ export const OPENROUTER_MODELS_URL = 'https://openrouter.ai/api/v1/models';
 export const SWEBENCH_LEADERBOARDS_URL =
   'https://raw.githubusercontent.com/swe-bench/swe-bench.github.io/master/data/leaderboards.json';
 export const LIVEBENCH_LATEST_CSV_URL = 'https://livebench.ai/data/20261216/table.csv';
-export const LIVEBENCH_V1_CSV_URL = 'https://livebench.ai/v1/table_2025_11_25.csv';
-export const LIVEBENCH_V1_CATEGORIES_URL = 'https://livebench.ai/v1/categories_2025_11_25.json';
+export const LIVEBENCH_COHORT_LABEL = 'LiveBench 2026-12-16';
 
 export interface FetchLiveCatalogOptions {
   fetchImpl?: typeof fetch;
@@ -707,13 +706,12 @@ function averageScores(nums: number[]): number | undefined {
 }
 
 /**
- * Parse a LiveBench CSV table (v2 `data/<release>/table.csv` or v1 `v1/table_<date>.csv`)
- * into normalized category scores per model.
+ * Parse a single unified LiveBench CSV cohort (`data/<release>/table.csv`)
+ * into normalized category scores per model. Strictly single-cohort — never mixes releases.
  */
 export function extractLiveBenchScores(
   csvText: string,
   models: ModelDefinition[],
-  categoriesMap?: Record<string, string[]>,
 ): Record<string, Record<string, number>> {
   const rows = parseCsvTable(csvText);
   if (rows.length === 0) return {};
@@ -728,27 +726,6 @@ export function extractLiveBenchScores(
     }
   };
 
-  const v1CatCols = (names: string[]): string[] => {
-    if (!categoriesMap) return [];
-    const cols: string[] = [];
-    for (const [k, v] of Object.entries(categoriesMap)) {
-      if (!Array.isArray(v)) continue;
-      if (names.includes(k.toLowerCase())) {
-        cols.push(...v);
-      }
-    }
-    return cols;
-  };
-
-  const avgCols = (row: Record<string, string>, cols: string[]): number | undefined => {
-    const vals: number[] = [];
-    for (const col of cols) {
-      const n = parseNumericScore(row[col]);
-      if (n !== undefined) vals.push(n);
-    }
-    return averageScores(vals);
-  };
-
   for (const row of rows) {
     const modelLabel = row.model || row.Model || '';
     if (!modelLabel) continue;
@@ -756,44 +733,18 @@ export function extractLiveBenchScores(
     const matchedModels = models.filter((m) => modelMatchesExternalLabel(m, modelLabel));
     if (matchedModels.length === 0) continue;
 
-    // Direct v2 columns
-    const codingDirect = parseNumericScore(row.coding);
-    const reasoningDirect = parseNumericScore(row.reasoning);
-    const mathDirect = parseNumericScore(row.mathematics ?? row.math);
-    const languageDirect = parseNumericScore(row.language);
-    const agentDirect = averageScores(
+    const codingScore = parseNumericScore(row.coding);
+    const reasoningScore = parseNumericScore(row.reasoning);
+    const mathScore = parseNumericScore(row.mathematics ?? row.math);
+    const languageScore = parseNumericScore(row.language);
+    const agentScore = averageScores(
       [parseNumericScore(row.long_agentic), parseNumericScore(row.browser), parseNumericScore(row.if)].filter(
         (v): v is number => v !== undefined,
       ),
     );
-    const dataDirect = parseNumericScore(row.data_analysis);
-    const designDirect = parseNumericScore(row.design);
-    const researchDirect = parseNumericScore(row.research);
-
-    // V1 multi-column category fallbacks
-    const codingScore =
-      codingDirect ??
-      avgCols(row, v1CatCols(['coding']).length ? v1CatCols(['coding']) : ['code_generation', 'code_completion']);
-    const reasoningScore =
-      reasoningDirect ??
-      avgCols(row, v1CatCols(['reasoning']).length ? v1CatCols(['reasoning']) : ['theory_of_mind', 'zebra_puzzle', 'spatial']);
-    const mathScore =
-      mathDirect ??
-      avgCols(row, v1CatCols(['mathematics']).length ? v1CatCols(['mathematics']) : ['AMPS_Hard', 'math_comp', 'olympiad']);
-    const languageScore =
-      languageDirect ??
-      avgCols(row, v1CatCols(['language']).length ? v1CatCols(['language']) : ['connections', 'plot_unscrambling', 'typos']);
-    const agentScore =
-      agentDirect ??
-      avgCols(
-        row,
-        v1CatCols(['if', 'agentic coding']).length
-          ? v1CatCols(['if', 'agentic coding'])
-          : ['paraphrase', 'simplify', 'story_generation', 'summarize', 'javascript', 'typescript', 'python'],
-      );
-    const dataScore =
-      dataDirect ??
-      avgCols(row, v1CatCols(['data analysis']).length ? v1CatCols(['data analysis']) : ['tablejoin', 'tablereformat']);
+    const dataScore = parseNumericScore(row.data_analysis);
+    const designScore = parseNumericScore(row.design);
+    const researchScore = parseNumericScore(row.research);
 
     for (const model of matchedModels) {
       if (codingScore !== undefined) recordBest('coding', model.id, codingScore);
@@ -802,8 +753,8 @@ export function extractLiveBenchScores(
       if (languageScore !== undefined) recordBest('language', model.id, languageScore);
       if (agentScore !== undefined) recordBest('agent', model.id, agentScore);
       if (dataScore !== undefined) recordBest('data_analysis', model.id, dataScore);
-      if (designDirect !== undefined) recordBest('design', model.id, designDirect);
-      if (researchDirect !== undefined) recordBest('research', model.id, researchDirect);
+      if (designScore !== undefined) recordBest('design', model.id, designScore);
+      if (researchScore !== undefined) recordBest('research', model.id, researchScore);
     }
   }
 
@@ -908,16 +859,13 @@ export async function fetchLiveBenchmarks(
     }
   };
 
-  const [sweSettled, liveBenchV2Settled, liveBenchV1Settled, liveBenchV1CatSettled, orSettled] =
-    await Promise.allSettled([
-      fetchJsonWithTimeout(SWEBENCH_LEADERBOARDS_URL, fetchImpl, timeoutMs),
-      fetchTextWithTimeout(LIVEBENCH_LATEST_CSV_URL, fetchImpl, timeoutMs, 'text/csv, text/plain'),
-      fetchTextWithTimeout(LIVEBENCH_V1_CSV_URL, fetchImpl, timeoutMs, 'text/csv, text/plain'),
-      fetchJsonWithTimeout(LIVEBENCH_V1_CATEGORIES_URL, fetchImpl, timeoutMs),
-      fetchJsonWithTimeout(OPENROUTER_MODELS_URL, fetchImpl, timeoutMs),
-    ]);
+  const [sweSettled, liveBenchSettled, orSettled] = await Promise.allSettled([
+    fetchJsonWithTimeout(SWEBENCH_LEADERBOARDS_URL, fetchImpl, timeoutMs),
+    fetchTextWithTimeout(LIVEBENCH_LATEST_CSV_URL, fetchImpl, timeoutMs, 'text/csv, text/plain'),
+    fetchJsonWithTimeout(OPENROUTER_MODELS_URL, fetchImpl, timeoutMs),
+  ]);
 
-  // 1. Official SWE-bench Leaderboards
+  // 1. Official SWE-bench Leaderboards (each board is its own strict single cohort)
   if (sweSettled.status === 'fulfilled') {
     const payload = sweSettled.value as { leaderboards?: SweBenchLeaderboardRaw[] };
     const boards = Array.isArray(payload?.leaderboards) ? payload.leaderboards : null;
@@ -961,6 +909,7 @@ export async function fetchLiveBenchmarks(
           name: spec.name,
           what: spec.what,
           src: 'SWE-bench Official',
+          cohort: spec.name,
           unit: '%',
           scores,
           sourceUrl: 'https://www.swebench.com/',
@@ -975,65 +924,47 @@ export async function fetchLiveBenchmarks(
     errors.push(`无法获取 SWE-bench 官方榜单：${msg}`);
   }
 
-  // 2. Official LiveBench CSVs (latest v2 + v1 fallback for older models)
-  const liveBenchMerged: Record<string, Record<string, number>> = {};
-  let liveBenchOk = false;
+  // 2. Official LiveBench Single Unified Cohort (2026-12-16) — NEVER mix older benchmark versions
+  if (liveBenchSettled.status === 'fulfilled') {
+    const liveBenchScores = extractLiveBenchScores(liveBenchSettled.value, updatedModels);
+    const hasValidCsv =
+      Object.keys(liveBenchScores).length > 0 || liveBenchSettled.value.includes(',');
+    if (hasValidCsv) {
+      sourcesSucceeded.push(`LiveBench Official (2026-12-16)`);
+      for (const [metricKey, scoreMap] of Object.entries(liveBenchScores)) {
+        const spec = LIVEBENCH_METRIC_SPECS[metricKey];
+        if (!spec || Object.keys(scoreMap).length === 0) continue;
 
-  if (liveBenchV1Settled.status === 'fulfilled') {
-    const catMap =
-      liveBenchV1CatSettled.status === 'fulfilled' &&
-      liveBenchV1CatSettled.value &&
-      typeof liveBenchV1CatSettled.value === 'object'
-        ? (liveBenchV1CatSettled.value as Record<string, string[]>)
-        : undefined;
-    const v1Scores = extractLiveBenchScores(liveBenchV1Settled.value, updatedModels, catMap);
-    if (Object.keys(v1Scores).length > 0 || liveBenchV1Settled.value.includes(',')) {
-      liveBenchOk = true;
-      for (const [metricKey, scoreMap] of Object.entries(v1Scores)) {
-        liveBenchMerged[metricKey] = { ...(liveBenchMerged[metricKey] ?? {}), ...scoreMap };
+        benchmarks[spec.id] = {
+          id: spec.id,
+          name: spec.name,
+          what: spec.what,
+          src: 'LiveBench Official (2026-12-16)',
+          cohort: LIVEBENCH_COHORT_LABEL,
+          unit: '%',
+          scores: scoreMap,
+          sourceUrl: 'https://livebench.ai/',
+          fetchedAt,
+          verified: true,
+        };
+        for (const [modelId, score] of Object.entries(scoreMap)) {
+          recordDomainScore(
+            spec.domain,
+            modelId,
+            score,
+            `${spec.name} (2026-12-16)`,
+            'https://livebench.ai/',
+          );
+        }
       }
-    }
-  }
-
-  if (liveBenchV2Settled.status === 'fulfilled') {
-    const v2Scores = extractLiveBenchScores(liveBenchV2Settled.value, updatedModels);
-    if (Object.keys(v2Scores).length > 0 || liveBenchV2Settled.value.includes(',')) {
-      liveBenchOk = true;
-      // Latest v2 overrides v1 where present
-      for (const [metricKey, scoreMap] of Object.entries(v2Scores)) {
-        liveBenchMerged[metricKey] = { ...(liveBenchMerged[metricKey] ?? {}), ...scoreMap };
-      }
-    }
-  }
-
-  if (liveBenchOk) {
-    sourcesSucceeded.push('LiveBench Official');
-    for (const [metricKey, scoreMap] of Object.entries(liveBenchMerged)) {
-      const spec = LIVEBENCH_METRIC_SPECS[metricKey];
-      if (!spec || Object.keys(scoreMap).length === 0) continue;
-
-      benchmarks[spec.id] = {
-        id: spec.id,
-        name: spec.name,
-        what: spec.what,
-        src: 'LiveBench Official',
-        unit: '%',
-        scores: scoreMap,
-        sourceUrl: 'https://livebench.ai/',
-        fetchedAt,
-        verified: true,
-      };
-      for (const [modelId, score] of Object.entries(scoreMap)) {
-        recordDomainScore(spec.domain, modelId, score, spec.name, 'https://livebench.ai/');
-      }
+    } else {
+      errors.push('无法获取 LiveBench 官方榜单：LiveBench CSV 解析为空');
     }
   } else {
     const reason =
-      liveBenchV2Settled.status === 'rejected'
-        ? liveBenchV2Settled.reason instanceof Error
-          ? liveBenchV2Settled.reason.message
-          : String(liveBenchV2Settled.reason)
-        : 'LiveBench CSV 解析为空';
+      liveBenchSettled.reason instanceof Error
+        ? liveBenchSettled.reason.message
+        : String(liveBenchSettled.reason);
     errors.push(`无法获取 LiveBench 官方榜单：${reason}`);
   }
 
@@ -1116,6 +1047,7 @@ export async function fetchLiveBenchmarks(
               name: meta.name,
               what: meta.what,
               src: entry.sourceName,
+              cohort: entry.sourceName,
               unit: '%',
               scores: {},
               sourceUrl: entry.sourceUrl,

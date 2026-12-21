@@ -1,6 +1,6 @@
 [package]
 name = "dynamic-ade"
-version = "0.1.1"
+version = "0.1.2"
 description = "Ultra-thin Tauri v2 desktop shell for Dynamicode"
 authors = ["Dynamicode"]
 license = "MIT"

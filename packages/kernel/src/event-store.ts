@@ -273,14 +273,17 @@ export class EventStore {
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `);
 
+    const actorJson = JSON.stringify(validated.actor);
+    const payloadJson = JSON.stringify(validated.payload);
+
     const result = stmt.run(
       id,
       ts,
       validated.type,
-      JSON.stringify(validated.actor),
+      actorJson,
       validated.entityType,
       validated.entityId,
-      JSON.stringify(validated.payload),
+      payloadJson,
     );
 
     const seq = Number(result.lastInsertRowid);
@@ -289,10 +292,10 @@ export class EventStore {
       seq,
       ts,
       type: validated.type,
-      actor: validated.actor,
+      actor: JSON.parse(actorJson),
       entityType: validated.entityType,
       entityId: validated.entityId,
-      payload: validated.payload,
+      payload: JSON.parse(payloadJson),
     });
   }
 

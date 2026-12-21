@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import type { ReviewComment, ReviewItem, ReviewSeverity, WorkspaceSnapshot } from '@dynamic/protocol';
 import { Icon } from '../../components/Icons';
 import { MarkdownText } from '../../components/MarkdownText';
@@ -21,6 +21,35 @@ import {
 
 const SEV_ORDER: Record<ReviewSeverity, number> = { P0: 0, P1: 1, P2: 2, P3: 3 };
 
+function useElapsedText(active: boolean): string {
+  const [elapsedMs, setElapsedMs] = useState(0);
+
+  useEffect(() => {
+    if (!active) {
+      setElapsedMs(0);
+      return;
+    }
+    const start = Date.now();
+    setElapsedMs(0);
+    const id = window.setInterval(() => {
+      setElapsedMs(Date.now() - start);
+    }, 100);
+    return () => window.clearInterval(id);
+  }, [active]);
+
+  return `${(elapsedMs / 1000).toFixed(1)}s`;
+}
+
+interface ReviewActionState {
+  phase: 'idle' | 'reviewing' | 'fixing' | 'approving' | 'dispatched' | 'error';
+  findingId?: string;
+  label?: string;
+  sessionId?: string;
+  threadId?: string;
+  error?: string;
+  retry?: () => void;
+}
+
 export interface ReviewMainViewProps {
   review: ReviewItem | undefined;
   snapshot: WorkspaceSnapshot;
@@ -38,6 +67,19 @@ export const ReviewMainView: React.FC<ReviewMainViewProps> = ({ review: rv, snap
     mobileListOpen,
     setMobileListOpen,
   } = useApp();
+
+  const [actionState, setActionState] = useState<ReviewActionState>({ phase: 'idle' });
+  const isReviewLive =
+    actionState.phase === 'reviewing' || (rv ? computeReviewVerdict(rv, snapshot) === 'run' : false);
+  const isActionBusy =
+    actionState.phase === 'reviewing' ||
+    actionState.phase === 'fixing' ||
+    actionState.phase === 'approving';
+  const elapsed = useElapsedText(isReviewLive || isActionBusy);
+
+  useEffect(() => {
+    setActionState({ phase: 'idle' });
+  }, [rv?.pr]);
 
   if (!rv) {
     return (
@@ -91,19 +133,59 @@ export const ReviewMainView: React.FC<ReviewMainViewProps> = ({ review: rv, snap
     return liveA - liveB || SEV_ORDER[a.sev] - SEV_ORDER[b.sev];
   });
 
+  const linkedThread = snapshot.threads.find((t) => t.id === rv.thread);
+  const linkedSessionId =
+    linkedThread?.sessions && linkedThread.sessions.length > 0
+      ? linkedThread.sessions[linkedThread.sessions.length - 1]
+      : undefined;
+
   const handleFindingAction = async (
     f: ReviewComment,
     action: 'fix' | 'ignore' | 'reopen',
   ) => {
-    const res = await dispatchAction('review.comment.action', {
-      pr: rv.pr,
-      findingId: f.id,
-      action,
-    });
-    if (res.ok && !res.toast) {
-      if (action === 'fix') {
-        showToast(`已交给 ${rv.thread}，修好后自动重新审查`);
-      } else if (action === 'ignore') {
+    if (isActionBusy) return;
+    if (action === 'fix') {
+      setActionState({
+        phase: 'fixing',
+        findingId: f.id,
+        label: `正在将「${f.title}」派发给线程修复…`,
+      });
+    }
+    const res = await dispatchAction<{ sessionId?: string; threadId?: string }>(
+      'review.comment.action',
+      {
+        pr: rv.pr,
+        findingId: f.id,
+        action,
+      },
+    );
+    if (!res.ok) {
+      setActionState({
+        phase: 'error',
+        findingId: f.id,
+        error: res.error || '操作失败，请重试',
+        retry: () => void handleFindingAction(f, action),
+      });
+      return;
+    }
+    if (action === 'fix') {
+      const sid = res.data?.sessionId ?? linkedSessionId;
+      const tid = res.data?.threadId ?? rv.thread;
+      setActionState({
+        phase: 'dispatched',
+        label: `已将「${f.title}」交给 ${tid || '编码线程'} 修复`,
+        sessionId: sid,
+        threadId: tid,
+      });
+      if (!res.toast) {
+        showToast(
+          `已交给 ${rv.thread}，修好后自动重新审查`,
+          sid ? { label: '查看修复会话', go: `#/sessions/${encodeURIComponent(sid)}` } : undefined,
+        );
+      }
+    } else {
+      setActionState({ phase: 'idle' });
+      if (action === 'ignore' && !res.toast) {
         showToast(
           isBlockingSeverity(f.sev, blockSetting)
             ? '已忽略，这条不再挡着合并'
@@ -114,24 +196,89 @@ export const ReviewMainView: React.FC<ReviewMainViewProps> = ({ review: rv, snap
   };
 
   const handleFixAll = async () => {
+    if (isActionBusy) return;
     const openCount = rv.findings.filter((f) => f.state === 'open').length;
-    const res = await dispatchAction('review.fixAll', { pr: rv.pr });
-    if (res.ok && !res.toast) {
-      showToast(`${openCount} 条意见已交给 ${rv.thread}，修好后自动重新审查`);
+    setActionState({
+      phase: 'fixing',
+      label: `正在将 ${openCount} 条审查意见派发给线程修复…`,
+    });
+    const res = await dispatchAction<{ sessionId?: string; threadId?: string }>('review.fixAll', {
+      pr: rv.pr,
+    });
+    if (!res.ok) {
+      setActionState({
+        phase: 'error',
+        error: res.error || '批量派发修复失败，请重试',
+        retry: () => void handleFixAll(),
+      });
+      return;
+    }
+    const sid = res.data?.sessionId ?? linkedSessionId;
+    const tid = res.data?.threadId ?? rv.thread;
+    setActionState({
+      phase: 'dispatched',
+      label: `已将 ${openCount} 条意见交给 ${tid || '编码线程'} 修复`,
+      sessionId: sid,
+      threadId: tid,
+    });
+    if (!res.toast) {
+      showToast(
+        `${openCount} 条意见已交给 ${rv.thread}，修好后自动重新审查`,
+        sid ? { label: '查看修复会话', go: `#/sessions/${encodeURIComponent(sid)}` } : undefined,
+      );
     }
   };
 
   const handleRerun = async () => {
-    const res = await dispatchAction('review.rerun', { pr: rv.pr });
-    if (res.ok && !res.toast) {
-      showToast(`PR #${rv.pr} 已触发重新审查`);
+    if (isActionBusy) return;
+    setActionState({
+      phase: 'reviewing',
+      label: 'Diff Review Agent 审查中…',
+    });
+    const res = await dispatchAction<{ sessionId?: string; threadId?: string }>('review.rerun', {
+      pr: rv.pr,
+    });
+    if (!res.ok) {
+      setActionState({
+        phase: 'error',
+        error: res.error || '重新审查失败，请重试',
+        retry: () => void handleRerun(),
+      });
+      return;
+    }
+    const sid = res.data?.sessionId;
+    if (sid) {
+      setActionState({
+        phase: 'dispatched',
+        label: `PR #${rv.pr} 独立审查已完成`,
+        sessionId: sid,
+        threadId: res.data?.threadId ?? rv.thread,
+      });
+    } else {
+      setActionState({ phase: 'idle' });
+    }
+    if (!res.toast) {
+      showToast(`PR #${rv.pr} 已完成重新审查`);
     }
   };
 
   const handleApproveMerge = async () => {
-    if (!appr) return;
+    if (!appr || isActionBusy) return;
+    setActionState({
+      phase: 'approving',
+      label: '正在批准并合并 PR…',
+    });
     const res = await dispatchAction('approval.approve', { id: appr.id, pr: rv.pr });
-    if (res.ok && !res.toast) {
+    if (!res.ok) {
+      setActionState({
+        phase: 'error',
+        error: res.error || '批准合并失败，请重试',
+        retry: () => void handleApproveMerge(),
+      });
+      return;
+    }
+    setActionState({ phase: 'idle' });
+    if (!res.toast) {
       showToast(`已批准合并 PR #${rv.pr}`);
     }
   };
@@ -180,17 +327,19 @@ export const ReviewMainView: React.FC<ReviewMainViewProps> = ({ review: rv, snap
   };
 
   const renderVerdictCard = () => {
-    if (verdict === 'run') {
+    if (verdict === 'run' || actionState.phase === 'reviewing') {
       return (
         <div className="card rv-verdict run">
           <div className="rv-v-head">
             <span className="spinner" />
-            <span className="rv-v-title">正在审查</span>
+            <span className="rv-v-title">
+              Diff Review Agent 审查中… <span className="num muted">{elapsed}</span>
+            </span>
             <div className="grow" />
             <span className="tag">{getModelName(rv.model)} · 独立上下文</span>
           </div>
           <div className="rv-sum">
-            {getModelName(rv.model)} 在读 diff：{rv.files.length} 个文件 +{rv.add} −{rv.del}
+            {getModelName(rv.model)} 正在只读 diff：{rv.files.length} 个文件 +{rv.add} −{rv.del}
           </div>
         </div>
       );
@@ -229,13 +378,22 @@ export const ReviewMainView: React.FC<ReviewMainViewProps> = ({ review: rv, snap
                 <button
                   type="button"
                   className="btn primary"
+                  disabled={isActionBusy}
                   onClick={() => void handleFixAll()}
                 >
-                  全部交给线程修
+                  {actionState.phase === 'fixing' && !actionState.findingId ? (
+                    <>
+                      <span className="spinner" />
+                      派发修复中… {elapsed}
+                    </>
+                  ) : (
+                    '全部交给线程修'
+                  )}
                 </button>
                 <button
                   type="button"
                   className="btn"
+                  disabled={isActionBusy}
                   onClick={() => void handleRerun()}
                 >
                   重新审查
@@ -246,14 +404,24 @@ export const ReviewMainView: React.FC<ReviewMainViewProps> = ({ review: rv, snap
                 <button
                   type="button"
                   className="btn primary"
-                  disabled={!gate.ok}
+                  disabled={!gate.ok || isActionBusy}
                   onClick={() => void handleApproveMerge()}
                 >
-                  {gate.ok ? '批准合并' : gate.label}
+                  {actionState.phase === 'approving' ? (
+                    <>
+                      <span className="spinner" />
+                      合并中… {elapsed}
+                    </>
+                  ) : gate.ok ? (
+                    '批准合并'
+                  ) : (
+                    gate.label
+                  )}
                 </button>
                 <button
                   type="button"
                   className="btn"
+                  disabled={isActionBusy}
                   onClick={() => void handleRerun()}
                 >
                   重新审查
@@ -262,6 +430,7 @@ export const ReviewMainView: React.FC<ReviewMainViewProps> = ({ review: rv, snap
                 <button
                   type="button"
                   className="btn ghost danger"
+                  disabled={isActionBusy}
                   onClick={() => openModal('reject', { id: appr.id })}
                 >
                   拒绝
@@ -271,6 +440,7 @@ export const ReviewMainView: React.FC<ReviewMainViewProps> = ({ review: rv, snap
               <button
                 type="button"
                 className="btn"
+                disabled={isActionBusy}
                 onClick={() => void handleRerun()}
               >
                 重新审查
@@ -315,7 +485,85 @@ export const ReviewMainView: React.FC<ReviewMainViewProps> = ({ review: rv, snap
         <div className="page narrow" style={{ paddingTop: 20 }}>
           {renderVerdictCard()}
 
-          {verdict !== 'run' && (
+          {(actionState.phase === 'error' ||
+            actionState.phase === 'fixing' ||
+            actionState.phase === 'approving' ||
+            actionState.phase === 'dispatched') && (
+            <div
+              className="card"
+              style={{
+                padding: '10px 14px',
+                marginTop: -14,
+                marginBottom: 20,
+                display: 'flex',
+                alignItems: 'center',
+                gap: 10,
+                background:
+                  actionState.phase === 'error'
+                    ? 'var(--danger-soft)'
+                    : actionState.phase === 'dispatched'
+                      ? 'var(--ok-soft)'
+                      : 'var(--bg-200)',
+                boxShadow:
+                  actionState.phase === 'error'
+                    ? 'inset 0 0 0 1px color-mix(in srgb, var(--danger) 35%, transparent)'
+                    : actionState.phase === 'dispatched'
+                      ? 'inset 0 0 0 1px color-mix(in srgb, var(--ok) 35%, transparent)'
+                      : 'inset 0 0 0 0.5px var(--border-strong)',
+              }}
+            >
+              {(actionState.phase === 'fixing' || actionState.phase === 'approving') && (
+                <>
+                  <span className="spinner" />
+                  <span className="grow">
+                    {actionState.label} <span className="num muted">{elapsed}</span>
+                  </span>
+                </>
+              )}
+              {actionState.phase === 'error' && (
+                <>
+                  <Icon name="xCircle" size="sm" style={{ color: 'var(--danger)' }} />
+                  <span className="grow" style={{ color: 'var(--danger)' }}>
+                    {actionState.error}
+                  </span>
+                  {actionState.retry && (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => actionState.retry?.()}
+                    >
+                      重试
+                    </button>
+                  )}
+                </>
+              )}
+              {actionState.phase === 'dispatched' && (
+                <>
+                  <Icon name="okCircle" size="sm" style={{ color: 'var(--ok)' }} />
+                  <span className="grow" style={{ fontWeight: 500 }}>
+                    {actionState.label}
+                  </span>
+                  {(actionState.sessionId || actionState.threadId) && (
+                    <button
+                      type="button"
+                      className="btn primary"
+                      onClick={() =>
+                        navigate(
+                          actionState.sessionId
+                            ? `#/sessions/${encodeURIComponent(actionState.sessionId)}`
+                            : `#/task/${encodeURIComponent(actionState.threadId!)}`,
+                        )
+                      }
+                    >
+                      {actionState.sessionId ? '查看修复会话 →' : `查看线程 ${actionState.threadId} →`}
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
+          {verdict !== 'run' && actionState.phase !== 'reviewing' && (
             <div className="section">
               <div className="section-head">
                 <span className="section-title">意见</span>
@@ -374,22 +622,47 @@ export const ReviewMainView: React.FC<ReviewMainViewProps> = ({ review: rv, snap
                               <button
                                 type="button"
                                 className="btn"
+                                disabled={isActionBusy}
                                 onClick={() => void handleFindingAction(f, 'fix')}
                               >
-                                交给线程修
+                                {actionState.phase === 'fixing' &&
+                                actionState.findingId === f.id ? (
+                                  <>
+                                    <span className="spinner" />
+                                    派发中… {elapsed}
+                                  </>
+                                ) : (
+                                  '交给线程修'
+                                )}
                               </button>
                               <button
                                 type="button"
                                 className="btn ghost"
+                                disabled={isActionBusy}
                                 onClick={() => void handleFindingAction(f, 'ignore')}
                               >
                                 忽略
                               </button>
                             </>
                           ) : f.state === 'fixing' ? (
-                            <span className="row muted" style={{ gap: 6 }}>
+                            <span className="row muted" style={{ gap: 8 }}>
                               <span className="spinner" />
-                              {rv.thread} 正在修
+                              <span>{rv.thread} 正在修</span>
+                              {(linkedSessionId || rv.thread) && (
+                                <button
+                                  type="button"
+                                  className="text-btn"
+                                  onClick={() =>
+                                    navigate(
+                                      linkedSessionId
+                                        ? `#/sessions/${encodeURIComponent(linkedSessionId)}`
+                                        : `#/task/${encodeURIComponent(rv.thread)}`,
+                                    )
+                                  }
+                                >
+                                  {linkedSessionId ? '查看会话 →' : '查看线程 →'}
+                                </button>
+                              )}
                             </span>
                           ) : (
                             <>

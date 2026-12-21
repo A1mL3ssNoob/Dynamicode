@@ -14,6 +14,7 @@ import {
   ReleaseStateSchema,
   ResolveAskRequestSchema,
   TranscriptItemSchema,
+  TurnPhaseSchema,
   UpdateSettingsRequestSchema,
   WorkerRpcMessageSchema,
   WorkspaceSnapshotSchema,
@@ -114,8 +115,8 @@ describe('@dynamic/protocol', () => {
     });
     expect('sandbox' in parsed.settings).toBe(false);
     expect(parsed.release.repo).toBe('A1mL3ssNoob/Dynamicode');
-    expect(parsed.release.currentVersion).toBe('0.1.1');
-    expect(parsed.release.releases[0].notes).toContain('Dynamicode v0.1.1');
+    expect(parsed.release.currentVersion).toBe('0.1.2');
+    expect(parsed.release.releases[0].notes).toContain('Dynamicode v0.1.2');
 
     const liveRelease = ReleaseStateSchema.parse({
       ...parsed.release,
@@ -213,8 +214,10 @@ describe('@dynamic/protocol', () => {
       sourceUrl: 'https://www.swebench.com/',
       fetchedAt: '2026-12-21T09:00:00.000Z',
       verified: true,
+      cohort: 'Verified',
     });
     expect(bench.verified).toBe(true);
+    expect(bench.cohort).toBe('Verified');
 
     const redactedThink = TranscriptItemSchema.parse({
       id: 'th-1',
@@ -296,6 +299,30 @@ describe('@dynamic/protocol', () => {
       event,
     });
     expect(serverMsg.type).toBe('ws:event');
+
+    expect(TurnPhaseSchema.options).toEqual([
+      'queued',
+      'connecting',
+      'waiting_model',
+      'thinking',
+      'tool_calling',
+      'streaming',
+      'completed',
+      'failed',
+      'aborted',
+    ]);
+    const turnStatusMsg = WsServerMessageSchema.parse({
+      type: 'ws:turn.status',
+      sessionId: 'S-1',
+      channelId: 'main',
+      phase: 'waiting_model',
+      detail: '等待模型首字响应',
+      model: 'anthropic/claude-sonnet-4',
+      effort: 'high',
+      startedAt: '2026-12-21T10:25:00.000Z',
+      updatedAt: '2026-12-21T10:25:01.000Z',
+    });
+    expect(turnStatusMsg.type).toBe('ws:turn.status');
 
     const clientMsg = WsClientMessageSchema.parse({
       type: 'ws:subscribe',

@@ -474,48 +474,200 @@ async fn restart_daemon(app: tauri::AppHandle) -> Result<RuntimeConfig, String> 
 }
 
 #[cfg(target_os = "windows")]
-fn launch_platform_installer(path: &Path, lower_name: &str, silent: bool) -> Result<(), String> {
-    let mut cmd = if lower_name.ends_with(".msi") {
-        let mut c = std::process::Command::new("msiexec");
-        c.arg("/i").arg(path);
-        if silent {
-            c.arg("/passive");
-        }
-        c
-    } else if lower_name.ends_with(".exe") {
-        let mut c = std::process::Command::new(path);
-        if silent {
-            c.arg("/S");
-        }
-        c
-    } else {
+fn ps_single_quote(raw: &str) -> String {
+    raw.replace('\'', "''")
+}
+
+#[cfg(target_os = "windows")]
+fn launch_platform_installer(
+    path: &Path,
+    lower_name: &str,
+    silent: bool,
+    current_exe: Option<&Path>,
+    current_pid: u32,
+) -> Result<(), String> {
+    let is_msi = lower_name.ends_with(".msi");
+    let is_exe = lower_name.ends_with(".exe");
+    if !is_msi && !is_exe {
         return Err(format!("Unsupported Windows installer: {lower_name}"));
-    };
-    cmd.spawn()
-        .map_err(|e| format!("Failed to launch Windows installer: {e}"))?;
+    }
+
+    if !silent {
+        let mut cmd = if is_msi {
+            let mut c = std::process::Command::new("msiexec");
+            c.arg("/i").arg(path);
+            c
+        } else {
+            std::process::Command::new(path)
+        };
+        cmd.spawn()
+            .map_err(|e| format!("Failed to launch Windows installer: {e}"))?;
+        return Ok(());
+    }
+
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+    let installer_ps = ps_single_quote(&path.to_string_lossy());
+    let current_exe_ps = current_exe
+        .map(|p| ps_single_quote(&p.to_string_lossy()))
+        .unwrap_or_default();
+    let is_msi_ps = if is_msi { "$true" } else { "$false" };
+
+    // UTF-8 BOM ensures Windows PowerShell 5.1 decodes Unicode / non-ASCII paths cleanly.
+    let script = format!(
+        "\u{FEFF}$ErrorActionPreference = 'SilentlyContinue'\r\n\
+$parentPid = {current_pid}\r\n\
+$installer = '{installer_ps}'\r\n\
+$currentExe = '{current_exe_ps}'\r\n\
+$isMsi = {is_msi_ps}\r\n\
+$scriptPath = $MyInvocation.MyCommand.Path\r\n\
+for ($i = 0; $i -lt 100; $i++) {{\r\n\
+  if (-not (Get-Process -Id $parentPid -ErrorAction SilentlyContinue)) {{ break }}\r\n\
+  Start-Sleep -Milliseconds 200\r\n\
+}}\r\n\
+Get-Process | Where-Object {{ $_.ProcessName -like 'dynamicode-daemon*' }} | Stop-Process -Force -ErrorAction SilentlyContinue\r\n\
+Start-Sleep -Milliseconds 300\r\n\
+if ($isMsi) {{\r\n\
+  Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $installer, '/qn', '/norestart') -Wait -WindowStyle Hidden\r\n\
+}} else {{\r\n\
+  Start-Process -FilePath $installer -ArgumentList '/S' -Wait -WindowStyle Hidden\r\n\
+}}\r\n\
+Start-Sleep -Milliseconds 500\r\n\
+$candidates = @()\r\n\
+if ($currentExe) {{ $candidates += $currentExe }}\r\n\
+if ($env:LOCALAPPDATA) {{ $candidates += (Join-Path $env:LOCALAPPDATA 'Dynamicode\\Dynamicode.exe') }}\r\n\
+if ($env:ProgramFiles) {{ $candidates += (Join-Path $env:ProgramFiles 'Dynamicode\\Dynamicode.exe') }}\r\n\
+foreach ($target in $candidates) {{\r\n\
+  if ($target -and (Test-Path -LiteralPath $target)) {{\r\n\
+    Start-Process -FilePath $target\r\n\
+    break\r\n\
+  }}\r\n\
+}}\r\n\
+if ($scriptPath -and (Test-Path -LiteralPath $scriptPath)) {{\r\n\
+  Remove-Item -LiteralPath $scriptPath -Force -ErrorAction SilentlyContinue\r\n\
+}}\r\n"
+    );
+
+    let script_path = std::env::temp_dir().join(format!("dynamicode-updater-{current_pid}.ps1"));
+    fs::write(&script_path, script)
+        .map_err(|e| format!("Failed to write silent updater script: {e}"))?;
+
+    std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(&script_path)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("Failed to spawn silent Windows updater: {e}"))?;
     Ok(())
 }
 
 #[cfg(target_os = "macos")]
-fn launch_platform_installer(path: &Path, lower_name: &str, _silent: bool) -> Result<(), String> {
+fn launch_platform_installer(
+    path: &Path,
+    lower_name: &str,
+    silent: bool,
+    current_exe: Option<&Path>,
+    current_pid: u32,
+) -> Result<(), String> {
     if !lower_name.ends_with(".dmg") {
         return Err(format!("Unsupported macOS installer: {lower_name}"));
     }
-    std::process::Command::new("open")
+    if !silent {
+        std::process::Command::new("open")
+            .arg(path)
+            .spawn()
+            .map_err(|e| format!("Failed to open macOS disk image: {e}"))?;
+        return Ok(());
+    }
+
+    let target_app = current_exe
+        .and_then(|exe| {
+            exe.ancestors()
+                .find(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| PathBuf::from("/Applications/Dynamicode.app"));
+    let mount_point = std::env::temp_dir().join(format!("dynamicode-dmg-{current_pid}"));
+
+    let script = r#"
+pid="$1"; dmg="$2"; target_app="$3"; mnt="$4"
+i=0
+while [ "$i" -lt 100 ] && kill -0 "$pid" 2>/dev/null; do
+  sleep 0.2
+  i=$((i + 1))
+done
+mkdir -p "$mnt"
+if hdiutil attach -nobrowse -quiet -mountpoint "$mnt" "$dmg"; then
+  src_app="$(find "$mnt" -maxdepth 2 -name '*.app' -print -quit)"
+  if [ -n "$src_app" ]; then
+    rm -rf "$target_app"
+    cp -R "$src_app" "$target_app"
+  fi
+  hdiutil detach -quiet "$mnt" || true
+fi
+rmdir "$mnt" 2>/dev/null || true
+open -a "$target_app"
+"#;
+
+    std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(script)
+        .arg("--")
+        .arg(current_pid.to_string())
         .arg(path)
+        .arg(&target_app)
+        .arg(&mount_point)
         .spawn()
-        .map_err(|e| format!("Failed to open macOS disk image: {e}"))?;
+        .map_err(|e| format!("Failed to spawn silent macOS updater: {e}"))?;
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
-fn launch_platform_installer(path: &Path, lower_name: &str, _silent: bool) -> Result<(), String> {
+fn launch_platform_installer(
+    path: &Path,
+    lower_name: &str,
+    silent: bool,
+    _current_exe: Option<&Path>,
+    current_pid: u32,
+) -> Result<(), String> {
     if lower_name.ends_with(".appimage") {
         use std::os::unix::fs::PermissionsExt;
         if let Ok(meta) = fs::metadata(path) {
             let mut perms = meta.permissions();
             perms.set_mode(perms.mode() | 0o755);
             let _ = fs::set_permissions(path, perms);
+        }
+        if silent {
+            if let Some(target_appimage) = env_var("APPIMAGE") {
+                let script = r#"
+pid="$1"; src="$2"; dst="$3"
+i=0
+while [ "$i" -lt 100 ] && kill -0 "$pid" 2>/dev/null; do
+  sleep 0.2
+  i=$((i + 1))
+done
+cp -f "$src" "$dst" && chmod +x "$dst" && "$dst" >/dev/null 2>&1 &
+"#;
+                std::process::Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(script)
+                    .arg("--")
+                    .arg(current_pid.to_string())
+                    .arg(path)
+                    .arg(target_appimage)
+                    .spawn()
+                    .map_err(|e| format!("Failed to spawn silent Linux AppImage updater: {e}"))?;
+                return Ok(());
+            }
         }
         std::process::Command::new(path)
             .spawn()
@@ -533,7 +685,13 @@ fn launch_platform_installer(path: &Path, lower_name: &str, _silent: bool) -> Re
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-fn launch_platform_installer(_path: &Path, _lower_name: &str, _silent: bool) -> Result<(), String> {
+fn launch_platform_installer(
+    _path: &Path,
+    _lower_name: &str,
+    _silent: bool,
+    _current_exe: Option<&Path>,
+    _current_pid: u32,
+) -> Result<(), String> {
     Err("Self-update installer launch is only supported on desktop platforms".into())
 }
 
@@ -568,21 +726,29 @@ fn apply_downloaded_update(
         );
     }
 
+    let is_silent = silent.unwrap_or(true);
+    let current_exe = std::env::current_exe().ok();
+    let current_pid = std::process::id();
+
     stop_daemon(&app);
     std::thread::sleep(Duration::from_millis(250));
 
-    launch_platform_installer(&path, &lower, silent.unwrap_or(false))?;
+    launch_platform_installer(&path, &lower, is_silent, current_exe.as_deref(), current_pid)?;
 
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[cfg(desktop)]
     {
         let app_handle = app.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(600));
+            std::thread::sleep(Duration::from_millis(500));
             app_handle.exit(0);
         });
     }
 
-    Ok(format!("Launched installer: {}", path.display()))
+    Ok(if is_silent {
+        format!("Silent update started: {}", path.display())
+    } else {
+        format!("Launched installer: {}", path.display())
+    })
 }
 
 fn focus_main(app: &tauri::AppHandle) {

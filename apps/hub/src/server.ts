@@ -40,7 +40,7 @@ import {
 import { CommandHandler, type LiveCatalogSyncSummary } from './command-handler.js';
 import { WorkerHub, type ConnectedWorkerInfo } from './worker-hub.js';
 
-export const HUB_VERSION = '0.1.1';
+export const HUB_VERSION = '0.1.2';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -312,6 +312,7 @@ export async function createHubServer(
         env.DYNAMIC_RELEASE_REPO ||
         initialSnapshot.release.repo ||
         DEFAULT_RELEASE_REPO,
+      runningVersion: HUB_VERSION,
       currentBuildTag: env.DYNAMIC_BUILD_TAG,
       ...(options.fetchImpl
         ? { fetchImpl: options.fetchImpl as unknown as FetchLike }
@@ -319,6 +320,36 @@ export async function createHubServer(
     },
   });
   kernel.setIntegrationsGateway(integrationsGateway);
+
+  // Startup Version Reconciliation: if persisted SQLite release state had an older
+  // currentVersion or stale availableVersion/phase/downloadedPath, immediately heal it!
+  const reconciledRelease = integrationsGateway.releaseManager.getState();
+  if (JSON.stringify(initialSnapshot.release) !== JSON.stringify(reconciledRelease)) {
+    await kernel.commitEvent(
+      {
+        type: 'release.updated',
+        actor: CATALOG_ACTOR,
+        entityType: 'release',
+        entityId: 'release',
+        payload: {
+          currentVersion: reconciledRelease.currentVersion,
+          availableVersion: reconciledRelease.availableVersion,
+          availableTag: reconciledRelease.availableTag ?? null,
+          availableUrl: reconciledRelease.availableUrl ?? null,
+          availableAssetName: reconciledRelease.availableAssetName ?? null,
+          availableAssetSize: reconciledRelease.availableAssetSize ?? null,
+          availableDownloadUrl: reconciledRelease.availableDownloadUrl ?? null,
+          availableSha256: reconciledRelease.availableSha256 ?? null,
+          downloadedPath: reconciledRelease.downloadedPath ?? null,
+          downloadProgress: reconciledRelease.downloadProgress ?? null,
+          phase: reconciledRelease.phase,
+          error: reconciledRelease.error ?? null,
+          keptVersions: reconciledRelease.keptVersions,
+        },
+      },
+      { dispatch: false },
+    );
+  }
 
   const webClients = new Set<WebSocket>();
 
@@ -466,6 +497,7 @@ export async function createHubServer(
     fetchImpl: options.fetchImpl,
     syncLiveCatalog,
     updateAgentCli: options.updateAgentCli,
+    broadcast: broadcastToWeb,
   });
 
   // Subscribe Kernel EventBus -> Web `/ws` realtime broadcast

@@ -28,8 +28,10 @@ import {
   type ScheduleItem,
   type TranscriptItem,
   type TriageItem,
+  type TurnPhase,
   type WorkerJob,
   type WorkspaceSnapshot,
+  type WsServerMessage,
 } from '@dynamic/protocol';
 import {
   createStageHandoff,
@@ -82,6 +84,8 @@ export interface CommandHandlerOptions {
   syncLiveCatalog?: (forceRefresh?: boolean) => Promise<LiveCatalogSyncSummary>;
   /** Injectable Coding Agent updater override (useful for unit tests) */
   updateAgentCli?: (provider: CodingAgentProvider) => Promise<CodingAgentUpdateResult>;
+  /** Broadcast callback to push live WS frames (`ws:turn.status`, etc.) to connected Web clients */
+  broadcast?: (message: WsServerMessage) => void;
 }
 
 const DEFAULT_USER_ACTOR: EventActor = {
@@ -311,6 +315,21 @@ function buildStructuredTriageDraft(
  * Unified Command Dispatcher for `/api/commands` covering every UI action from
  * `web-shell`, `web-chat`, `web-work`, and `web-settings`.
  */
+const PROVIDER_DISPLAY_LABEL: Record<CliProviderKind, string> = {
+  claude: 'Claude Code',
+  codex: 'Codex',
+  antigravity: 'Antigravity',
+  acp: 'ACP Agent',
+};
+
+interface ActiveTurnMetadata {
+  sessionId: string;
+  channelId?: string;
+  model?: string;
+  effort?: ReasoningEffort;
+  startedAt: string;
+}
+
 export class CommandHandler {
   private readonly kernel: KernelHost;
   private readonly workerHub: WorkerHub;
@@ -323,6 +342,9 @@ export class CommandHandler {
   private readonly updateAgentCliFn: (
     provider: CodingAgentProvider,
   ) => Promise<CodingAgentUpdateResult>;
+  private readonly broadcastFn?: (message: WsServerMessage) => void;
+  private readonly activeTurnAborts = new Map<string, AbortController>();
+  private readonly activeTurnMeta = new Map<string, ActiveTurnMetadata>();
 
   constructor(options: CommandHandlerOptions) {
     this.kernel = options.kernel;
@@ -334,10 +356,143 @@ export class CommandHandler {
     this.fetchImpl = options.fetchImpl;
     this.syncLiveCatalogFn = options.syncLiveCatalog;
     this.updateAgentCliFn = options.updateAgentCli ?? updateCodingAgentCli;
+    this.broadcastFn = options.broadcast;
   }
 
   dispose(): void {
-    // No lingering fake timers
+    for (const [sessionId, controller] of this.activeTurnAborts) {
+      controller.abort();
+      this.activeTurnAborts.delete(sessionId);
+    }
+    this.activeTurnMeta.clear();
+  }
+
+  private emitTurnStatus(params: {
+    sessionId: string;
+    channelId?: string;
+    phase: TurnPhase;
+    detail?: string;
+    model?: string;
+    effort?: ReasoningEffort;
+    toolName?: string;
+    startedAt: string;
+    error?: string;
+  }): void {
+    this.broadcastFn?.({
+      type: 'ws:turn.status',
+      sessionId: params.sessionId,
+      ...(params.channelId ? { channelId: params.channelId } : {}),
+      phase: params.phase,
+      ...(params.detail ? { detail: params.detail } : {}),
+      ...(params.model ? { model: params.model } : {}),
+      ...(params.effort ? { effort: params.effort } : {}),
+      ...(params.toolName ? { toolName: params.toolName } : {}),
+      startedAt: params.startedAt,
+      updatedAt: new Date().toISOString(),
+      ...(params.error ? { error: params.error } : {}),
+    });
+  }
+
+  private abortActiveSessionTurn(sessionId: string, emitAborted = true): void {
+    const controller = this.activeTurnAborts.get(sessionId);
+    if (controller) {
+      controller.abort();
+      this.activeTurnAborts.delete(sessionId);
+    }
+    this.workerHub.cancelJob(undefined, sessionId);
+    const meta = this.activeTurnMeta.get(sessionId);
+    if (meta && emitAborted) {
+      this.activeTurnMeta.delete(sessionId);
+      this.emitTurnStatus({
+        sessionId,
+        channelId: meta.channelId,
+        phase: 'aborted',
+        detail: '已停止执行',
+        model: meta.model,
+        effort: meta.effort,
+        startedAt: meta.startedAt,
+      });
+    }
+  }
+
+  private mapChunkToTurnStatus(
+    chunk: CliStreamChunk,
+    meta: ActiveTurnMetadata,
+  ): void {
+    switch (chunk.kind) {
+      case 'thinking': {
+        if (
+          chunk.text.trim().length > 0 ||
+          (chunk as { redacted?: boolean }).redacted === true
+        ) {
+          this.emitTurnStatus({
+            sessionId: meta.sessionId,
+            channelId: meta.channelId,
+            phase: 'thinking',
+            detail: '模型思考中…',
+            model: meta.model,
+            effort: meta.effort,
+            startedAt: meta.startedAt,
+          });
+        }
+        return;
+      }
+      case 'tool_start': {
+        const toolName = chunk.verb || chunk.callId;
+        this.emitTurnStatus({
+          sessionId: meta.sessionId,
+          channelId: meta.channelId,
+          phase: 'tool_calling',
+          toolName,
+          detail: `正在调用工具：${toolName}`,
+          model: meta.model,
+          effort: meta.effort,
+          startedAt: meta.startedAt,
+        });
+        return;
+      }
+      case 'tool_end': {
+        this.emitTurnStatus({
+          sessionId: meta.sessionId,
+          channelId: meta.channelId,
+          phase: 'waiting_model',
+          detail: '工具执行完成，等待模型继续…',
+          model: meta.model,
+          effort: meta.effort,
+          startedAt: meta.startedAt,
+        });
+        return;
+      }
+      case 'text': {
+        if (chunk.text.trim().length > 0) {
+          this.emitTurnStatus({
+            sessionId: meta.sessionId,
+            channelId: meta.channelId,
+            phase: 'streaming',
+            detail: '正在输出回复…',
+            model: meta.model,
+            effort: meta.effort,
+            startedAt: meta.startedAt,
+          });
+        }
+        return;
+      }
+      case 'error': {
+        this.emitTurnStatus({
+          sessionId: meta.sessionId,
+          channelId: meta.channelId,
+          phase: 'failed',
+          detail: chunk.message,
+          error: chunk.message,
+          model: meta.model,
+          effort: meta.effort,
+          startedAt: meta.startedAt,
+        });
+        return;
+      }
+      default:
+        return;
+    }
   }
 
   private scheduleBackgroundTurn(
@@ -347,6 +502,7 @@ export class CommandHandler {
     projectOverride?: string,
     includeChatSummary = false,
     effortOverride?: ReasoningEffort,
+    turnContext?: { channelId?: string; startedAt?: string },
   ): void {
     void this.runSessionTurn(
       sessionId,
@@ -355,6 +511,7 @@ export class CommandHandler {
       projectOverride,
       includeChatSummary,
       effortOverride,
+      turnContext,
     ).catch(() => {
       // Errors are surfaced via session/thread events; avoid unhandled rejections
     });
@@ -457,27 +614,56 @@ export class CommandHandler {
 
         // If RouterBot opened a new session or forwarded a follow-up into an existing session,
         // execute the real CLI turn asynchronously in the background (so HTTP returns immediately
-        // and the Web UI streams live `ws:session.chunk` updates!).
-        if (this.autoDispatchJobs) {
-          const createdSessEv = chatEmitted.find((e) => e.type === 'session.created');
-          const followupTrEv = !createdSessEv
-            ? chatEmitted.find((e) => e.type === 'transcript.entry.appended')
-            : undefined;
-          const targetSessionId =
-            createdSessEv?.entityId ??
-            (followupTrEv ? asString(asRecord(followupTrEv.payload).sessionId) ?? followupTrEv.entityId : undefined);
+        // and the Web UI streams live `ws:session.chunk` + `ws:turn.status` updates!).
+        const createdSessEv = chatEmitted.find((e) => e.type === 'session.created');
+        const createdThreadEv = chatEmitted.find((e) => e.type === 'thread.created');
+        const followupTrEv = !createdSessEv
+          ? chatEmitted.find((e) => e.type === 'transcript.entry.appended')
+          : undefined;
+        const targetSessionId =
+          createdSessEv?.entityId ??
+          (followupTrEv
+            ? asString(asRecord(followupTrEv.payload).sessionId) ?? followupTrEv.entityId
+            : undefined);
 
-          if (targetSessionId) {
-            const reqEffort = parseReasoningEffort(payload.effort);
-            if (asBoolean(payload.awaitTurn) === true) {
-              await this.runSessionTurn(targetSessionId, text, actor, undefined, true, reqEffort);
-            } else {
-              this.scheduleBackgroundTurn(targetSessionId, text, actor, undefined, true, reqEffort);
-            }
+        if (this.autoDispatchJobs && targetSessionId) {
+          const snap = this.kernel.getSnapshot();
+          const targetSess = snap.sessions.find((s) => s.id === targetSessionId);
+          const reqEffort = parseReasoningEffort(payload.effort) ?? targetSess?.effort;
+          const startedAt = new Date().toISOString();
+          this.emitTurnStatus({
+            sessionId: targetSessionId,
+            channelId,
+            phase: 'queued',
+            detail: '引擎已收到消息，正在准备执行…',
+            model: targetSess?.model,
+            effort: reqEffort,
+            startedAt,
+          });
+          if (asBoolean(payload.awaitTurn) === true) {
+            await this.runSessionTurn(targetSessionId, text, actor, undefined, true, reqEffort, {
+              channelId,
+              startedAt,
+            });
+          } else {
+            this.scheduleBackgroundTurn(targetSessionId, text, actor, undefined, true, reqEffort, {
+              channelId,
+              startedAt,
+            });
           }
         }
 
-        return { ok: true };
+        return {
+          ok: true,
+          ...(targetSessionId || createdThreadEv
+            ? {
+                data: {
+                  ...(targetSessionId ? { sessionId: targetSessionId } : {}),
+                  ...(createdThreadEv ? { threadId: createdThreadEv.entityId } : {}),
+                },
+              }
+            : {}),
+        };
       }
 
       case 'channel.create': {
@@ -729,15 +915,31 @@ export class CommandHandler {
         if (latestSessionId) {
           const session = snapshot.sessions.find((s) => s.id === latestSessionId);
           if (session) {
+            const startedAt = new Date().toISOString();
+            this.emitTurnStatus({
+              sessionId: session.id,
+              channelId: thread.channel,
+              phase: 'queued',
+              detail: '引擎已收到补充消息，正在准备执行…',
+              model: session.model,
+              effort: session.effort,
+              startedAt,
+            });
             if (asBoolean(payload.awaitTurn) === true) {
-              await this.runSessionTurn(session.id, text, actor, undefined, true);
+              await this.runSessionTurn(session.id, text, actor, undefined, true, undefined, {
+                channelId: thread.channel,
+                startedAt,
+              });
             } else {
-              this.scheduleBackgroundTurn(session.id, text, actor, undefined, true);
+              this.scheduleBackgroundTurn(session.id, text, actor, undefined, true, undefined, {
+                channelId: thread.channel,
+                startedAt,
+              });
             }
           }
         }
 
-        return { ok: true };
+        return { ok: true, ...(latestSessionId ? { data: { sessionId: latestSessionId } } : {}) };
       }
 
       case 'approval.approve': {
@@ -1030,6 +1232,15 @@ export class CommandHandler {
 
         let turnResult: { ok: boolean; error?: string } | undefined;
         if (prompt) {
+          const startedAt = new Date().toISOString();
+          this.emitTurnStatus({
+            sessionId,
+            phase: 'queued',
+            detail: '引擎已收到消息，正在准备执行…',
+            model,
+            effort: resolvedEffort,
+            startedAt,
+          });
           if (asBoolean(payload.awaitTurn) === true) {
             turnResult = await this.runSessionTurn(
               sessionId,
@@ -1038,6 +1249,7 @@ export class CommandHandler {
               project,
               false,
               resolvedEffort,
+              { startedAt },
             );
           } else {
             this.scheduleBackgroundTurn(
@@ -1047,6 +1259,7 @@ export class CommandHandler {
               project,
               false,
               resolvedEffort,
+              { startedAt },
             );
           }
         }
@@ -1109,18 +1322,36 @@ export class CommandHandler {
           { dispatch: false },
         );
 
+        const startedAt = new Date().toISOString();
+        this.emitTurnStatus({
+          sessionId: id,
+          phase: 'queued',
+          detail: '引擎已收到消息，正在准备执行…',
+          model: session.model,
+          effort: reqEffort ?? session.effort,
+          startedAt,
+        });
+
         if (asBoolean(payload.awaitTurn) === true) {
-          const turnResult = await this.runSessionTurn(id, text, actor, undefined, false, reqEffort);
+          const turnResult = await this.runSessionTurn(
+            id,
+            text,
+            actor,
+            undefined,
+            false,
+            reqEffort,
+            { startedAt },
+          );
           return {
             ok: true,
-            data: turnResult,
+            data: { id, sessionId: id, ...turnResult },
             ...(turnResult && !turnResult.ok && turnResult.error
               ? { toast: turnResult.error }
               : {}),
           };
         }
 
-        this.scheduleBackgroundTurn(id, text, actor, undefined, false, reqEffort);
+        this.scheduleBackgroundTurn(id, text, actor, undefined, false, reqEffort, { startedAt });
         return {
           ok: true,
           data: { id, sessionId: id, streaming: true },
@@ -1147,7 +1378,7 @@ export class CommandHandler {
       case 'session.pause': {
         const id = asString(payload.id);
         if (!id) return { ok: false, error: '缺少会话 ID' };
-        this.workerHub.cancelJob(undefined, id);
+        this.abortActiveSessionTurn(id, true);
 
         await this.kernel.commitEvent(
           {
@@ -1182,7 +1413,7 @@ export class CommandHandler {
       case 'session.stop': {
         const id = asString(payload.id);
         if (!id) return { ok: false, error: '缺少会话 ID' };
-        this.workerHub.cancelJob(undefined, id);
+        this.abortActiveSessionTurn(id, true);
 
         await this.kernel.commitEvent(
           {
@@ -1327,7 +1558,7 @@ export class CommandHandler {
       case 'session.delete': {
         const id = asString(payload.id);
         if (!id) return { ok: false, error: '缺少会话 ID' };
-        this.workerHub.cancelJob(undefined, id);
+        this.abortActiveSessionTurn(id, true);
 
         await this.kernel.commitEvent(
           {
@@ -1562,10 +1793,26 @@ export class CommandHandler {
         );
 
         if (this.autoDispatchJobs) {
+          const startedAt = new Date().toISOString();
+          this.emitTurnStatus({
+            sessionId,
+            channelId: channel,
+            phase: 'queued',
+            detail: '引擎已收到任务派发，正在准备执行…',
+            model: modelPick.modelId,
+            effort: issueEffort,
+            startedAt,
+          });
           if (asBoolean(payload.awaitTurn) === true) {
-            await this.runSessionTurn(sessionId, prompt, actor, issue.project, true, issueEffort);
+            await this.runSessionTurn(sessionId, prompt, actor, issue.project, true, issueEffort, {
+              channelId: channel,
+              startedAt,
+            });
           } else {
-            this.scheduleBackgroundTurn(sessionId, prompt, actor, issue.project, true, issueEffort);
+            this.scheduleBackgroundTurn(sessionId, prompt, actor, issue.project, true, issueEffort, {
+              channelId: channel,
+              startedAt,
+            });
           }
         }
 
@@ -1936,10 +2183,26 @@ export class CommandHandler {
         );
 
         if (this.autoDispatchJobs) {
+          const startedAt = new Date().toISOString();
+          this.emitTurnStatus({
+            sessionId,
+            channelId: schedule.channel || 'main',
+            phase: 'queued',
+            detail: '引擎已收到定时任务，正在准备执行…',
+            model: validModel,
+            effort: schedRunEffort,
+            startedAt,
+          });
           if (asBoolean(payload.awaitTurn) === true) {
-            await this.runSessionTurn(sessionId, schedule.prompt, actor, undefined, true, schedRunEffort);
+            await this.runSessionTurn(sessionId, schedule.prompt, actor, undefined, true, schedRunEffort, {
+              channelId: schedule.channel || 'main',
+              startedAt,
+            });
           } else {
-            this.scheduleBackgroundTurn(sessionId, schedule.prompt, actor, undefined, true, schedRunEffort);
+            this.scheduleBackgroundTurn(sessionId, schedule.prompt, actor, undefined, true, schedRunEffort, {
+              channelId: schedule.channel || 'main',
+              startedAt,
+            });
           }
         }
 
@@ -2809,31 +3072,239 @@ export class CommandHandler {
         }
 
         const useMainBot = asBoolean(payload.useMainBot) === true;
-        const mainBotResearcher = useMainBot
-          ? async (researchPrompt: string): Promise<string> => {
-              const targetModel = snapshot.settings.mainModel || snapshot.models[0].id;
-              const targetProvider = resolveProviderForModel(targetModel, snapshot.models);
-              const res = await this.gatewayRegistry.runTurn(
-                {
-                  sessionId: slugId('bench-research'),
-                  provider: targetProvider,
+        let researchSessionId: string | undefined;
+
+        if (useMainBot) {
+          const targetModel = snapshot.settings.mainModel || snapshot.models[0].id;
+          const targetProvider = resolveProviderForModel(targetModel, snapshot.models);
+          const targetDevice = resolveDefaultDeviceId(snapshot);
+          researchSessionId = `S-${snapshot.counters.nextSession}`;
+
+          // ZERO black-box AI turns: create a real visible Session in Kernel before running!
+          await this.kernel.commitEvent(
+            {
+              type: 'session.created',
+              actor,
+              entityType: 'session',
+              entityId: researchSessionId,
+              payload: {
+                session: {
+                  id: researchSessionId,
+                  title: '主 Bot 联网补全模型评测',
+                  model: targetModel,
+                  device: targetDevice,
+                  status: 'run',
+                  time: shortNow(),
+                  state: '主 Bot 联网查证中',
+                  cliProvider: targetProvider,
+                  sandbox: 'read-only',
+                  effort: 'medium',
+                },
+                transcript: [],
+              },
+            },
+            { dispatch: false },
+          );
+        }
+
+        const mainBotResearcher =
+          useMainBot && researchSessionId
+            ? async (researchPrompt: string): Promise<string> => {
+                const sid = researchSessionId!;
+                const latestSnap = this.kernel.getSnapshot();
+                const sess = latestSnap.sessions.find((s) => s.id === sid);
+                const targetModel =
+                  sess?.model ?? (latestSnap.settings.mainModel || latestSnap.models[0].id);
+                const targetProvider =
+                  sess?.cliProvider ?? resolveProviderForModel(targetModel, latestSnap.models);
+                const targetDevice = sess?.device ?? resolveDefaultDeviceId(latestSnap);
+                const startedAt = new Date().toISOString();
+
+                await this.kernel.commitEvent(
+                  {
+                    type: 'transcript.entry.appended',
+                    actor,
+                    entityType: 'transcript',
+                    entityId: sid,
+                    payload: {
+                      sessionId: sid,
+                      item: {
+                        id: slugId('tr-user'),
+                        k: 'user',
+                        text: researchPrompt,
+                      },
+                    },
+                  },
+                  { dispatch: false },
+                );
+
+                const meta: ActiveTurnMetadata = {
+                  sessionId: sid,
                   model: targetModel,
                   effort: 'medium',
-                  prompt: researchPrompt,
-                  cwd: process.cwd(),
+                  startedAt,
+                };
+                const controller = new AbortController();
+                this.activeTurnAborts.set(sid, controller);
+                this.activeTurnMeta.set(sid, meta);
+
+                this.emitTurnStatus({
+                  sessionId: sid,
+                  phase: 'queued',
+                  detail: '主 Bot 已接收评测查证任务，正在启动…',
+                  model: targetModel,
+                  effort: 'medium',
+                  startedAt,
+                });
+
+                const providerLabel = PROVIDER_DISPLAY_LABEL[targetProvider] ?? targetProvider;
+                this.emitTurnStatus({
+                  sessionId: sid,
+                  phase: 'connecting',
+                  detail: `正在启动 ${providerLabel} 进程…`,
+                  model: targetModel,
+                  effort: 'medium',
+                  startedAt,
+                });
+
+                this.emitTurnStatus({
+                  sessionId: sid,
+                  phase: 'waiting_model',
+                  detail: '已送达模型，等待首字响应…',
+                  model: targetModel,
+                  effort: 'medium',
+                  startedAt,
+                });
+
+                const researchJob: WorkerJob = {
+                  id: slugId(`job-${sid}`),
+                  kind: 'cli.turn',
+                  sessionId: sid,
                   sandbox: 'read-only',
                   timeoutMs: 90_000,
-                },
-                () => {
-                  // Research turn output collected from result.text
-                },
-              );
-              if (!res.ok) {
-                throw new Error(res.error ?? '主 Bot 联网查证失败');
+                  payload: {
+                    model: targetModel,
+                    provider: targetProvider,
+                    effort: 'medium',
+                    prompt: researchPrompt,
+                  },
+                };
+
+                try {
+                  const res = await this.workerHub.dispatchJob(targetDevice || 'auto', researchJob, {
+                    signal: controller.signal,
+                    onChunk: (chunk) => {
+                      this.mapChunkToTurnStatus(chunk, meta);
+                    },
+                  });
+
+                  const dataRec = asRecord(res.data);
+                  const rawChunks = extractChunksFromWorkerData(res.data);
+                  const chunks = rawChunks.filter((ch) => {
+                    if (ch.kind !== 'thinking') return true;
+                    return (
+                      ch.text.trim().length > 0 || (ch as { redacted?: boolean }).redacted === true
+                    );
+                  });
+                  if (!res.ok && res.error && chunks.length === 0) {
+                    chunks.push({ kind: 'error', message: res.error });
+                  }
+
+                  const now = shortNow();
+                  if (chunks.length > 0) {
+                    const projected = projectWorkerStream(chunks, {
+                      threadId: sid,
+                      sessionId: sid,
+                      time: now,
+                    });
+                    for (const item of projected.transcriptItems) {
+                      if (item.k === 'think' && item.text.trim().length === 0 && item.redacted !== true) {
+                        continue;
+                      }
+                      await this.kernel.commitEvent(
+                        {
+                          type: 'transcript.entry.appended',
+                          actor: { kind: 'bot', id: targetModel, name: targetModel },
+                          entityType: 'transcript',
+                          entityId: sid,
+                          payload: { sessionId: sid, item },
+                        },
+                        { dispatch: false },
+                      );
+                    }
+                  }
+
+                  await this.kernel.commitEvent(
+                    {
+                      type: 'session.updated',
+                      actor,
+                      entityType: 'session',
+                      entityId: sid,
+                      payload: {
+                        status: res.ok ? 'done' : 'fail',
+                        state: controller.signal.aborted
+                          ? '已停止'
+                          : res.ok
+                            ? '查证完成'
+                            : (res.error ?? '查证失败'),
+                        time: now,
+                      },
+                    },
+                    { dispatch: false },
+                  );
+
+                  if (controller.signal.aborted) {
+                    this.emitTurnStatus({
+                      sessionId: sid,
+                      phase: 'aborted',
+                      detail: '已停止执行',
+                      model: targetModel,
+                      effort: 'medium',
+                      startedAt,
+                    });
+                    throw new Error('主 Bot 联网查证已停止');
+                  }
+
+                  if (!res.ok) {
+                    const errMsg = res.error ?? '主 Bot 联网查证失败';
+                    this.emitTurnStatus({
+                      sessionId: sid,
+                      phase: 'failed',
+                      detail: errMsg,
+                      error: errMsg,
+                      model: targetModel,
+                      effort: 'medium',
+                      startedAt,
+                    });
+                    throw new Error(errMsg);
+                  }
+
+                  this.emitTurnStatus({
+                    sessionId: sid,
+                    phase: 'completed',
+                    detail: '联网查证完成',
+                    model: targetModel,
+                    effort: 'medium',
+                    startedAt,
+                  });
+
+                  const textFromChunks = chunks
+                    .filter((c): c is Extract<CliStreamChunk, { kind: 'text' }> => c.kind === 'text')
+                    .map((c) => c.text)
+                    .join('');
+                  return typeof dataRec.text === 'string' && dataRec.text.trim()
+                    ? dataRec.text
+                    : textFromChunks;
+                } finally {
+                  if (this.activeTurnAborts.get(sid) === controller) {
+                    this.activeTurnAborts.delete(sid);
+                  }
+                  if (this.activeTurnMeta.get(sid) === meta) {
+                    this.activeTurnMeta.delete(sid);
+                  }
+                }
               }
-              return res.text;
-            }
-          : undefined;
+            : undefined;
 
         const fetched = await fetchLiveBenchmarks(snapshot.models, {
           fetchImpl: this.fetchImpl,
@@ -2848,7 +3319,10 @@ export class CommandHandler {
             ok: false,
             error: msg,
             toast: msg,
-            data: { errors: fetched.errors },
+            data: {
+              errors: fetched.errors,
+              ...(researchSessionId ? { sessionId: researchSessionId } : {}),
+            },
           };
         }
 
@@ -2892,6 +3366,7 @@ export class CommandHandler {
             sourcesSucceeded: fetched.sourcesSucceeded,
             errors: fetched.errors,
             updatedAt: fetched.fetchedAt,
+            ...(researchSessionId ? { sessionId: researchSessionId } : {}),
           },
         };
       }
@@ -3534,6 +4009,7 @@ export class CommandHandler {
     projectOverride?: string,
     includeChatSummary = false,
     effortOverride?: ReasoningEffort,
+    turnContext?: { channelId?: string; startedAt?: string },
   ): Promise<{ ok: boolean; text?: string; error?: string }> {
     const snapshot = this.kernel.getSnapshot();
     const session = snapshot.sessions.find((s) => s.id === sessionId);
@@ -3544,9 +4020,12 @@ export class CommandHandler {
     const thread = session.thread
       ? snapshot.threads.find((t) => t.id === session.thread)
       : undefined;
+    const channelId = turnContext?.channelId ?? thread?.channel;
+    const startedAt = turnContext?.startedAt ?? new Date().toISOString();
+
     const channelContext = resolveChannelContext({
       snapshot,
-      channelId: thread?.channel ?? 'main',
+      channelId: channelId ?? 'main',
       overrideProjectId: projectOverride ?? thread?.project,
       activeThreadId: thread?.id,
     });
@@ -3556,6 +4035,29 @@ export class CommandHandler {
     const resolvedEffort = desiredEffort
       ? resolveModelEffort(desiredEffort, modelDef?.supportedEfforts)
       : undefined;
+    const cliProvider = session.cliProvider ?? resolveProviderForModel(session.model, snapshot.models);
+    const providerLabel = PROVIDER_DISPLAY_LABEL[cliProvider] ?? cliProvider;
+
+    const meta: ActiveTurnMetadata = {
+      sessionId,
+      channelId,
+      model: session.model,
+      effort: resolvedEffort,
+      startedAt,
+    };
+    const controller = new AbortController();
+    this.activeTurnAborts.set(sessionId, controller);
+    this.activeTurnMeta.set(sessionId, meta);
+
+    this.emitTurnStatus({
+      sessionId,
+      channelId,
+      phase: 'connecting',
+      detail: `正在启动 ${providerLabel} 进程…`,
+      model: session.model,
+      effort: resolvedEffort,
+      startedAt,
+    });
 
     const job: WorkerJob = {
       id: slugId(`job-${sessionId}`),
@@ -3566,14 +4068,38 @@ export class CommandHandler {
       sandbox: session.sandbox ?? 'workspace-write',
       payload: {
         model: session.model,
-        provider: session.cliProvider ?? resolveProviderForModel(session.model, snapshot.models),
+        provider: cliProvider,
         ...(resolvedEffort ? { effort: resolvedEffort } : {}),
         prompt,
         systemPrompt: channelContext.systemPrompt,
       },
     };
 
-    const result = await this.workerHub.dispatchJob(session.device || 'auto', job);
+    this.emitTurnStatus({
+      sessionId,
+      channelId,
+      phase: 'waiting_model',
+      detail: '已送达模型，等待首字响应…',
+      model: session.model,
+      effort: resolvedEffort,
+      startedAt,
+    });
+
+    let result;
+    try {
+      result = await this.workerHub.dispatchJob(session.device || 'auto', job, {
+        signal: controller.signal,
+        onChunk: (chunk) => {
+          this.mapChunkToTurnStatus(chunk, meta);
+        },
+      });
+    } finally {
+      if (this.activeTurnAborts.get(sessionId) === controller) {
+        this.activeTurnAborts.delete(sessionId);
+      }
+    }
+
+    const wasAborted = controller.signal.aborted;
     const dataRec = asRecord(result.data);
     const rawChunks = extractChunksFromWorkerData(result.data);
     // Suppress empty/whitespace-only thinking chunks unless explicitly marked `redacted: true`
@@ -3581,7 +4107,7 @@ export class CommandHandler {
       if (ch.kind !== 'thinking') return true;
       return ch.text.trim().length > 0 || (ch as { redacted?: boolean }).redacted === true;
     });
-    if (!result.ok && result.error && chunks.length === 0) {
+    if (!result.ok && !wasAborted && result.error && chunks.length === 0) {
       chunks.push({ kind: 'error', message: result.error });
     }
 
@@ -3719,8 +4245,8 @@ export class CommandHandler {
         entityType: 'session',
         entityId: sessionId,
         payload: {
-          status: result.ok ? 'done' : 'fail',
-          state: result.ok ? '已完成' : (result.error ?? '执行失败'),
+          status: wasAborted ? 'done' : result.ok ? 'done' : 'fail',
+          state: wasAborted ? '已停止' : result.ok ? '已完成' : (result.error ?? '执行失败'),
           time: now,
         },
       },
@@ -3750,7 +4276,7 @@ export class CommandHandler {
             entityType: 'thread',
             entityId: thread.id,
             payload: {
-              status: result.ok ? 'done' : 'fail',
+              status: wasAborted ? 'done' : result.ok ? 'done' : 'fail',
               progress: result.ok ? 1 : latestThread.progress,
               ...(tokensLabel ? { tokens: tokensLabel } : {}),
               ...(cacheLabel ? { cache: cacheLabel } : {}),
@@ -3758,6 +4284,44 @@ export class CommandHandler {
           },
           { dispatch: false },
         );
+      }
+    }
+
+    const stillTracked = this.activeTurnMeta.get(sessionId) === meta;
+    if (stillTracked) {
+      this.activeTurnMeta.delete(sessionId);
+      if (wasAborted) {
+        this.emitTurnStatus({
+          sessionId,
+          channelId,
+          phase: 'aborted',
+          detail: '已停止执行',
+          model: session.model,
+          effort: resolvedEffort,
+          startedAt,
+        });
+      } else if (result.ok) {
+        this.emitTurnStatus({
+          sessionId,
+          channelId,
+          phase: 'completed',
+          detail: '回复完成',
+          model: session.model,
+          effort: resolvedEffort,
+          startedAt,
+        });
+      } else {
+        const errMsg = result.error ?? '执行失败';
+        this.emitTurnStatus({
+          sessionId,
+          channelId,
+          phase: 'failed',
+          detail: errMsg,
+          error: errMsg,
+          model: session.model,
+          effort: resolvedEffort,
+          startedAt,
+        });
       }
     }
 

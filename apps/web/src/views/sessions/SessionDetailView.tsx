@@ -7,7 +7,9 @@ import {
   SelectButton,
   StatusBadge,
 } from '../../components/Primitives';
+import { isTurnActive } from '../../components/TurnStatusPill';
 import { useApp } from '../../store/AppContext';
+import type { ClientTurnState } from '../../types/view-context';
 import { ChatComposer } from '../chat/ChatComposer';
 import {
   getSessionById,
@@ -26,6 +28,17 @@ import {
   useSessionUiState,
 } from './sessionHelpers';
 import { TranscriptView } from './TranscriptView';
+
+const fallbackSessionStartMs = new Map<string, number>();
+
+function getFallbackStartMs(sessionId: string): number {
+  let ts = fallbackSessionStartMs.get(sessionId);
+  if (!ts) {
+    ts = Date.now();
+    fallbackSessionStartMs.set(sessionId, ts);
+  }
+  return ts;
+}
 
 export interface SessionDetailViewProps {
   sessionId: string | undefined;
@@ -46,6 +59,11 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
     showToast,
     sessionViewOverrides,
     streamingChunks,
+    turnStates,
+    wsState,
+    startOptimisticTurn,
+    failOptimisticTurn,
+    clearTurnState,
     getModelName,
     mobileListOpen,
     setMobileListOpen,
@@ -113,14 +131,17 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
     (liveStream?.thinking?.length ?? 0) +
     (liveStream?.activeTool?.length ?? 0);
 
-  // Stick scroll to bottom when switching sessions or receiving streamed chunks (unless jumping to a specific anchor)
+  const trackedTurn = session ? turnStates[session.id] : undefined;
+  const turnPhaseKey = trackedTurn ? `${trackedTurn.phase}:${trackedTurn.updatedAt}` : '';
+
+  // Stick scroll to bottom when switching sessions, sending turns, or receiving streamed chunks
   useEffect(() => {
     if (chatUi.jumpToId) return;
     const sc = scrollRef.current;
     if (sc) {
       sc.scrollTop = sc.scrollHeight;
     }
-  }, [session?.id, transcript.length, ui.typingSessionId, chatUi.jumpToId, liveStreamLen]);
+  }, [session?.id, transcript.length, ui.typingSessionId, chatUi.jumpToId, liveStreamLen, turnPhaseKey]);
 
   if (!session) {
     return (
@@ -203,13 +224,54 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
     }
   };
 
+  const wsDisconnected = wsState === 'reconnecting' || wsState === 'closed';
+  const isRunningActiveSession =
+    session.status === 'run' &&
+    session.id !== 'main' &&
+    session.state !== '待命中' &&
+    session.state !== '调度中';
+
+  const effectiveTurnState: ClientTurnState | undefined = trackedTurn
+    ? {
+        ...trackedTurn,
+        model: trackedTurn.model ? getModelName(trackedTurn.model) : undefined,
+      }
+    : isRunningActiveSession
+      ? {
+          sessionId: session.id,
+          phase: 'waiting_model',
+          detail: session.state || '会话执行中，等待模型响应…',
+          model: session.model ? getModelName(session.model) : undefined,
+          effort: currentEffort,
+          startedAt: getFallbackStartMs(session.id),
+          updatedAt: getFallbackStartMs(session.id),
+        }
+      : undefined;
+
   const handleSend = async (text: string) => {
+    startOptimisticTurn(session.id, {
+      sessionId: session.id,
+      prompt: text,
+      model: session.model,
+      effort: currentEffort,
+    });
     patchSessionUiState({ typingSessionId: session.id });
     try {
-      await dispatchAction('session.send', { id: session.id, text });
+      const res = await dispatchAction('session.send', {
+        id: session.id,
+        text,
+        effort: currentEffort,
+      });
+      if (!res.ok) {
+        failOptimisticTurn(session.id, res.error || '发送失败，请检查引擎连接');
+      }
     } finally {
       patchSessionUiState({ typingSessionId: null });
     }
+  };
+
+  const handleStopTurn = () => {
+    void dispatchAction('session.stop', { id: session.id });
   };
 
   return (
@@ -325,8 +387,13 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
           items={transcript}
           mode={viewMode}
           paused={isPaused}
-          typing={ui.typingSessionId === session.id}
+          typing={ui.typingSessionId === session.id && !isTurnActive(effectiveTurnState?.phase)}
           snapshot={snapshot}
+          turnState={effectiveTurnState}
+          wsDisconnected={wsDisconnected}
+          onStopTurn={handleStopTurn}
+          onRetryTurn={(retryText) => void handleSend(retryText)}
+          onDismissTurn={() => clearTurnState(session.id)}
         />
       </div>
 

@@ -13,11 +13,13 @@ import {
   PriorityIcon,
   STATUS_NAME,
   StatusIcon,
+  useElapsedText,
 } from './shared';
 
 interface PendingDraft {
   id: string;
   raw: string;
+  error?: string;
 }
 
 export interface InboxViewProps {
@@ -39,6 +41,11 @@ export const InboxView: React.FC<InboxViewProps> = ({ snapshot }) => {
 
   const [pendingItems, setPendingItems] = useState<PendingDraft[]>([]);
   const [titleEdits, setTitleEdits] = useState<Record<string, string>>({});
+  const [busyActionId, setBusyActionId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const hasSubmittingDraft = pendingItems.some((p) => !p.error);
+  const triageElapsed = useElapsedText(hasSubmittingDraft);
 
   const askText = drafts.ask ?? '';
   const labelDefs =
@@ -54,23 +61,36 @@ export const InboxView: React.FC<InboxViewProps> = ({ snapshot }) => {
 
   const issueById = (id: string) => snapshot.issues.find((i) => i.id === id);
 
+  const submitTriageRaw = async (raw: string, existingPendingId?: string) => {
+    const tempId = existingPendingId ?? `tr-pending-${Date.now()}`;
+    setPendingItems((prev) =>
+      existingPendingId
+        ? prev.map((x) => (x.id === existingPendingId ? { ...x, error: undefined } : x))
+        : [{ id: tempId, raw }, ...prev],
+    );
+    const draft = draftFromText(raw, snapshot.projects, snapshot.issues);
+
+    const res = await dispatchAction('triage.create', {
+      raw,
+      source: '刚刚',
+      draft,
+    });
+    if (!res.ok) {
+      setPendingItems((prev) =>
+        prev.map((x) =>
+          x.id === tempId ? { ...x, error: res.error || '整理需求失败，请重试' } : x,
+        ),
+      );
+      return;
+    }
+    setPendingItems((prev) => prev.filter((x) => x.id !== tempId));
+  };
+
   const handleSubmitAsk = async () => {
     const raw = askText.trim();
     if (!raw) return;
     setDraft('ask', '');
-    const tempId = `tr-pending-${Date.now()}`;
-    setPendingItems((prev) => [{ id: tempId, raw }, ...prev]);
-    const draft = draftFromText(raw, snapshot.projects, snapshot.issues);
-
-    try {
-      await dispatchAction('triage.create', {
-        raw,
-        source: '刚刚',
-        draft,
-      });
-    } finally {
-      setPendingItems((prev) => prev.filter((x) => x.id !== tempId));
-    }
+    await submitTriageRaw(raw);
   };
 
   const openProjectMenu = (t: TriageItem, el: HTMLElement) => {
@@ -135,21 +155,32 @@ export const InboxView: React.FC<InboxViewProps> = ({ snapshot }) => {
   };
 
   const handleAccept = async (t: TriageItem, status: IssueStatus) => {
+    if (busyActionId) return;
+    setBusyActionId(t.id);
+    setActionError(null);
     const editedTitle = (titleEdits[t.id] ?? t.draft.title).trim() || t.draft.title;
-    const res = await dispatchAction<{ id?: string }>('triage.accept', {
-      id: t.id,
-      status,
-      title: editedTitle,
-      draft: { ...t.draft, title: editedTitle },
-    });
-    const newId = res.data?.id;
-    if (res.ok && !res.toast) {
-      showToast(
-        newId
-          ? `已创建 ${newId}，放进${STATUS_NAME[status]}`
-          : `已接受，放进${STATUS_NAME[status]}`,
-        newId ? { label: '查看', go: `#/tasks/i/${encodeURIComponent(newId)}` } : undefined,
-      );
+    try {
+      const res = await dispatchAction<{ id?: string }>('triage.accept', {
+        id: t.id,
+        status,
+        title: editedTitle,
+        draft: { ...t.draft, title: editedTitle },
+      });
+      if (!res.ok) {
+        setActionError(res.error || '接受需求失败，请重试');
+        return;
+      }
+      const newId = res.data?.id;
+      if (!res.toast) {
+        showToast(
+          newId
+            ? `已创建 ${newId}，放进${STATUS_NAME[status]}`
+            : `已接受，放进${STATUS_NAME[status]}`,
+          newId ? { label: '查看', go: `#/tasks/i/${encodeURIComponent(newId)}` } : undefined,
+        );
+      }
+    } finally {
+      setBusyActionId(null);
     }
   };
 
@@ -240,16 +271,68 @@ export const InboxView: React.FC<InboxViewProps> = ({ snapshot }) => {
           </div>
 
           <div className="col" style={{ gap: 14, marginTop: 18 }}>
+            {actionError && (
+              <div
+                className="card row"
+                style={{
+                  padding: '10px 14px',
+                  background: 'var(--danger-soft)',
+                  color: 'var(--danger)',
+                }}
+              >
+                <Icon name="xCircle" size="sm" />
+                <span className="grow">{actionError}</span>
+                <button
+                  type="button"
+                  className="btn ghost"
+                  onClick={() => setActionError(null)}
+                >
+                  关闭
+                </button>
+              </div>
+            )}
+
             {pendingItems.map((p) => (
               <div key={p.id} className="card triage">
                 <div className="tri-raw">
                   <span className="who me">我</span>
                   <span className="grow">{p.raw}</span>
                 </div>
-                <div className="tri-busy">
-                  <span className="spinner" />
-                  主 Bot 正在整理成任务
-                </div>
+                {p.error ? (
+                  <div
+                    className="tri-busy"
+                    style={{ color: 'var(--danger)', justifyContent: 'space-between' }}
+                  >
+                    <span className="row" style={{ gap: 8 }}>
+                      <Icon name="xCircle" size="sm" />
+                      {p.error}
+                    </span>
+                    <div className="row" style={{ gap: 6 }}>
+                      <button
+                        type="button"
+                        className="btn ghost"
+                        onClick={() =>
+                          setPendingItems((prev) => prev.filter((x) => x.id !== p.id))
+                        }
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => void submitTriageRaw(p.raw, p.id)}
+                      >
+                        重试
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="tri-busy">
+                    <span className="spinner" />
+                    主 Bot 正在整理成任务…{' '}
+                    <span className="num muted">{triageElapsed}</span>
+                  </div>
+                )}
               </div>
             ))}
 
@@ -345,6 +428,7 @@ export const InboxView: React.FC<InboxViewProps> = ({ snapshot }) => {
                     <button
                       type="button"
                       className="btn ghost"
+                      disabled={busyActionId === t.id}
                       onClick={() => void handleIgnore(t)}
                     >
                       忽略
@@ -353,6 +437,7 @@ export const InboxView: React.FC<InboxViewProps> = ({ snapshot }) => {
                     <button
                       type="button"
                       className="btn"
+                      disabled={busyActionId === t.id}
                       onClick={() => void handleAccept(t, 'backlog')}
                     >
                       放进待规划
@@ -360,8 +445,10 @@ export const InboxView: React.FC<InboxViewProps> = ({ snapshot }) => {
                     <button
                       type="button"
                       className="btn primary"
+                      disabled={busyActionId === t.id}
                       onClick={() => void handleAccept(t, 'todo')}
                     >
+                      {busyActionId === t.id ? <span className="spinner" /> : null}
                       接受，放进待办
                     </button>
                   </div>

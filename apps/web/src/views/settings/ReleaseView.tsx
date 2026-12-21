@@ -94,13 +94,13 @@ export const ReleaseView: React.FC<ReleaseViewProps> = ({ snapshot }) => {
     }
     setLaunchingInstaller(true);
     setLocalError(null);
-    const res = await applyDownloadedUpdate(installerPath, false);
+    const res = await applyDownloadedUpdate(installerPath, true);
     if (!res.ok) {
       setLaunchingInstaller(false);
-      setLocalError(res.error || '启动安装程序失败');
+      setLocalError(res.error || '启动静默安装失败');
       return;
     }
-    showToast(res.message || '正在启动安装程序并重启 Dynamicode…');
+    showToast(res.message || '正在后台静默安装，完成后将自动重启 Dynamicode…');
   };
 
   const handleCheckUpdate = async () => {
@@ -298,7 +298,7 @@ export const ReleaseView: React.FC<ReleaseViewProps> = ({ snapshot }) => {
                 <div className="r">
                   <span className="spinner" />
                   <span className="lbl grow">
-                    正在启动 {releaseTagLabel || '新版本'} 安装程序并关闭旧进程…
+                    正在后台静默安装 {releaseTagLabel || '新版本'}，完成后将自动重启 Dynamicode…
                   </span>
                 </div>
               ) : isDownloading ? (
@@ -348,7 +348,7 @@ export const ReleaseView: React.FC<ReleaseViewProps> = ({ snapshot }) => {
                         className="btn primary"
                         onClick={() => void handleLaunchInstaller(rel.downloadedPath as string)}
                       >
-                        启动安装并重启
+                        立即静默安装并重启
                       </button>
                     ) : (
                       <button
@@ -428,7 +428,7 @@ export const ReleaseView: React.FC<ReleaseViewProps> = ({ snapshot }) => {
                         ? '自动检查更新已关'
                         : snapshot.settings.release.idle && runningSessions > 0
                           ? `有 ${runningSessions} 个会话正在运行，结束后自动更新`
-                          : '点击右侧按钮下载并校验安装包'}
+                          : '点击一键下载、校验 SHA-256 并静默安装自动重启'}
                     </span>
 
                     {(waitingIdleNotice || (snapshot.settings.release.idle && runningSessions > 0)) &&
@@ -465,9 +465,7 @@ export const ReleaseView: React.FC<ReleaseViewProps> = ({ snapshot }) => {
                       className="btn primary"
                       onClick={() => void runUpdateNow(false)}
                     >
-                      {snapshot.settings.release.idle && runningSessions > 0
-                        ? '现在就更新'
-                        : '下载并安装更新'}
+                      一键更新并重启
                     </button>
                     {availEntry && (
                       <button

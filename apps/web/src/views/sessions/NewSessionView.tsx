@@ -9,6 +9,7 @@ import {
   SelectButton,
   VendorModelPicker,
 } from '../../components/Primitives';
+import { formatElapsed, useElapsedMs } from '../../components/TurnStatusPill';
 import { useApp } from '../../store/AppContext';
 import type { AppContextValue, ModalState } from '../../types/view-context';
 import { ChatComposer } from '../chat/ChatComposer';
@@ -55,6 +56,10 @@ export const NewSessionView: React.FC<NewSessionViewProps> = ({ snapshot }) => {
   } = useApp();
   const ui = useSessionUiState();
   const [submitting, setSubmitting] = useState(false);
+  const [submitStartedAt, setSubmitStartedAt] = useState<number | undefined>(undefined);
+  const [createError, setCreateError] = useState<string | null>(null);
+  const [lastPrompt, setLastPrompt] = useState<string>('');
+  const submitElapsedMs = useElapsedMs(submitting, submitStartedAt);
 
   const selectedProj = ui.newSessionProject
     ? getProjectById(ui.newSessionProject, snapshot)
@@ -83,20 +88,28 @@ export const NewSessionView: React.FC<NewSessionViewProps> = ({ snapshot }) => {
 
   const handleLaunch = async (prompt: string) => {
     if (submitting || !hasModels || !selectedModelId) return;
+    setCreateError(null);
+    setLastPrompt(prompt);
+    setSubmitStartedAt(Date.now());
     setSubmitting(true);
-    const res = await dispatchAction<{ id?: string; sessionId?: string }>('session.create', {
-      prompt,
-      model: selectedModelId,
-      effort: activeEffort,
-      device: selectedDev?.id ?? 'local',
-      project: selectedProj?.id,
-    });
-    setSubmitting(false);
-    if (res.ok) {
-      const sid = res.data?.id ?? res.data?.sessionId;
-      if (sid) navigate(`#/sessions/${sid}`);
-      else navigate('#/sessions');
-      if (!res.toast) showToast('已启动新会话');
+    try {
+      const res = await dispatchAction<{ id?: string; sessionId?: string }>('session.create', {
+        prompt,
+        model: selectedModelId,
+        effort: activeEffort,
+        device: selectedDev?.id ?? 'local',
+        project: selectedProj?.id,
+      });
+      if (res.ok) {
+        const sid = res.data?.id ?? res.data?.sessionId;
+        if (sid) navigate(`#/sessions/${sid}`);
+        else navigate('#/sessions');
+        if (!res.toast) showToast('已启动新会话');
+      } else {
+        setCreateError(res.error || '创建会话失败，请检查引擎连接或 Coding Agent 状态');
+      }
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -244,6 +257,59 @@ export const NewSessionView: React.FC<NewSessionViewProps> = ({ snapshot }) => {
           </div>
         )}
 
+        {submitting && (
+          <div
+            className="turn-pill"
+            style={{ maxWidth: 760, width: '100%' }}
+            role="status"
+            aria-live="polite"
+          >
+            <div className="turn-pill-row">
+              <span className="turn-pill-dot active" />
+              <span className="turn-pill-stage">正在创建会话并启动模型…</span>
+              <span className="inline-elapsed num">{formatElapsed(submitElapsedMs)}</span>
+              {selectedModelId && (
+                <span className="turn-pill-chip">{getModelName(selectedModelId)}</span>
+              )}
+            </div>
+          </div>
+        )}
+
+        {createError && !submitting && (
+          <div
+            className="turn-pill turn-pill-err"
+            style={{ maxWidth: 760, width: '100%' }}
+            role="alert"
+          >
+            <div className="turn-pill-row">
+              <span className="turn-pill-dot err" />
+              <span className="turn-pill-stage">启动会话失败</span>
+              <div className="grow" />
+              {lastPrompt && (
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ height: 26, padding: '0 10px', fontSize: 12.5 }}
+                  onClick={() => void handleLaunch(lastPrompt)}
+                >
+                  <Icon name="refresh" size="xs" />
+                  重试
+                </button>
+              )}
+              <button
+                type="button"
+                className="icon-btn"
+                style={{ width: 26, height: 26 }}
+                aria-label="关闭"
+                onClick={() => setCreateError(null)}
+              >
+                <Icon name="x" size="xs" />
+              </button>
+            </div>
+            <div className="turn-pill-sub err">{createError}</div>
+          </div>
+        )}
+
         <ChatComposer
           draftKey="newsess"
           inputId="cmp-newsess"
@@ -364,6 +430,9 @@ export const NewSessionModal: React.FC<{ modal: ModalState; ctx: AppContextValue
       'high',
   );
   const [submitting, setSubmitting] = useState(false);
+  const [submitStartedAt, setSubmitStartedAt] = useState<number | undefined>(undefined);
+  const [modalError, setModalError] = useState<string | null>(null);
+  const modalElapsedMs = useElapsedMs(submitting, submitStartedAt);
 
   if (!snapshot) return null;
 
@@ -379,20 +448,27 @@ export const NewSessionModal: React.FC<{ modal: ModalState; ctx: AppContextValue
   const handleSubmit = async () => {
     const trimmed = prompt.trim();
     if (!trimmed || submitting || !hasModels || !activeModelId) return;
+    setModalError(null);
+    setSubmitStartedAt(Date.now());
     setSubmitting(true);
-    const res = await dispatchAction<{ id?: string; sessionId?: string }>('session.create', {
-      prompt: trimmed,
-      model: activeModelId,
-      effort: activeEffort,
-      device: selectedDev?.id ?? deviceId,
-      project: selectedProj?.id,
-    });
-    setSubmitting(false);
-    if (res.ok) {
-      closeModal();
-      const sid = res.data?.id ?? res.data?.sessionId;
-      navigate(sid ? `#/sessions/${sid}` : '#/sessions');
-      if (!res.toast) showToast('已启动新会话');
+    try {
+      const res = await dispatchAction<{ id?: string; sessionId?: string }>('session.create', {
+        prompt: trimmed,
+        model: activeModelId,
+        effort: activeEffort,
+        device: selectedDev?.id ?? deviceId,
+        project: selectedProj?.id,
+      });
+      if (res.ok) {
+        closeModal();
+        const sid = res.data?.id ?? res.data?.sessionId;
+        navigate(sid ? `#/sessions/${sid}` : '#/sessions');
+        if (!res.toast) showToast('已启动新会话');
+      } else {
+        setModalError(res.error || '创建会话失败，请检查引擎连接或 Coding Agent 状态');
+      }
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -403,7 +479,7 @@ export const NewSessionModal: React.FC<{ modal: ModalState; ctx: AppContextValue
       onClose={closeModal}
       footer={
         <>
-          <button type="button" className="btn" onClick={closeModal}>
+          <button type="button" className="btn" disabled={submitting} onClick={closeModal}>
             取消
           </button>
           <button
@@ -412,11 +488,32 @@ export const NewSessionModal: React.FC<{ modal: ModalState; ctx: AppContextValue
             disabled={!prompt.trim() || submitting || !hasModels || !activeModelId}
             onClick={() => void handleSubmit()}
           >
-            直接开启会话
+            {submitting
+              ? `正在创建会话… ${formatElapsed(modalElapsedMs)}`
+              : '直接开启会话'}
           </button>
         </>
       }
     >
+      {modalError && !submitting && (
+        <div className="turn-pill turn-pill-err" style={{ marginBottom: 12 }} role="alert">
+          <div className="turn-pill-row">
+            <span className="turn-pill-dot err" />
+            <span className="turn-pill-stage">启动会话失败</span>
+            <div className="grow" />
+            <button
+              type="button"
+              className="btn"
+              style={{ height: 26, padding: '0 10px', fontSize: 12.5 }}
+              onClick={() => void handleSubmit()}
+            >
+              <Icon name="refresh" size="xs" />
+              重试
+            </button>
+          </div>
+          <div className="turn-pill-sub err">{modalError}</div>
+        </div>
+      )}
       {!hasModels && (
         <div
           className="card row"

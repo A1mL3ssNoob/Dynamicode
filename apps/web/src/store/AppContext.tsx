@@ -7,7 +7,11 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import { createEmptySeedState, type CliStreamChunk } from '@dynamic/protocol';
+import {
+  createEmptySeedState,
+  type CliStreamChunk,
+  type ReasoningEffort,
+} from '@dynamic/protocol';
 import {
   apiClient,
   fetchDesktopRuntimeConfig,
@@ -24,12 +28,15 @@ import {
 import type {
   AppContextValue,
   BoardViewMode,
+  ClientTurnPhase,
+  ClientTurnState,
   CommandResult,
   ConnectionStatus,
   DesktopModePatch,
   DesktopRuntimeConfig,
   ModalState,
   ModelDescriptor,
+  OptimisticTurnInput,
   PopoverAnchor,
   PopoverMenuState,
   ProtoCanvasState,
@@ -42,7 +49,10 @@ import type {
   ToastState,
   VendorDescriptor,
   WorkspaceSnapshot,
+  WsSocketState,
 } from '../types/view-context';
+
+export type { ClientTurnPhase, ClientTurnState, OptimisticTurnInput, WsSocketState };
 
 const THEME_STORAGE_KEY = 'dade-theme';
 
@@ -92,6 +102,108 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     getDesktopRuntimeConfig(),
   );
   const [streamingChunks, setStreamingChunks] = useState<Record<string, StreamingChunkState>>({});
+  const [turnStates, setTurnStates] = useState<Record<string, ClientTurnState>>({});
+  const completedTurnTimersRef = useRef<Map<string, number>>(new Map());
+
+  const wsState: WsSocketState =
+    connectionStatus === 'connected'
+      ? 'open'
+      : connectionStatus === 'offline'
+        ? 'closed'
+        : connectionStatus;
+
+  const clearCompletedTimer = useCallback((key: string) => {
+    const t = completedTurnTimersRef.current.get(key);
+    if (t !== undefined) {
+      window.clearTimeout(t);
+      completedTurnTimersRef.current.delete(key);
+    }
+  }, []);
+
+  const startOptimisticTurn = useCallback(
+    (key: string, info: OptimisticTurnInput) => {
+      const now = Date.now();
+      const chKey = info.channelId ? `channel:${info.channelId}` : null;
+      clearCompletedTimer(key);
+      clearCompletedTimer(info.sessionId);
+      if (chKey) clearCompletedTimer(chKey);
+
+      const entry: ClientTurnState = {
+        sessionId: info.sessionId,
+        channelId: info.channelId,
+        phase: 'sending',
+        model: info.model,
+        effort: info.effort,
+        startedAt: now,
+        updatedAt: now,
+        optimisticPrompt: info.prompt,
+      };
+      setTurnStates((prev) => {
+        const next: Record<string, ClientTurnState> = { ...prev, [key]: entry };
+        if (info.sessionId) next[info.sessionId] = entry;
+        if (chKey) next[chKey] = entry;
+        return next;
+      });
+    },
+    [clearCompletedTimer],
+  );
+
+  const failOptimisticTurn = useCallback(
+    (key: string, errorMsg: string) => {
+      const now = Date.now();
+      clearCompletedTimer(key);
+      setTurnStates((prev) => {
+        const existing = prev[key];
+        const entry: ClientTurnState = existing
+          ? { ...existing, phase: 'failed', error: errorMsg, updatedAt: now }
+          : {
+              sessionId: key,
+              phase: 'failed',
+              error: errorMsg,
+              startedAt: now,
+              updatedAt: now,
+            };
+        const next: Record<string, ClientTurnState> = { ...prev, [key]: entry };
+        if (entry.sessionId) next[entry.sessionId] = entry;
+        if (entry.channelId) next[`channel:${entry.channelId}`] = entry;
+        return next;
+      });
+    },
+    [clearCompletedTimer],
+  );
+
+  const clearTurnState = useCallback(
+    (key: string) => {
+      clearCompletedTimer(key);
+      setTurnStates((prev) => {
+        const target = prev[key];
+        if (!target) return prev;
+        const next = { ...prev };
+        delete next[key];
+        if (target.sessionId && next[target.sessionId]?.startedAt === target.startedAt) {
+          clearCompletedTimer(target.sessionId);
+          delete next[target.sessionId];
+        }
+        const chKey = target.channelId ? `channel:${target.channelId}` : null;
+        if (chKey && next[chKey]?.startedAt === target.startedAt) {
+          clearCompletedTimer(chKey);
+          delete next[chKey];
+        }
+        return next;
+      });
+    },
+    [clearCompletedTimer],
+  );
+
+  useEffect(() => {
+    const timers = completedTurnTimersRef.current;
+    return () => {
+      for (const id of timers.values()) {
+        window.clearTimeout(id);
+      }
+      timers.clear();
+    };
+  }, []);
 
   // Routing & in-app history stack (matches Prototype NAV stack + Alt+Left/Right + mouse side buttons)
   const [route, setRoute] = useState<RouteState>(() => parseHashRoute(window.location.hash || '#/chat'));
@@ -379,6 +491,82 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           offlineFallbackNotifiedRef.current = false;
         },
         onMessage: (env: WsEnvelope) => {
+          if (env.type === 'ws:turn.status') {
+            const raw = env as {
+              sessionId?: string;
+              channelId?: string;
+              phase?: ClientTurnPhase;
+              detail?: string;
+              model?: string;
+              effort?: ReasoningEffort;
+              toolName?: string;
+              startedAt?: string | number;
+              updatedAt?: string | number;
+              error?: string;
+            };
+            if (!raw.sessionId || !raw.phase) return;
+            const sid = raw.sessionId;
+            const chKey = raw.channelId ? `channel:${raw.channelId}` : null;
+            const parsedStart =
+              typeof raw.startedAt === 'number'
+                ? raw.startedAt
+                : Date.parse(raw.startedAt ?? '') || Date.now();
+            const parsedUpdate =
+              typeof raw.updatedAt === 'number'
+                ? raw.updatedAt
+                : Date.parse(raw.updatedAt ?? '') || Date.now();
+
+            clearCompletedTimer(sid);
+            if (chKey) clearCompletedTimer(chKey);
+
+            setTurnStates((prev) => {
+              const existing = prev[sid] ?? (chKey ? prev[chKey] : undefined);
+              const keepStart =
+                existing &&
+                existing.startedAt < parsedStart &&
+                parsedStart - existing.startedAt < 15_000
+                  ? existing.startedAt
+                  : parsedStart;
+
+              const entry: ClientTurnState = {
+                sessionId: sid,
+                channelId: raw.channelId ?? existing?.channelId,
+                phase: raw.phase!,
+                detail: raw.detail,
+                model: raw.model ?? existing?.model,
+                effort: raw.effort ?? existing?.effort,
+                toolName: raw.toolName,
+                startedAt: keepStart,
+                updatedAt: parsedUpdate,
+                error: raw.error,
+                optimisticPrompt: existing?.optimisticPrompt,
+              };
+              const next: Record<string, ClientTurnState> = { ...prev, [sid]: entry };
+              const resolvedChKey = entry.channelId ? `channel:${entry.channelId}` : null;
+              if (resolvedChKey) next[resolvedChKey] = entry;
+              return next;
+            });
+
+            if (raw.phase === 'completed') {
+              const timerId = window.setTimeout(() => {
+                completedTurnTimersRef.current.delete(sid);
+                setTurnStates((prev) => {
+                  const cur = prev[sid];
+                  if (!cur || cur.phase !== 'completed') return prev;
+                  const next = { ...prev };
+                  delete next[sid];
+                  const resolvedChKey = cur.channelId ? `channel:${cur.channelId}` : null;
+                  if (resolvedChKey && next[resolvedChKey]?.phase === 'completed') {
+                    delete next[resolvedChKey];
+                  }
+                  return next;
+                });
+              }, 1200);
+              completedTurnTimersRef.current.set(sid, timerId);
+            }
+            return;
+          }
+
           if (env.type === 'ws:session.chunk') {
             const sessionId =
               'sessionId' in env && typeof env.sessionId === 'string' ? env.sessionId : null;
@@ -387,6 +575,39 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 ? (env.chunk as CliStreamChunk)
                 : null;
             if (!sessionId || !chunk) return;
+
+            // Keep live turn updatedAt/phase fresh while chunks stream in
+            setTurnStates((prev) => {
+              const existing = prev[sessionId];
+              if (!existing) return prev;
+              if (chunk.kind === 'done' || chunk.kind === 'error') return prev;
+              const now = Date.now();
+              const nextPhase: ClientTurnPhase =
+                chunk.kind === 'thinking'
+                  ? 'thinking'
+                  : chunk.kind === 'text'
+                    ? 'streaming'
+                    : chunk.kind === 'tool_start'
+                      ? 'tool_calling'
+                      : chunk.kind === 'tool_end'
+                        ? 'thinking'
+                        : existing.phase;
+              const toolName =
+                chunk.kind === 'tool_start'
+                  ? `${chunk.verb} ${chunk.arg}`.trim()
+                  : chunk.kind === 'tool_end'
+                    ? undefined
+                    : existing.toolName;
+              const updated: ClientTurnState = {
+                ...existing,
+                phase: nextPhase,
+                toolName,
+                updatedAt: now,
+              };
+              const next: Record<string, ClientTurnState> = { ...prev, [sessionId]: updated };
+              if (updated.channelId) next[`channel:${updated.channelId}`] = updated;
+              return next;
+            });
 
             setStreamingChunks((prev) => {
               if (chunk.kind === 'done' || chunk.kind === 'error') {
@@ -482,7 +703,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       unsubHubUrl?.();
       rt?.disconnect();
     };
-  }, [fetchSnapshotWithWarmup, refreshSnapshot, showToast]);
+  }, [clearCompletedTimer, fetchSnapshotWithWarmup, refreshSnapshot, showToast]);
 
   // Actions via Hub REST API
   const dispatchAction = useCallback(
@@ -657,6 +878,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       loading,
       error,
       connectionStatus,
+      wsState,
       refreshSnapshot,
       dispatchAction,
       resetWorkspace,
@@ -695,6 +917,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       mobileListOpen,
       setMobileListOpen,
       streamingChunks,
+      turnStates,
+      startOptimisticTurn,
+      failOptimisticTurn,
+      clearTurnState,
       desktopConfig,
       refreshDesktopConfig,
       updateDesktopMode,
@@ -708,6 +934,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       loading,
       error,
       connectionStatus,
+      wsState,
       refreshSnapshot,
       dispatchAction,
       resetWorkspace,
@@ -744,6 +971,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       boardView,
       mobileListOpen,
       streamingChunks,
+      turnStates,
+      startOptimisticTurn,
+      failOptimisticTurn,
+      clearTurnState,
       desktopConfig,
       refreshDesktopConfig,
       updateDesktopMode,

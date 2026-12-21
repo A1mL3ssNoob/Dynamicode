@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
+import { EventStore, KernelHost } from '@dynamic/kernel';
 import type { CliDetectionResult } from '@dynamic/model-gateway';
 import type { CliAccountStatus, DeviceNode, WorkspaceSnapshot } from '@dynamic/protocol';
 import { createHubServer, type HubServerInstance } from '../src/server.js';
@@ -1081,9 +1082,9 @@ describe('@dynamic/hub integration', () => {
 
     await hub.syncLiveCatalog(true);
 
-    // Health reports bumped version 0.1.1
+    // Health reports bumped version 0.1.2
     const health = await getJson<{ version: string }>(hub.url, '/api/health');
-    expect(health.data.version).toBe('0.1.1');
+    expect(health.data.version).toBe('0.1.2');
 
     // Connect Worker with multi-disk diskVolumes and inspect effort + thinking chunks
     const workerDevice: DeviceNode = {
@@ -1500,5 +1501,221 @@ describe('@dynamic/hub integration', () => {
     expect(downloadedPath).toContain(path.join(tempHome, 'updates'));
     expect(fs.existsSync(downloadedPath)).toBe(true);
     expect(fs.readFileSync(downloadedPath)).toEqual(installerBytes);
+  });
+
+  it('heals stale persisted release state on startup (0.1.0 + 0.1.1 ready -> 0.1.2 clean), exposes visible Main Bot benchmark research session, and streams ordered ws:turn.status events', async () => {
+    // 1. Startup version reconciliation on a pre-populated persisted KernelHost
+    const store = new EventStore({ dbPath: ':memory:' });
+    const preKernel = new KernelHost({ eventStore: store });
+    await preKernel.commitEvent(
+      {
+        type: 'release.updated',
+        actor: { kind: 'system', id: 'test' },
+        entityType: 'release',
+        entityId: 'release',
+        payload: {
+          currentVersion: '0.1.0',
+          availableVersion: '0.1.1',
+          availableTag: 'v0.1.1',
+          phase: 'ready',
+          downloadProgress: 1,
+          downloadedPath: '/tmp/stale-0.1.1-setup.exe',
+        },
+      },
+      { dispatch: false },
+    );
+
+    const hub = await startTestHub({
+      kernel: preKernel,
+      autoDispatchJobs: true,
+    });
+
+    const reconciledSnap = hub.kernel.getSnapshot();
+    expect(reconciledSnap.release.currentVersion).toBe('0.1.2');
+    expect(reconciledSnap.release.availableVersion).toBeNull();
+    expect(reconciledSnap.release.phase).toBeNull();
+    expect(reconciledSnap.release.downloadedPath).toBeUndefined();
+
+    // Sync authenticated Claude models + connect Web client + connect Worker
+    await hub.syncLiveCatalog(true);
+
+    const webWs = new WebSocket(hub.wsUrl);
+    const webCollector = createMessageCollector(webWs);
+    await waitForWsOpen(webWs);
+    await webCollector.waitFor((m) => m.type === 'ws:snapshot');
+
+    const workerDevice: DeviceNode = {
+      id: 'worker-v012',
+      name: 'V012 Desktop',
+      role: 'Worker',
+      icon: 'monitor',
+      os: 'windows',
+      osVersion: 'Windows 11',
+      arch: 'x64',
+      status: 'online',
+      cpu: 10,
+      mem: [8, 32],
+      disk: [100, 512],
+      uptime: '1h',
+      latency: '2ms',
+      capabilities: ['Git'],
+      tools: ['powershell', 'git', 'claude'],
+      cliProviders: ['claude'],
+      cliAccounts: CLAUDE_AUTH_ACCOUNTS,
+      repos: [],
+      tailscaleIp: '100.64.0.55',
+    };
+
+    const workerWs = new WebSocket(hub.workerWsUrl);
+    await waitForWsOpen(workerWs);
+
+    workerWs.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+      if (msg.type !== 'ws:worker.job') return;
+      const job = msg.job as {
+        id: string;
+        kind: string;
+        sessionId?: string;
+        payload: { prompt?: string };
+      };
+      if (job.kind !== 'cli.turn') return;
+
+      const isResearch = (job.payload.prompt ?? '').includes('官方公开排行榜');
+      const replyText = isResearch
+        ? JSON.stringify({
+            scores: [
+              {
+                modelId: 'anthropic/claude-sonnet-4.5',
+                domain: 'reason',
+                score: 84.2,
+                sourceName: 'Official GPQA',
+                sourceUrl: 'https://www.anthropic.com/news',
+              },
+            ],
+          })
+        : 'Real streaming answer';
+
+      workerWs.send(
+        JSON.stringify({
+          type: 'ws:worker.chunk',
+          jobId: job.id,
+          sessionId: job.sessionId,
+          chunk: { kind: 'thinking', text: 'Inspecting workspace files' },
+        }),
+      );
+      workerWs.send(
+        JSON.stringify({
+          type: 'ws:worker.chunk',
+          jobId: job.id,
+          sessionId: job.sessionId,
+          chunk: { kind: 'tool_start', callId: 'c1', verb: 'Read', arg: 'README.md' },
+        }),
+      );
+      workerWs.send(
+        JSON.stringify({
+          type: 'ws:worker.chunk',
+          jobId: job.id,
+          sessionId: job.sessionId,
+          chunk: { kind: 'tool_end', callId: 'c1', ok: true, out: '# Dynamicode' },
+        }),
+      );
+      workerWs.send(
+        JSON.stringify({
+          type: 'ws:worker.chunk',
+          jobId: job.id,
+          sessionId: job.sessionId,
+          chunk: { kind: 'text', text: replyText },
+        }),
+      );
+      workerWs.send(
+        JSON.stringify({
+          type: 'ws:worker.result',
+          result: {
+            jobId: job.id,
+            deviceId: workerDevice.id,
+            ok: true,
+            data: { text: replyText },
+            durationMs: 18,
+          },
+        }),
+      );
+    });
+
+    workerWs.send(JSON.stringify({ type: 'ws:worker.register', device: workerDevice }));
+    await webCollector.waitFor(
+      (m) =>
+        m.type === 'ws:event' &&
+        (m.event as { type?: string; entityId?: string }).type === 'device.registered' &&
+        (m.event as { entityId?: string }).entityId === workerDevice.id,
+    );
+
+    // 2. Visible Main Bot benchmark research session (`useMainBot: true`)
+    const benchResearchRes = await postJson<{
+      ok: boolean;
+      snapshot: WorkspaceSnapshot;
+      data?: { sessionId?: string };
+    }>(hub.url, '/api/commands', {
+      type: 'benchmark.refresh',
+      payload: { useMainBot: true },
+    });
+    expect(benchResearchRes.status).toBe(200);
+    expect(benchResearchRes.data.ok).toBe(true);
+    const researchSid = benchResearchRes.data.data?.sessionId;
+    expect(researchSid).toBeTruthy();
+
+    const researchSess = benchResearchRes.data.snapshot.sessions.find((s) => s.id === researchSid);
+    expect(researchSess?.title).toBe('主 Bot 联网补全模型评测');
+    expect(researchSess?.status).toBe('done');
+    expect(
+      benchResearchRes.data.snapshot.transcripts[researchSid!]?.some((t) => t.k === 'user'),
+    ).toBe(true);
+    expect(
+      benchResearchRes.data.snapshot.benchmarks['mainbot-reason']?.scores[
+        'anthropic/claude-sonnet-4.5'
+      ],
+    ).toBe(84.2);
+
+    // 3. Ordered real-time ws:turn.status events on session.create
+    const sessRes = await postJson<{
+      ok: boolean;
+      data: { id: string; sessionId: string };
+    }>(hub.url, '/api/commands', {
+      type: 'session.create',
+      payload: {
+        prompt: '验证实时状态机阶段',
+        model: 'anthropic/claude-opus-4.6',
+        effort: 'high',
+        awaitTurn: true,
+      },
+    });
+    expect(sessRes.data.ok).toBe(true);
+    const sid = sessRes.data.data.sessionId;
+
+    await webCollector.waitFor(
+      (m) =>
+        m.type === 'ws:turn.status' &&
+        m.sessionId === sid &&
+        m.phase === 'completed',
+    );
+
+    const turnPhases = webCollector.messages
+      .filter((m) => m.type === 'ws:turn.status' && m.sessionId === sid)
+      .map((m) => m.phase);
+
+    expect(turnPhases).toEqual([
+      'queued',
+      'connecting',
+      'waiting_model',
+      'thinking',
+      'tool_calling',
+      'waiting_model',
+      'streaming',
+      'completed',
+    ]);
+
+    workerWs.close();
+    webWs.close();
+    preKernel.close();
+    store.close();
   });
 });

@@ -2289,6 +2289,9 @@ function applyEventInPlace(
             if (typeof payload.verified === 'boolean') {
               bench.verified = payload.verified;
             }
+            if (typeof payload.cohort === 'string') {
+              bench.cohort = payload.cohort;
+            }
             state.settings.benchmarks.updatedAt = fetchedAt;
           }
         }
@@ -2322,6 +2325,8 @@ function applyEventInPlace(
             if (typeof benchObj.sourceUrl === 'string') existing.sourceUrl = benchObj.sourceUrl;
             if (typeof benchObj.fetchedAt === 'string') existing.fetchedAt = benchObj.fetchedAt;
             if (typeof benchObj.verified === 'boolean') existing.verified = benchObj.verified;
+            if (typeof benchObj.cohort === 'string') existing.cohort = benchObj.cohort;
+            else if (benchObj.cohort === null) delete existing.cohort;
             if (benchObj.scores && typeof benchObj.scores === 'object') {
               Object.assign(
                 existing.scores,
@@ -2359,6 +2364,11 @@ function applyEventInPlace(
         }
         if (typeof payload.verified === 'boolean') {
           state.benchmarks[event.entityId].verified = payload.verified;
+        }
+        if (typeof payload.cohort === 'string') {
+          state.benchmarks[event.entityId].cohort = payload.cohort;
+        } else if (payload.cohort === null) {
+          delete state.benchmarks[event.entityId].cohort;
         }
       }
 
@@ -2479,10 +2489,24 @@ function applyEventInPlace(
       const currentVersion = asString(relPayload.currentVersion);
       if (currentVersion !== undefined) state.release.currentVersion = currentVersion;
       if ('availableVersion' in relPayload) {
-        state.release.availableVersion =
+        const nextAvailable =
           relPayload.availableVersion === null
             ? null
             : (asString(relPayload.availableVersion) ?? null);
+        state.release.availableVersion = nextAvailable;
+        if (nextAvailable === null) {
+          // When availableVersion is cleared to null (e.g., startup version reconciliation
+          // or already up-to-date), clear all stale pending-update / download fields even
+          // if undefined keys were stripped during JSON serialization.
+          delete state.release.availableTag;
+          delete state.release.availableUrl;
+          delete state.release.availableAssetName;
+          delete state.release.availableAssetSize;
+          delete state.release.availableDownloadUrl;
+          delete state.release.availableSha256;
+          delete state.release.downloadedPath;
+          delete state.release.downloadProgress;
+        }
       }
       if ('phase' in relPayload) {
         state.release.phase =
@@ -2493,56 +2517,56 @@ function applyEventInPlace(
       if ('repo' in relPayload) {
         const repo = asString(relPayload.repo);
         if (repo !== undefined) state.release.repo = repo;
-        else if (relPayload.repo === null) delete state.release.repo;
+        else delete state.release.repo;
       }
       if ('lastCheckedAt' in relPayload) {
         const lastCheckedAt = asString(relPayload.lastCheckedAt);
         if (lastCheckedAt !== undefined) state.release.lastCheckedAt = lastCheckedAt;
-        else if (relPayload.lastCheckedAt === null) delete state.release.lastCheckedAt;
+        else delete state.release.lastCheckedAt;
       }
       if ('availableTag' in relPayload) {
         const availableTag = asString(relPayload.availableTag);
         if (availableTag !== undefined) state.release.availableTag = availableTag;
-        else if (relPayload.availableTag === null) delete state.release.availableTag;
+        else delete state.release.availableTag;
       }
       if ('availableUrl' in relPayload) {
         const availableUrl = asString(relPayload.availableUrl);
         if (availableUrl !== undefined) state.release.availableUrl = availableUrl;
-        else if (relPayload.availableUrl === null) delete state.release.availableUrl;
+        else delete state.release.availableUrl;
       }
       if ('availableAssetName' in relPayload) {
         const availableAssetName = asString(relPayload.availableAssetName);
         if (availableAssetName !== undefined) state.release.availableAssetName = availableAssetName;
-        else if (relPayload.availableAssetName === null) delete state.release.availableAssetName;
+        else delete state.release.availableAssetName;
       }
       if ('availableAssetSize' in relPayload) {
         const availableAssetSize = asNumber(relPayload.availableAssetSize);
         if (availableAssetSize !== undefined) state.release.availableAssetSize = availableAssetSize;
-        else if (relPayload.availableAssetSize === null) delete state.release.availableAssetSize;
+        else delete state.release.availableAssetSize;
       }
       if ('availableDownloadUrl' in relPayload) {
         const availableDownloadUrl = asString(relPayload.availableDownloadUrl);
         if (availableDownloadUrl !== undefined) {
           state.release.availableDownloadUrl = availableDownloadUrl;
-        } else if (relPayload.availableDownloadUrl === null) {
+        } else {
           delete state.release.availableDownloadUrl;
         }
       }
       if ('availableSha256' in relPayload) {
         const availableSha256 = asString(relPayload.availableSha256);
         if (availableSha256 !== undefined) state.release.availableSha256 = availableSha256;
-        else if (relPayload.availableSha256 === null) delete state.release.availableSha256;
+        else delete state.release.availableSha256;
       }
       if ('downloadedPath' in relPayload) {
         const downloadedPath = asString(relPayload.downloadedPath);
         if (downloadedPath !== undefined) state.release.downloadedPath = downloadedPath;
-        else if (relPayload.downloadedPath === null) delete state.release.downloadedPath;
+        else delete state.release.downloadedPath;
       }
       if ('downloadProgress' in relPayload) {
         const downloadProgress = asNumber(relPayload.downloadProgress);
         if (downloadProgress !== undefined) {
           state.release.downloadProgress = Math.max(0, Math.min(1, downloadProgress));
-        } else if (relPayload.downloadProgress === null) {
+        } else {
           delete state.release.downloadProgress;
         }
       }

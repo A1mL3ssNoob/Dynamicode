@@ -878,3 +878,144 @@
   white-space: pre-wrap;
   word-break: break-word;
 }
+
+/* ---------- global WS offline banner (.app-root, .ws-offline-banner) ---------- */
+.app-root {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  width: 100vw;
+  overflow: hidden;
+}
+.app-root > .app {
+  flex: 1;
+  min-height: 0;
+  height: auto;
+}
+@media (max-width: 834px) {
+  .app-root {
+    height: 100dvh;
+  }
+  .app-root > .app {
+    height: auto;
+  }
+}
+.ws-offline-banner {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px 14px;
+  background: var(--warn-soft);
+  border-bottom: 0.5px solid color-mix(in srgb, var(--warn) 35%, transparent);
+  color: var(--warn);
+  font-size: 13px;
+  z-index: 35;
+}
+.ws-offline-banner .text-btn {
+  color: var(--text-0);
+}
+
+/* ---------- live turn status pill (.turn-pill) ---------- */
+.turn-pill {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 12px;
+  border-radius: var(--r-lg);
+  background: var(--bg-200);
+  box-shadow: inset 0 0 0 0.5px var(--border-strong);
+  font-size: 13.5px;
+  color: var(--text-100);
+}
+.turn-pill-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.turn-pill-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--accent);
+}
+.turn-pill-dot.active {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+  animation: turnPulse 1.6s ease-in-out infinite;
+}
+.turn-pill-dot.slow {
+  background: var(--warn);
+  box-shadow: 0 0 0 3px var(--warn-soft);
+  animation: turnPulseWarn 1.8s ease-in-out infinite;
+}
+.turn-pill-dot.err {
+  background: var(--danger);
+  box-shadow: 0 0 0 3px var(--danger-soft);
+}
+.turn-pill-dot.ok {
+  background: var(--ok);
+}
+.turn-pill-dot.muted {
+  background: var(--text-400);
+}
+@keyframes turnPulse {
+  0%, 100% { box-shadow: 0 0 0 2px var(--accent-soft); }
+  50% { box-shadow: 0 0 0 6px transparent; }
+}
+@keyframes turnPulseWarn {
+  0%, 100% { box-shadow: 0 0 0 2px var(--warn-soft); }
+  50% { box-shadow: 0 0 0 6px transparent; }
+}
+.turn-pill-stage {
+  font-weight: 500;
+  color: var(--text-0);
+  min-width: 0;
+}
+.turn-pill-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--r-sm);
+  background: var(--bg-0);
+  box-shadow: inset 0 0 0 0.5px var(--border-strong);
+  color: var(--text-300);
+  font-size: 12px;
+  max-width: 220px;
+}
+.turn-pill-sub {
+  padding-left: 16px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-300);
+  word-break: break-word;
+}
+.turn-pill-sub.slow {
+  color: var(--warn);
+}
+.turn-pill-sub.err {
+  color: var(--danger);
+}
+.turn-pill-slow {
+  background: color-mix(in srgb, var(--warn-soft) 65%, var(--bg-200));
+  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--warn) 38%, transparent);
+}
+.turn-pill-warn {
+  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--danger) 40%, transparent);
+}
+.turn-pill-err {
+  background: var(--danger-soft);
+  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--danger) 38%, transparent);
+}
+.inline-elapsed {
+  font-size: 12.5px;
+  color: var(--text-300);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex: none;
+}
