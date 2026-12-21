@@ -1,0 +1,48 @@
+{
+  "name": "@dynamic/hub",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "dynamic-hub": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./server": {
+      "types": "./dist/server.d.ts",
+      "import": "./dist/server.js"
+    },
+    "./worker-hub": {
+      "types": "./dist/worker-hub.d.ts",
+      "import": "./dist/worker-hub.js"
+    },
+    "./command-handler": {
+      "types": "./dist/command-handler.d.ts",
+      "import": "./dist/command-handler.js"
+    }
+  },
+  "scripts": {
+    "dev": "tsx watch src/cli.ts",
+    "start": "node dist/cli.js",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@dynamic/integrations": "workspace:*",
+    "@dynamic/kernel": "workspace:*",
+    "@dynamic/model-gateway": "workspace:*",
+    "@dynamic/protocol": "workspace:*",
+    "@dynamic/router-bot-v1": "workspace:*",
+    "ws": "^8.18.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.5.14"
+  }
+}

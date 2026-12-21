@@ -1,0 +1,351 @@
+import React, { useEffect, useRef } from 'react';
+import type { SessionViewMode, WorkspaceSnapshot } from '@dynamic/protocol';
+import { Icon } from '../../components/Icons';
+import {
+  MainHeader,
+  SelectButton,
+  StatusBadge,
+} from '../../components/Primitives';
+import { useApp } from '../../store/AppContext';
+import { ChatComposer } from '../chat/ChatComposer';
+import {
+  getSessionById,
+  getThreadById,
+  getWaitLabel,
+  patchChatUiState,
+  useChatUiState,
+} from '../chat/chatHelpers';
+import { JumpScrubber } from './JumpScrubber';
+import {
+  getDefaultSessionId,
+  getSessionUiState,
+  patchSessionUiState,
+  SESS_VIEW_MODES,
+  useSessionUiState,
+} from './sessionHelpers';
+import { TranscriptView } from './TranscriptView';
+
+export interface SessionDetailViewProps {
+  sessionId: string | undefined;
+  snapshot: WorkspaceSnapshot;
+}
+
+export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
+  sessionId,
+  snapshot,
+}) => {
+  const {
+    navigate,
+    goBack,
+    canBack,
+    openMenu,
+    openModal,
+    dispatchAction,
+    showToast,
+    sessionViewOverrides,
+    getModelName,
+    mobileListOpen,
+    setMobileListOpen,
+  } = useApp();
+  const ui = useSessionUiState();
+  const chatUi = useChatUiState();
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const lastOpenedIdRef = useRef<string | null>(null);
+
+  const resolvedId =
+    sessionId && getSessionById(sessionId, snapshot)
+      ? sessionId
+      : getDefaultSessionId(snapshot, ui.justReadId);
+  const session = getSessionById(resolvedId, snapshot);
+
+  // Opening an unread session marks it read, but keeps it in the "未读" group until navigating away!
+  useEffect(() => {
+    if (!session) return;
+    if (lastOpenedIdRef.current !== session.id) {
+      lastOpenedIdRef.current = session.id;
+      const curJustRead = getSessionUiState().justReadId;
+      if (curJustRead && curJustRead !== session.id) {
+        patchSessionUiState({ justReadId: null });
+      }
+      if (session.unread) {
+        patchSessionUiState({ justReadId: session.id });
+        void dispatchAction('session.update', { id: session.id, unread: false });
+      }
+    }
+  }, [session, dispatchAction]);
+
+  // Clear justReadId & locatedId when navigating away from sessions view
+  useEffect(() => {
+    return () => {
+      patchSessionUiState({ justReadId: null });
+      patchChatUiState({ locatedId: null });
+    };
+  }, []);
+
+  const transcript = session ? (snapshot.transcripts[session.id] ?? []) : [];
+
+  // Jump & flash target ask card if navigated from ThreadDetailView ("会话原文")
+  useEffect(() => {
+    if (!chatUi.jumpToId || !session) return;
+    const targetId = chatUi.jumpToId;
+    const el = document.getElementById(`anchor-${targetId}`);
+    const sc = scrollRef.current;
+    patchChatUiState({ locatedId: targetId, jumpToId: null });
+    if (el && sc) {
+      const top =
+        sc.scrollTop +
+        el.getBoundingClientRect().top -
+        sc.getBoundingClientRect().top -
+        sc.clientHeight * 0.3;
+      sc.scrollTop = Math.max(0, top);
+      el.classList.remove('flash');
+      void el.offsetWidth;
+      el.classList.add('flash');
+    }
+  }, [chatUi.jumpToId, session]);
+
+  // Stick scroll to bottom when switching sessions (unless jumping to a specific anchor)
+  useEffect(() => {
+    if (chatUi.jumpToId) return;
+    const sc = scrollRef.current;
+    if (sc) {
+      sc.scrollTop = sc.scrollHeight;
+    }
+  }, [session?.id, transcript.length, ui.typingSessionId, chatUi.jumpToId]);
+
+  if (!session) {
+    return (
+      <>
+        <MainHeader
+          bordered
+          showBack={canBack}
+          onBack={() => goBack('#/chat')}
+          showMobileListToggle
+          onMobileListToggle={() => setMobileListOpen(!mobileListOpen)}
+          left={<span className="head-title">会话</span>}
+        />
+        <div className="main-body scroll">
+          <div className="empty">
+            <div className="serif">还没有会话</div>
+            <p>点左上角 + 直接开启一个新会话</p>
+            <button
+              type="button"
+              className="btn primary"
+              onClick={() => navigate('#/sessions/new')}
+            >
+              <Icon name="plus" size="sm" />
+              新建会话
+            </button>
+          </div>
+        </div>
+      </>
+    );
+  }
+
+  const isPaused = session.status === 'pause';
+  const wait = session.status !== 'done' ? getWaitLabel(session.id, snapshot) : '';
+  const statusKind = isPaused ? 'pause' : wait ? 'wait' : session.status;
+  const statusLabel = isPaused
+    ? '已暂停'
+    : wait ||
+      (session.status === 'run'
+        ? '运行中'
+        : session.status === 'wait'
+          ? '等你处理'
+          : '已结束');
+
+  const parentThread = session.thread ? getThreadById(session.thread, snapshot) : undefined;
+  const viewMode: SessionViewMode =
+    sessionViewOverrides[session.id] ??
+    session.viewMode ??
+    snapshot.settings.sessView ??
+    'auto';
+  const viewModeLabel =
+    SESS_VIEW_MODES.find(([k]) => k === viewMode)?.[1] ?? SESS_VIEW_MODES[0][1];
+
+  const handlePauseToggle = async () => {
+    const action = isPaused ? 'session.resume' : 'session.pause';
+    const res = await dispatchAction(action, { id: session.id });
+    if (res.ok && !res.toast) {
+      showToast(isPaused ? '会话继续运行' : '会话已暂停');
+    }
+  };
+
+  const handleUnarchive = async () => {
+    const res = await dispatchAction('session.update', { id: session.id, archived: false });
+    if (res.ok && !res.toast) {
+      showToast('已移出归档');
+    }
+  };
+
+  const handleSend = async (text: string) => {
+    patchSessionUiState({ typingSessionId: session.id });
+    try {
+      await dispatchAction('session.send', { id: session.id, text });
+    } finally {
+      patchSessionUiState({ typingSessionId: null });
+    }
+  };
+
+  return (
+    <>
+      <MainHeader
+        bordered
+        showBack={canBack}
+        onBack={() => goBack('#/chat')}
+        showMobileListToggle
+        onMobileListToggle={() => setMobileListOpen(!mobileListOpen)}
+        left={
+          <>
+            <span className="head-title ellipsis" style={{ maxWidth: 340 }}>
+              {session.title}
+            </span>
+            <StatusBadge status={statusKind} label={statusLabel} />
+            {session.archived && <span className="tag">已归档</span>}
+            {session.thread && (
+              <button
+                type="button"
+                className="tag outline"
+                data-tip="这个会话属于的线程"
+                style={{ cursor: 'pointer' }}
+                onClick={() => navigate(`#/task/${session.thread}`)}
+              >
+                <Icon name="fork" size="xs" />
+                {session.thread} {parentThread?.title ?? ''}
+              </button>
+            )}
+            <button
+              type="button"
+              className="tag outline"
+              style={{ cursor: 'pointer' }}
+              onClick={() => navigate(`#/devices/${session.device}`)}
+            >
+              <Icon
+                name={session.device === 'win-desk' ? 'monitor' : 'server'}
+                size="xs"
+              />
+              {session.device}
+            </button>
+          </>
+        }
+        right={
+          <>
+            <SelectButton
+              label={viewModeLabel}
+              data-tip="这个会话显示多少过程"
+              onClick={(e) => openMenu('sessView', e.currentTarget, { id: session.id })}
+            />
+            {session.archived && (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => void handleUnarchive()}
+              >
+                移出归档
+              </button>
+            )}
+            {session.status !== 'done' && (
+              <>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  data-tip={isPaused ? '继续' : '暂停'}
+                  aria-label={isPaused ? '继续会话' : '暂停会话'}
+                  onClick={() => void handlePauseToggle()}
+                >
+                  <Icon name={isPaused ? 'play' : 'pause'} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  data-tip="结束会话"
+                  aria-label="结束会话"
+                  onClick={() => openModal('stop', { id: session.id })}
+                >
+                  <Icon name="stop" />
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              className="icon-btn"
+              data-tip="更多"
+              aria-label="更多操作"
+              onClick={(e) => openMenu('sessCtx', e.currentTarget, { id: session.id })}
+            >
+              <Icon name="more" />
+            </button>
+          </>
+        }
+      />
+
+      <div
+        ref={scrollRef}
+        className="main-body scroll"
+        data-scroll={`tr-${session.id}`}
+      >
+        <TranscriptView
+          session={session}
+          items={transcript}
+          mode={viewMode}
+          paused={isPaused}
+          typing={ui.typingSessionId === session.id}
+          snapshot={snapshot}
+        />
+      </div>
+
+      <JumpScrubber sessionId={session.id} items={transcript} scrollRef={scrollRef} />
+
+      {isPaused && (
+        <div
+          style={{
+            maxWidth: 820,
+            margin: '0 auto 10px',
+            padding: '0 28px',
+            width: '100%',
+          }}
+        >
+          <div className="card row" style={{ padding: '10px 14px' }}>
+            <span style={{ color: 'var(--text-300)', display: 'grid' }}>
+              <Icon name="pause" size="sm" />
+            </span>
+            <span className="grow">会话已暂停，正在执行的命令已挂起。</span>
+            <button
+              type="button"
+              className="btn primary"
+              onClick={() => void handlePauseToggle()}
+            >
+              继续
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div style={{ padding: '0 4px' }}>
+        <ChatComposer
+          draftKey={`sess-${session.id}`}
+          placeholder={
+            session.status === 'done'
+              ? '会话已结束，发消息会重新打开'
+              : '继续这个会话'
+          }
+          onSend={handleSend}
+          barLeft={
+            <>
+              <SelectButton
+                boxed
+                label={getModelName(session.model)}
+                onClick={(e) => openMenu('sessModel', e.currentTarget, { id: session.id })}
+              />
+              <SelectButton
+                boxed
+                label={session.device}
+                onClick={(e) => openMenu('sessDevice', e.currentTarget, { id: session.id })}
+              />
+            </>
+          }
+        />
+      </div>
+    </>
+  );
+};

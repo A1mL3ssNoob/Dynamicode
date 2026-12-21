@@ -1,0 +1,499 @@
+import {
+  rankModelsForRule,
+  rebalanceWeights,
+  resolveProviderForModel,
+  type RouteRankingResult,
+} from '@dynamic/model-gateway';
+import type {
+  CliProviderKind,
+  DeviceNode,
+  DispatchBrief,
+  PlanStep,
+  Project,
+  RoutingRule,
+  RoutingStrategy,
+  WorkspaceSnapshot,
+} from '@dynamic/protocol';
+
+export type WorkCategory = 'backend' | 'front' | 'debug' | 'vision' | 'research';
+
+export interface DeviceRoutingRequirements {
+  prompt: string;
+  project?: Project | null;
+  cliProvider?: CliProviderKind;
+  preferredDeviceId?: string;
+  requiredTools?: string[];
+  requiredOs?: DeviceNode['os'];
+}
+
+export interface DeviceCandidateScore {
+  deviceId: string;
+  deviceName: string;
+  score: number;
+  reasons: string[];
+}
+
+export interface DeviceSelectionResult {
+  device: DeviceNode | null;
+  deviceId: string;
+  online: boolean;
+  reason: string;
+  candidates: DeviceCandidateScore[];
+  skippedOfflineDevices: string[];
+}
+
+export interface ModelSelectionInput {
+  snapshot: WorkspaceSnapshot;
+  ruleId: string;
+  manualOverrideModelId?: string;
+}
+
+export interface ModelSelectionResult {
+  ruleId: string;
+  ruleName: string;
+  modelId: string;
+  modelName: string;
+  cliProvider: CliProviderKind;
+  strategy: RoutingStrategy;
+  isManualOverride: boolean;
+  ranking: RouteRankingResult;
+  rationale: string;
+}
+
+export interface GuideRewriteInput {
+  snapshot: WorkspaceSnapshot;
+  ruleId: string;
+  instruction?: string;
+}
+
+export interface GuideRewriteResult {
+  rule: RoutingRule;
+  ranking: RouteRankingResult;
+  summary: string;
+  changedModel: boolean;
+  previousModelId: string;
+  newModelId: string;
+}
+
+export interface ExecutionPlan {
+  workCategory: WorkCategory;
+  model: ModelSelectionResult;
+  device: DeviceSelectionResult;
+  steps: PlanStep[];
+  brief: DispatchBrief;
+}
+
+function detectImplicitTaskCapabilities(prompt: string): {
+  needsXcode: boolean;
+  needsAndroid: boolean;
+  needsGpu: boolean;
+  needsPlaywright: boolean;
+  needsDocker: boolean;
+} {
+  const lower = prompt.toLowerCase();
+  return {
+    needsXcode: /\b(xcode|ios|swift|swiftui|cocoapods|testflight|ipa|simulator|macos)\b|苹果|app\s*store|iOS\s*模拟器|打包\s*iOS/i.test(
+      lower,
+    ),
+    needsAndroid: /\b(android|adb|gradle|apk|kotlin|emulator|targetsdk)\b|安卓|测试机|推送/i.test(
+      lower,
+    ),
+    needsGpu: /\b(gpu|cuda|ollama|pytorch|vllm|rtx)\b|显卡|本地模型/i.test(lower),
+    needsPlaywright: /\b(playwright|e2e|端到端|浏览器测试)\b/i.test(lower),
+    needsDocker: /\b(docker|compose|container|容器)\b/i.test(lower),
+  };
+}
+
+/**
+ * Select the optimal ONLINE Worker device node based on OS, tools, local repos,
+ * CLI providers, and settings (`defaultDevice`, `xcodeDevice`, `androidDevice`).
+ * Offline and sleeping nodes are strictly skipped.
+ */
+export function selectWorkerDevice(
+  snapshot: WorkspaceSnapshot,
+  requirements: DeviceRoutingRequirements,
+): DeviceSelectionResult {
+  const skippedOfflineDevices = snapshot.devices
+    .filter((d) => d.status !== 'online')
+    .map((d) => d.id);
+
+  const onlineDevices = snapshot.devices.filter((d) => d.status === 'online');
+
+  if (onlineDevices.length === 0) {
+    return {
+      device: null,
+      deviceId: snapshot.settings.defaultDevice || 'local',
+      online: false,
+      reason: '当前没有在线的执行设备，任务将暂挂等待节点上线',
+      candidates: [],
+      skippedOfflineDevices,
+    };
+  }
+
+  const implicit = detectImplicitTaskCapabilities(requirements.prompt);
+  const repo = requirements.project?.repo ?? null;
+
+  const scored: DeviceCandidateScore[] = onlineDevices.map((device) => {
+    let score = 0;
+    const reasons: string[] = [];
+    const toolsLower = new Set(device.tools.map((t) => t.toLowerCase()));
+    const capsLower = device.capabilities.join(' ').toLowerCase();
+
+    // 1. Explicit device preference
+    if (requirements.preferredDeviceId && device.id === requirements.preferredDeviceId) {
+      score += 80;
+      reasons.push('指定设备');
+    }
+
+    // 2. Explicit OS requirement
+    if (requirements.requiredOs) {
+      if (device.os === requirements.requiredOs) {
+        score += 90;
+        reasons.push(`匹配系统 ${device.os}`);
+      } else {
+        score -= 100;
+      }
+    }
+
+    // 3. Explicit tool requirements
+    if (requirements.requiredTools && requirements.requiredTools.length > 0) {
+      for (const reqTool of requirements.requiredTools) {
+        const key = reqTool.toLowerCase();
+        if (toolsLower.has(key) || capsLower.includes(key)) {
+          score += 45;
+          reasons.push(`具备 ${reqTool}`);
+        } else {
+          score -= 35;
+        }
+      }
+    }
+
+    // 4. iOS / Xcode routing -> macOS / xcodeDevice
+    if (implicit.needsXcode) {
+      if (device.os === 'macos' || toolsLower.has('xcode') || toolsLower.has('ios-sim')) {
+        score += 100;
+        reasons.push('支持 Xcode / iOS 构建');
+      } else {
+        score -= 80;
+      }
+      if (device.id === snapshot.settings.xcodeDevice) {
+        score += 40;
+        reasons.push('设置指定的 Xcode 设备');
+      }
+    }
+
+    // 5. Android / adb routing -> androidDevice / adb-capable node
+    if (implicit.needsAndroid) {
+      if (toolsLower.has('adb') || toolsLower.has('android-studio')) {
+        score += 90;
+        reasons.push('具备 Android / adb 环境');
+      }
+      if (device.id === snapshot.settings.androidDevice) {
+        score += 40;
+        reasons.push('设置指定的 Android 设备');
+      }
+    }
+
+    // 6. GPU / Playwright / Docker hints
+    if (implicit.needsGpu && (capsLower.includes('gpu') || toolsLower.has('ollama'))) {
+      score += 75;
+      reasons.push('具备 GPU / 本地推理能力');
+    }
+    if (implicit.needsPlaywright && toolsLower.has('playwright')) {
+      score += 35;
+      reasons.push('具备 Playwright');
+    }
+    if (implicit.needsDocker && toolsLower.has('docker')) {
+      score += 25;
+      reasons.push('具备 Docker');
+    }
+
+    // 7. Local repo match
+    if (repo && device.repos.includes(repo)) {
+      score += 30;
+      reasons.push(`本地已有仓库 ${repo}`);
+    }
+
+    // 8. CLI provider match
+    if (requirements.cliProvider && device.cliProviders.includes(requirements.cliProvider)) {
+      score += 25;
+      reasons.push(`已安装 ${requirements.cliProvider} CLI`);
+    }
+
+    // 9. Default device preference when no specialized OS/platform overrides it
+    if (
+      !implicit.needsXcode &&
+      !implicit.needsAndroid &&
+      !requirements.requiredOs &&
+      device.id === snapshot.settings.defaultDevice
+    ) {
+      score += 35;
+      reasons.push('默认执行设备');
+    }
+
+    // 10. Slight preference for lower CPU load as tie-breaker
+    score += Math.max(0, (100 - device.cpu) * 0.05);
+
+    return {
+      deviceId: device.id,
+      deviceName: device.name,
+      score: Math.round(score * 100) / 100,
+      reasons,
+    };
+  });
+
+  scored.sort((a, b) => b.score - a.score);
+  const winnerScore = scored[0];
+  const winnerDevice = onlineDevices.find((d) => d.id === winnerScore.deviceId) ?? onlineDevices[0];
+
+  const reasonText =
+    winnerScore.reasons.length > 0
+      ? `选中 ${winnerDevice.name}（${winnerScore.reasons.join('、')}）`
+      : `选中在线节点 ${winnerDevice.name}`;
+
+  return {
+    device: winnerDevice,
+    deviceId: winnerDevice.id,
+    online: true,
+    reason: reasonText,
+    candidates: scored,
+    skippedOfflineDevices,
+  };
+}
+
+/**
+ * Deterministic model selection using `@dynamic/model-gateway`'s `rankModelsForRule`,
+ * honoring `strongest` vs `balanced` strategy and manual overrides.
+ */
+export function selectModelForTask(input: ModelSelectionInput): ModelSelectionResult {
+  const { snapshot, ruleId, manualOverrideModelId } = input;
+  const baseRule =
+    snapshot.routingRules[ruleId] ??
+    snapshot.routingRules.backend ??
+    Object.values(snapshot.routingRules)[0];
+
+  if (!baseRule) {
+    throw new Error(`No routing rule found for "${ruleId}"`);
+  }
+
+  const effectiveRule: RoutingRule =
+    manualOverrideModelId && manualOverrideModelId !== 'auto'
+      ? { ...baseRule, manualModel: manualOverrideModelId }
+      : baseRule;
+
+  const ranking = rankModelsForRule({
+    rule: effectiveRule,
+    models: snapshot.models,
+    benchmarks: snapshot.benchmarks,
+    prices: snapshot.modelPrices,
+  });
+
+  const modelId = ranking.selectedModelId;
+  const modelDef = snapshot.models.find((m) => m.id === modelId);
+  const modelName = modelDef?.name ?? modelId;
+  const cliProvider = resolveProviderForModel(modelId, snapshot.models);
+
+  const strategyLabel = effectiveRule.strategy === 'strongest' ? '要最强' : '兼顾成本';
+  const rationale = ranking.isManualOverride
+    ? `${effectiveRule.name}：按指定使用 ${modelName}（${ranking.reason}）`
+    : `${effectiveRule.name}（${strategyLabel}）：选 ${modelName}，${ranking.reason}`;
+
+  return {
+    ruleId: effectiveRule.id,
+    ruleName: effectiveRule.name,
+    modelId,
+    modelName,
+    cliProvider,
+    strategy: effectiveRule.strategy,
+    isManualOverride: ranking.isManualOverride,
+    ranking,
+    rationale,
+  };
+}
+
+const DEFAULT_GUIDE_PRESETS: Record<
+  string,
+  { strategy: RoutingStrategy; weights: Record<string, number>; typicalTokensK: [number, number] }
+> = {
+  backend: { strategy: 'strongest', weights: { swe: 50, lcb: 30, tb: 20 }, typicalTokensK: [200, 30] },
+  front: { strategy: 'strongest', weights: { webdev: 60, screenspot: 20, swe: 20 }, typicalTokensK: [100, 30] },
+  debug: { strategy: 'strongest', weights: { tb: 60, swe: 40 }, typicalTokensK: [200, 10] },
+  vision: { strategy: 'strongest', weights: { mmmu: 50, screenspot: 50 }, typicalTokensK: [50, 10] },
+  research: { strategy: 'balanced', weights: { browse: 40, mrcr: 35, simpleqa: 25 }, typicalTokensK: [1000, 30] },
+};
+
+/**
+ * Rebalance routing rule weights & strategy ("让主 Bot 重写") strictly according to
+ * the workspace's Orchestration Guide (`snapshot.orchestrationGuide`) and optional user guidance.
+ */
+export function rewriteRoutingRuleFromGuide(input: GuideRewriteInput): GuideRewriteResult {
+  const { snapshot, ruleId, instruction } = input;
+  const currentRule = snapshot.routingRules[ruleId];
+  if (!currentRule) {
+    throw new Error(`Routing rule "${ruleId}" does not exist`);
+  }
+
+  const prevRanking = rankModelsForRule({
+    rule: currentRule,
+    models: snapshot.models,
+    benchmarks: snapshot.benchmarks,
+    prices: snapshot.modelPrices,
+  });
+
+  const guideText = snapshot.orchestrationGuide.content;
+  const preset = DEFAULT_GUIDE_PRESETS[ruleId];
+
+  // Parse tolerance percentage from guide or instruction (e.g. "不超过 10%" / "15%")
+  const instrPctMatch = instruction ? /(\d{1,2})\s*%/.exec(instruction) : null;
+  const guidePctMatch = /不超过\s*(\d{1,2})\s*%/.exec(guideText);
+  let tolerancePct = currentRule.tolerancePct;
+  if (instrPctMatch) {
+    tolerancePct = Math.max(1, Math.min(50, Number.parseInt(instrPctMatch[1], 10)));
+  } else if (guidePctMatch) {
+    tolerancePct = Math.max(1, Math.min(50, Number.parseInt(guidePctMatch[1], 10)));
+  }
+
+  // Determine strategy from guide & optional instruction
+  let strategy: RoutingStrategy = preset?.strategy ?? currentRule.strategy;
+  if (instruction) {
+    if (/兼顾成本|省钱|便宜|帕累托|balanced|cheaper/i.test(instruction)) {
+      strategy = 'balanced';
+    } else if (/要最强|不看价格|只看能力|strongest|best/i.test(instruction)) {
+      strategy = 'strongest';
+    }
+  }
+
+  // Start from guide baseline weights so "重写" cleans up drifted manual edits
+  let weights: Record<string, number> = preset
+    ? { ...preset.weights }
+    : { ...currentRule.weights };
+
+  // Apply instruction-guided rebalancing while guaranteeing sum === 100
+  if (instruction) {
+    if (/终端|命令|terminal|cli/i.test(instruction)) {
+      weights = rebalanceWeights(weights, 'tb', Math.min(70, (weights.tb ?? 20) + 20));
+    }
+    if (/代码|仓库|swe|修\s*bug/i.test(instruction)) {
+      weights = rebalanceWeights(weights, 'swe', Math.min(70, (weights.swe ?? 40) + 15));
+    }
+    if (/界面|网页|前端|webdev/i.test(instruction)) {
+      weights = rebalanceWeights(weights, 'webdev', Math.min(75, (weights.webdev ?? 50) + 15));
+    }
+    if (/截图|视觉|ui\s*定位|screenspot/i.test(instruction)) {
+      weights = rebalanceWeights(weights, 'screenspot', Math.min(70, (weights.screenspot ?? 30) + 20));
+    }
+    if (/长文档|长上下文|mrcr/i.test(instruction)) {
+      weights = rebalanceWeights(weights, 'mrcr', Math.min(60, (weights.mrcr ?? 30) + 20));
+    }
+    if (/事实|准确|少幻觉|simpleqa/i.test(instruction)) {
+      weights = rebalanceWeights(weights, 'simpleqa', Math.min(60, (weights.simpleqa ?? 25) + 20));
+    }
+  }
+
+  // Ensure exact 100% weight normalization
+  const keys = Object.keys(weights);
+  const sum = keys.reduce((acc, k) => acc + weights[k], 0);
+  if (keys.length > 0 && sum !== 100) {
+    weights = rebalanceWeights(weights, keys[0], weights[keys[0]]);
+  }
+
+  const nextRule: RoutingRule = {
+    ...currentRule,
+    strategy,
+    tolerancePct,
+    weights,
+    typicalTokensK: preset?.typicalTokensK ?? currentRule.typicalTokensK,
+  };
+
+  const nextRanking = rankModelsForRule({
+    rule: nextRule,
+    models: snapshot.models,
+    benchmarks: snapshot.benchmarks,
+    prices: snapshot.modelPrices,
+  });
+
+  const changedModel = prevRanking.selectedModelId !== nextRanking.selectedModelId;
+  const weightsDesc = Object.entries(nextRule.weights)
+    .map(([k, v]) => `${k} ${v}%`)
+    .join(' / ');
+
+  const summary = changedModel
+    ? `已按编排指南重写「${nextRule.name}」权重（${weightsDesc}），推荐模型由 ${prevRanking.selectedModelId} 切换为 ${nextRanking.selectedModelId}`
+    : `已按编排指南重写「${nextRule.name}」权重（${weightsDesc}），推荐模型保持为 ${nextRanking.selectedModelId}`;
+
+  return {
+    rule: nextRule,
+    ranking: nextRanking,
+    summary,
+    changedModel,
+    previousModelId: prevRanking.selectedModelId,
+    newModelId: nextRanking.selectedModelId,
+  };
+}
+
+/**
+ * Build a full execution plan (model selection + device routing + steps + DispatchBrief)
+ * for a newly classified work demand.
+ */
+export function buildExecutionPlan(params: {
+  snapshot: WorkspaceSnapshot;
+  taskId: string;
+  prompt: string;
+  workCategory: WorkCategory;
+  project?: Project | null;
+  manualModelId?: string;
+  preferredDeviceId?: string;
+}): ExecutionPlan {
+  const { snapshot, taskId, prompt, workCategory, project, manualModelId, preferredDeviceId } =
+    params;
+
+  const model = selectModelForTask({
+    snapshot,
+    ruleId: workCategory,
+    manualOverrideModelId: manualModelId,
+  });
+
+  const device = selectWorkerDevice(snapshot, {
+    prompt,
+    project,
+    cliProvider: model.cliProvider,
+    preferredDeviceId,
+  });
+
+  const stepsByCategory: Record<WorkCategory, string[]> = {
+    front: ['读取项目设计规范与相关组件', '生成界面改动与原型确认', '编写代码并运行测试'],
+    backend: ['定位现有接口与调用方', '实现核心逻辑改动', '补充并运行自动化测试'],
+    debug: ['查看相关日志与近期变更', '定位根因并实施修复', '回归验证并确认无副作用'],
+    vision: ['解析设计稿或截图元素', '对照项目规范输出差异与建议', '按确认方案落实改动'],
+    research: ['检索权威资料与官方文档', '结构化整理结论并附来源', '输出报告到项目目录'],
+  };
+
+  const steps: PlanStep[] = stepsByCategory[workCategory].map((text, idx) => ({
+    text,
+    status: idx === 0 ? 'run' : 'todo',
+  }));
+
+  const summary: string[] = [
+    `目标：${prompt.trim()}`,
+    project
+      ? `项目：${project.name}${project.repo ? `（${project.repo}）` : ''}`
+      : '项目：待确认（可在分派卡片一键改归属）',
+    `模型：${model.modelName}（${model.rationale}）`,
+    `设备：${device.reason}`,
+  ];
+
+  const brief: DispatchBrief = {
+    taskId,
+    quote: prompt.trim(),
+    reason: model.rationale,
+    summary,
+  };
+
+  return {
+    workCategory,
+    model,
+    device,
+    steps,
+    brief,
+  };
+}

@@ -1,0 +1,4 @@
+/* Settings module styles — avoids empty right-panel chrome when a view hides its collapsible drawer */
+aside.right:empty {
+  display: none;
+}

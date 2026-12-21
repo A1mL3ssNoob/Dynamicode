@@ -1,0 +1,26 @@
+{
+  "name": "dynamic-ade",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.29.0",
+  "engines": {
+    "node": ">=22.0.0",
+    "pnpm": ">=10.0.0"
+  },
+  "scripts": {
+    "dev": "pnpm -r --parallel --if-present dev",
+    "start": "pnpm -r --parallel --if-present start",
+    "build": "pnpm -r --if-present build",
+    "typecheck": "pnpm -r --if-present typecheck",
+    "test": "pnpm -r --if-present test",
+    "check:boundaries": "node -e \"import('node:fs').then(async fs=>{const cp=await import('node:child_process');const targets=['packages','apps'].filter(d=>fs.existsSync(d));const r=cp.spawnSync(process.execPath,['./node_modules/dependency-cruiser/bin/dependency-cruise.mjs','--config','.dependency-cruiser.cjs',...targets],{stdio:'inherit'});process.exit(r.status??1);})\""
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "dependency-cruiser": "^16.10.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  }
+}

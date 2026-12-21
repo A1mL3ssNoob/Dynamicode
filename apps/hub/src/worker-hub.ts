@@ -1,0 +1,903 @@
+import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
+import type { WebSocket } from 'ws';
+import type { KernelHost } from '@dynamic/kernel';
+import {
+  resolveProviderForModel,
+  type ModelGatewayRegistry,
+} from '@dynamic/model-gateway';
+import {
+  WsClientMessageSchema,
+  type CliProviderKind,
+  type CliStreamChunk,
+  type DeviceNode,
+  type EventActor,
+  type SandboxMode,
+  type WorkerJob,
+  type WorkerJobResult,
+  type WsClientMessage,
+  type WsServerMessage,
+} from '@dynamic/protocol';
+
+const WORKER_ACTOR: EventActor = {
+  kind: 'worker',
+  id: 'worker-hub',
+  name: 'Worker Hub',
+};
+
+const DEFAULT_JOB_TIMEOUT_MS = 120_000;
+const DEFAULT_EXEC_TIMEOUT_MS = 30_000;
+
+export interface ConnectedWorkerInfo {
+  deviceId: string;
+  name: string;
+  os: DeviceNode['os'];
+  arch: string;
+  connectedAt: string;
+  lastHeartbeatAt: string;
+  cliProviders: CliProviderKind[];
+}
+
+export interface TerminalDataRelayEvent {
+  ptyId: string;
+  deviceId: string;
+  data: string;
+}
+
+export interface TerminalExitRelayEvent {
+  ptyId: string;
+  deviceId: string;
+  exitCode: number;
+}
+
+export interface WorkerHubOptions {
+  kernel: KernelHost;
+  gatewayRegistry: ModelGatewayRegistry;
+  workerToken?: string;
+  defaultCwd?: string;
+  defaultJobTimeoutMs?: number;
+  onTerminalData?: (event: TerminalDataRelayEvent) => void;
+  onTerminalExit?: (event: TerminalExitRelayEvent) => void;
+}
+
+interface PendingJobEntry {
+  jobId: string;
+  deviceId: string;
+  sessionId?: string;
+  chunks: CliStreamChunk[];
+  onChunk?: (chunk: CliStreamChunk) => void;
+  resolve: (result: WorkerJobResult) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+interface ConnectedWorkerSocket {
+  deviceId: string;
+  socket: WebSocket;
+  device: DeviceNode;
+  connectedAt: string;
+  lastHeartbeatAt: string;
+}
+
+export interface DispatchJobHooks {
+  onChunk?: (chunk: CliStreamChunk) => void;
+  signal?: AbortSignal;
+}
+
+function isSandboxEnabled(settings: unknown): boolean {
+  if (!settings || typeof settings !== 'object') return false;
+  const sb = (settings as { sandbox?: { enabled?: unknown } }).sandbox;
+  return sb?.enabled === true;
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function readString(obj: Record<string, unknown>, key: string): string | undefined {
+  const val = obj[key];
+  return typeof val === 'string' && val.length > 0 ? val : undefined;
+}
+
+function runLocalShell(
+  command: string,
+  cwd: string,
+  timeoutMs: number,
+): Promise<{ ok: boolean; stdout: string; stderr: string; exitCode: number }> {
+  return new Promise((resolve) => {
+    const isWin = process.platform === 'win32';
+    const bin = isWin ? 'powershell.exe' : '/bin/sh';
+    const args = isWin
+      ? ['-NoProfile', '-NonInteractive', '-Command', command]
+      : ['-c', command];
+
+    execFile(
+      bin,
+      args,
+      {
+        cwd,
+        timeout: timeoutMs,
+        maxBuffer: 4 * 1024 * 1024,
+        windowsHide: true,
+      },
+      (err, stdout, stderr) => {
+        const outText = typeof stdout === 'string' ? stdout : String(stdout ?? '');
+        const errText = typeof stderr === 'string' ? stderr : String(stderr ?? '');
+        if (!err) {
+          resolve({ ok: true, stdout: outText, stderr: errText, exitCode: 0 });
+          return;
+        }
+        const code =
+          typeof (err as NodeJS.ErrnoException & { code?: unknown }).code === 'number'
+            ? ((err as unknown as { code: number }).code)
+            : 1;
+        resolve({
+          ok: false,
+          stdout: outText,
+          stderr: errText || err.message,
+          exitCode: code,
+        });
+      },
+    );
+  });
+}
+
+function runLocalGit(
+  args: string[],
+  cwd: string,
+  timeoutMs: number,
+): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    execFile(
+      'git',
+      args,
+      {
+        cwd,
+        timeout: timeoutMs,
+        maxBuffer: 8 * 1024 * 1024,
+        windowsHide: true,
+      },
+      (err, stdout, stderr) => {
+        resolve({
+          ok: !err,
+          stdout: typeof stdout === 'string' ? stdout : String(stdout ?? ''),
+          stderr: typeof stderr === 'string' ? stderr : String(stderr ?? ''),
+        });
+      },
+    );
+  });
+}
+
+/**
+ * Worker WebSocket Registry & RPC Bridge on `/ws/worker`.
+ *
+ * - Authenticates & registers cross-platform Worker daemons (`ws:worker.register`).
+ * - Syncs live telemetry heartbeats & online/offline status into `KernelHost`.
+ * - Routes `WorkerJob` RPCs to online remote Workers, or executes locally on the Hub
+ *   host via `ModelGatewayRegistry` / local shell (strictly honoring BYOS native CLI rules;
+ *   never silently falling back to Sandbox unless `settings.sandbox.enabled` is true).
+ * - Relays interactive terminal streams (`ws:terminal.data`) between Web clients and Workers.
+ */
+export class WorkerHub {
+  private readonly kernel: KernelHost;
+  private readonly gatewayRegistry: ModelGatewayRegistry;
+  private readonly workerToken?: string;
+  private readonly defaultCwd: string;
+  private readonly defaultJobTimeoutMs: number;
+  private readonly onTerminalData?: (event: TerminalDataRelayEvent) => void;
+  private readonly onTerminalExit?: (event: TerminalExitRelayEvent) => void;
+
+  private readonly workers = new Map<string, ConnectedWorkerSocket>();
+  private readonly socketToDeviceId = new Map<WebSocket, string>();
+  private readonly pendingJobs = new Map<string, PendingJobEntry>();
+
+  constructor(options: WorkerHubOptions) {
+    this.kernel = options.kernel;
+    this.gatewayRegistry = options.gatewayRegistry;
+    this.workerToken = options.workerToken?.trim() || undefined;
+    this.defaultCwd = options.defaultCwd ?? process.cwd();
+    this.defaultJobTimeoutMs = options.defaultJobTimeoutMs ?? DEFAULT_JOB_TIMEOUT_MS;
+    this.onTerminalData = options.onTerminalData;
+    this.onTerminalExit = options.onTerminalExit;
+  }
+
+  /**
+   * Attach a newly accepted `/ws/worker` WebSocket connection.
+   */
+  handleConnection(socket: WebSocket): void {
+    socket.on('message', (raw) => {
+      void this.handleRawMessage(socket, raw);
+    });
+
+    socket.on('close', () => {
+      void this.handleDisconnect(socket);
+    });
+
+    socket.on('error', () => {
+      // close event handles cleanup
+    });
+  }
+
+  listConnectedWorkers(): ConnectedWorkerInfo[] {
+    return Array.from(this.workers.values()).map((entry) => ({
+      deviceId: entry.deviceId,
+      name: entry.device.name,
+      os: entry.device.os,
+      arch: entry.device.arch,
+      connectedAt: entry.connectedAt,
+      lastHeartbeatAt: entry.lastHeartbeatAt,
+      cliProviders: [...entry.device.cliProviders],
+    }));
+  }
+
+  isWorkerConnected(deviceId: string): boolean {
+    const entry = this.workers.get(deviceId);
+    return Boolean(entry && entry.socket.readyState === 1);
+  }
+
+  getConnectedWorker(deviceId: string): ConnectedWorkerInfo | undefined {
+    const entry = this.workers.get(deviceId);
+    if (!entry) return undefined;
+    return {
+      deviceId: entry.deviceId,
+      name: entry.device.name,
+      os: entry.device.os,
+      arch: entry.device.arch,
+      connectedAt: entry.connectedAt,
+      lastHeartbeatAt: entry.lastHeartbeatAt,
+      cliProviders: [...entry.device.cliProviders],
+    };
+  }
+
+  /**
+   * Dispatch a `WorkerJob` to a connected remote Worker or fall back to local host execution.
+   */
+  async dispatchJob(
+    deviceId: string | 'auto',
+    job: WorkerJob,
+    hooks?: DispatchJobHooks,
+  ): Promise<WorkerJobResult> {
+    const targetWorker = this.resolveTargetWorker(deviceId);
+    if (targetWorker) {
+      return this.dispatchToRemoteWorker(targetWorker, job, hooks);
+    }
+
+    const resolvedDeviceId =
+      deviceId === 'auto'
+        ? (this.kernel.getSnapshot().settings.defaultDevice || 'local')
+        : deviceId;
+
+    return this.executeLocalFallback(resolvedDeviceId, job, hooks);
+  }
+
+  /**
+   * Cancel an active job (remote Worker or local `ModelGatewayRegistry` session).
+   */
+  cancelJob(jobId?: string, sessionId?: string): boolean {
+    let cancelled = false;
+
+    if (jobId) {
+      const pending = this.pendingJobs.get(jobId);
+      if (pending) {
+        const worker = this.workers.get(pending.deviceId);
+        if (worker && worker.socket.readyState === 1) {
+          this.sendToSocket(worker.socket, {
+            type: 'ws:worker.cancel',
+            jobId,
+          });
+        }
+        clearTimeout(pending.timer);
+        this.pendingJobs.delete(jobId);
+        pending.resolve({
+          jobId,
+          deviceId: pending.deviceId,
+          ok: false,
+          error: '任务已取消',
+        });
+        cancelled = true;
+      }
+    }
+
+    if (sessionId) {
+      for (const [id, pending] of this.pendingJobs) {
+        if (pending.sessionId === sessionId) {
+          const worker = this.workers.get(pending.deviceId);
+          if (worker && worker.socket.readyState === 1) {
+            this.sendToSocket(worker.socket, {
+              type: 'ws:worker.cancel',
+              jobId: id,
+            });
+          }
+          clearTimeout(pending.timer);
+          this.pendingJobs.delete(id);
+          pending.resolve({
+            jobId: id,
+            deviceId: pending.deviceId,
+            ok: false,
+            error: '会话已停止',
+          });
+          cancelled = true;
+        }
+      }
+      if (this.gatewayRegistry.abortSession(sessionId)) {
+        cancelled = true;
+      }
+    }
+
+    return cancelled;
+  }
+
+  /**
+   * Open an interactive terminal on a connected remote Worker.
+   */
+  async openTerminal(
+    deviceId: string,
+    ptyId: string,
+    options: { cwd?: string; cols?: number; rows?: number } = {},
+  ): Promise<WorkerJobResult> {
+    const worker = this.resolveTargetWorker(deviceId);
+    if (!worker) {
+      return {
+        jobId: `pty-open-${ptyId}`,
+        deviceId,
+        ok: false,
+        error: `设备 ${deviceId} 未在线连接，无法打开远程终端`,
+      };
+    }
+
+    const job = {
+      id: `job-pty-open-${crypto.randomBytes(3).toString('hex')}`,
+      kind: 'pty.spawn' as const,
+      sandbox: 'workspace-write' as SandboxMode,
+      payload: {
+        ptyId,
+        ...(options.cwd ? { cwd: options.cwd } : {}),
+        ...(options.cols ? { cols: options.cols } : {}),
+        ...(options.rows ? { rows: options.rows } : {}),
+      },
+      timeoutMs: 10_000,
+    };
+
+    return this.dispatchToRemoteWorker(worker, job);
+  }
+
+  /**
+   * Forward interactive terminal input to a connected Worker.
+   */
+  sendTerminalInput(deviceId: string, ptyId: string, data: string): boolean {
+    const worker = this.resolveTargetWorker(deviceId);
+    if (!worker || worker.socket.readyState !== 1) {
+      return false;
+    }
+    this.sendToSocket(worker.socket, {
+      type: 'ws:terminal.data',
+      ptyId,
+      deviceId: worker.deviceId,
+      data,
+    });
+    return true;
+  }
+
+  /**
+   * Resize a remote interactive terminal on a connected Worker.
+   */
+  async resizeTerminal(
+    deviceId: string,
+    ptyId: string,
+    cols: number,
+    rows: number,
+  ): Promise<boolean> {
+    const worker = this.resolveTargetWorker(deviceId);
+    if (!worker || worker.socket.readyState !== 1) {
+      return false;
+    }
+    const res = await this.dispatchToRemoteWorker(worker, {
+      id: `job-pty-resize-${crypto.randomBytes(3).toString('hex')}`,
+      kind: 'pty.resize',
+      sandbox: 'workspace-write',
+      payload: { ptyId, cols, rows },
+      timeoutMs: 5_000,
+    });
+    return res.ok;
+  }
+
+  /**
+   * Close a remote interactive terminal on a connected Worker.
+   */
+  closeTerminal(deviceId: string, ptyId: string): boolean {
+    const worker = this.resolveTargetWorker(deviceId);
+    if (!worker || worker.socket.readyState !== 1) {
+      return false;
+    }
+    this.sendToSocket(worker.socket, {
+      type: 'ws:terminal.exit',
+      ptyId,
+      deviceId: worker.deviceId,
+      exitCode: 0,
+    });
+    return true;
+  }
+
+  close(): void {
+    for (const [, pending] of this.pendingJobs) {
+      clearTimeout(pending.timer);
+      pending.resolve({
+        jobId: pending.jobId,
+        deviceId: pending.deviceId,
+        ok: false,
+        error: 'Hub server closing',
+      });
+    }
+    this.pendingJobs.clear();
+
+    for (const entry of this.workers.values()) {
+      try {
+        entry.socket.close(1001, 'Hub shutting down');
+      } catch {
+        // ignore close errors
+      }
+    }
+    this.workers.clear();
+    this.socketToDeviceId.clear();
+  }
+
+  private resolveTargetWorker(deviceId: string | 'auto'): ConnectedWorkerSocket | null {
+    if (deviceId !== 'auto') {
+      const exact = this.workers.get(deviceId);
+      if (exact && exact.socket.readyState === 1) {
+        return exact;
+      }
+      return null;
+    }
+
+    const defaultId = this.kernel.getSnapshot().settings.defaultDevice;
+    if (defaultId) {
+      const preferred = this.workers.get(defaultId);
+      if (preferred && preferred.socket.readyState === 1) {
+        return preferred;
+      }
+    }
+
+    for (const entry of this.workers.values()) {
+      if (entry.socket.readyState === 1) {
+        return entry;
+      }
+    }
+    return null;
+  }
+
+  private dispatchToRemoteWorker(
+    worker: ConnectedWorkerSocket,
+    job: WorkerJob,
+    hooks?: DispatchJobHooks,
+  ): Promise<WorkerJobResult> {
+    const timeoutMs = job.timeoutMs ?? this.defaultJobTimeoutMs;
+
+    return new Promise<WorkerJobResult>((resolve) => {
+      const timer = setTimeout(() => {
+        const entry = this.pendingJobs.get(job.id);
+        if (!entry) return;
+        this.pendingJobs.delete(job.id);
+        if (worker.socket.readyState === 1) {
+          this.sendToSocket(worker.socket, {
+            type: 'ws:worker.cancel',
+            jobId: job.id,
+          });
+        }
+        resolve({
+          jobId: job.id,
+          deviceId: worker.deviceId,
+          ok: false,
+          error: `Worker 任务超时（${timeoutMs}ms）`,
+        });
+      }, timeoutMs);
+      timer.unref?.();
+
+      const pending: PendingJobEntry = {
+        jobId: job.id,
+        deviceId: worker.deviceId,
+        sessionId: job.sessionId,
+        chunks: [],
+        onChunk: hooks?.onChunk,
+        resolve,
+        timer,
+      };
+      this.pendingJobs.set(job.id, pending);
+
+      if (hooks?.signal) {
+        const onAbort = () => {
+          this.cancelJob(job.id);
+        };
+        if (hooks.signal.aborted) {
+          onAbort();
+          return;
+        }
+        hooks.signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      // Attach sandboxMode flag ONLY if settings.sandbox.enabled is explicitly true
+      const snapshot = this.kernel.getSnapshot();
+      const jobPayload =
+        job.kind === 'cli.turn' && isSandboxEnabled(snapshot.settings)
+          ? { ...job.payload, sandboxMode: true }
+          : job.payload;
+
+      this.sendToSocket(worker.socket, {
+        type: 'ws:worker.job',
+        job: {
+          ...job,
+          payload: jobPayload,
+        },
+      });
+    });
+  }
+
+  private async executeLocalFallback(
+    deviceId: string,
+    job: WorkerJob,
+    hooks?: DispatchJobHooks,
+  ): Promise<WorkerJobResult> {
+    const started = Date.now();
+    const payload = asRecord(job.payload);
+    const cwd = readString(payload, 'cwd') ?? job.repoPath ?? this.defaultCwd;
+
+    if (job.kind === 'cli.turn') {
+      const snapshot = this.kernel.getSnapshot();
+      const explicitSandbox =
+        payload.sandboxMode === true || isSandboxEnabled(snapshot.settings);
+      // Strictly honor BYOS native CLI rules: NEVER fake a real CLI unless sandbox.enabled is true
+      this.gatewayRegistry.setSandboxMode(explicitSandbox);
+
+      const model = readString(payload, 'model') ?? snapshot.settings.mainModel;
+      const prompt = readString(payload, 'prompt') ?? '';
+      const sessionId = job.sessionId ?? readString(payload, 'sessionId') ?? `S-local-${job.id}`;
+      const provider =
+        (readString(payload, 'provider') as CliProviderKind | undefined) ??
+        resolveProviderForModel(model, snapshot.models);
+
+      const chunks: CliStreamChunk[] = [];
+      const result = await this.gatewayRegistry.runTurn(
+        {
+          sessionId,
+          threadId: job.threadId,
+          provider,
+          model,
+          prompt,
+          cwd: this.defaultCwd,
+          sandbox: job.sandbox ?? 'workspace-write',
+          systemPrompt: readString(payload, 'systemPrompt'),
+          resumeSessionId: readString(payload, 'resumeSessionId'),
+          timeoutMs: job.timeoutMs,
+        },
+        (chunk) => {
+          chunks.push(chunk);
+          hooks?.onChunk?.(chunk);
+          this.kernel.eventBus.emitSessionChunk(sessionId, chunk);
+        },
+        hooks?.signal,
+      );
+
+      return {
+        jobId: job.id,
+        deviceId,
+        ok: result.ok,
+        data: {
+          chunks,
+          text: result.text,
+          providerSessionId: result.providerSessionId,
+          exitCode: result.exitCode,
+          usage: result.usage,
+        },
+        ...(result.error ? { error: result.error } : {}),
+        durationMs: Date.now() - started,
+      };
+    }
+
+    if (job.kind === 'exec.run') {
+      const command = readString(payload, 'command');
+      if (!command) {
+        return {
+          jobId: job.id,
+          deviceId,
+          ok: false,
+          error: 'exec.run 需要 command 参数',
+          durationMs: Date.now() - started,
+        };
+      }
+      const res = await runLocalShell(
+        command,
+        cwd,
+        job.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS,
+      );
+      const output = [res.stdout, res.stderr].filter(Boolean).join(res.stdout && res.stderr ? '\n' : '');
+      return {
+        jobId: job.id,
+        deviceId,
+        ok: res.ok,
+        data: {
+          stdout: res.stdout,
+          stderr: res.stderr,
+          exitCode: res.exitCode,
+          output,
+        },
+        ...(res.ok ? {} : { error: res.stderr || `命令退出码 ${res.exitCode}` }),
+        durationMs: Date.now() - started,
+      };
+    }
+
+    if (job.kind === 'git.status') {
+      const res = await runLocalGit(['status', '--short', '--branch'], cwd, 10_000);
+      return {
+        jobId: job.id,
+        deviceId,
+        ok: res.ok,
+        data: { stdout: res.stdout, stderr: res.stderr },
+        ...(res.ok ? {} : { error: res.stderr }),
+        durationMs: Date.now() - started,
+      };
+    }
+
+    if (job.kind === 'git.diff' || job.kind === 'review.diff') {
+      const res = await runLocalGit(['diff'], cwd, 15_000);
+      return {
+        jobId: job.id,
+        deviceId,
+        ok: res.ok,
+        data: { diff: res.stdout, stderr: res.stderr },
+        ...(res.ok ? {} : { error: res.stderr }),
+        durationMs: Date.now() - started,
+      };
+    }
+
+    return {
+      jobId: job.id,
+      deviceId,
+      ok: false,
+      error: `设备 ${deviceId} 未连接远程 Worker，且不支持本地回退执行 ${job.kind}`,
+      durationMs: Date.now() - started,
+    };
+  }
+
+  private async handleRawMessage(socket: WebSocket, raw: unknown): Promise<void> {
+    const text =
+      typeof raw === 'string'
+        ? raw
+        : Buffer.isBuffer(raw)
+          ? raw.toString('utf8')
+          : Array.isArray(raw)
+            ? Buffer.concat(raw).toString('utf8')
+            : String(raw ?? '');
+
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(text);
+    } catch {
+      this.sendToSocket(socket, {
+        type: 'ws:error',
+        message: 'Invalid JSON message',
+        code: 'INVALID_JSON',
+      });
+      return;
+    }
+
+    const parsed = WsClientMessageSchema.safeParse(parsedJson);
+    if (!parsed.success) {
+      this.sendToSocket(socket, {
+        type: 'ws:error',
+        message: `Invalid worker WS message: ${parsed.error.message}`,
+        code: 'INVALID_MESSAGE',
+      });
+      return;
+    }
+
+    await this.handleWorkerMessage(socket, parsed.data);
+  }
+
+  private async handleWorkerMessage(
+    socket: WebSocket,
+    msg: WsClientMessage,
+  ): Promise<void> {
+    switch (msg.type) {
+      case 'ws:worker.register': {
+        if (this.workerToken && msg.token !== this.workerToken) {
+          this.sendToSocket(socket, {
+            type: 'ws:error',
+            message: 'Worker token authentication failed',
+            code: 'UNAUTHORIZED',
+          });
+          socket.close(4001, 'Unauthorized');
+          return;
+        }
+
+        const nowIso = new Date().toISOString();
+        const device: DeviceNode = {
+          ...msg.device,
+          status: 'online',
+        };
+
+        // Close any stale socket for the same deviceId
+        const existing = this.workers.get(device.id);
+        if (existing && existing.socket !== socket) {
+          this.socketToDeviceId.delete(existing.socket);
+          try {
+            existing.socket.close(1000, 'Replaced by newer connection');
+          } catch {
+            // ignore
+          }
+        }
+
+        this.workers.set(device.id, {
+          deviceId: device.id,
+          socket,
+          device,
+          connectedAt: nowIso,
+          lastHeartbeatAt: nowIso,
+        });
+        this.socketToDeviceId.set(socket, device.id);
+
+        await this.kernel.commitEvent(
+          {
+            type: 'device.registered',
+            actor: {
+              kind: 'worker',
+              id: device.id,
+              name: device.name,
+            },
+            entityType: 'device',
+            entityId: device.id,
+            payload: { device },
+          },
+          { dispatch: false },
+        );
+        return;
+      }
+
+      case 'ws:worker.heartbeat': {
+        const entry = this.workers.get(msg.deviceId);
+        if (entry) {
+          entry.lastHeartbeatAt = new Date().toISOString();
+          entry.device = {
+            ...entry.device,
+            status: 'online',
+            cpu: msg.cpu,
+            mem: msg.mem,
+            disk: msg.disk,
+            ...(msg.latency ? { latency: msg.latency } : {}),
+          };
+        }
+
+        await this.kernel.commitEvent(
+          {
+            type: 'device.status.updated',
+            actor: {
+              kind: 'worker',
+              id: msg.deviceId,
+              name: entry?.device.name ?? msg.deviceId,
+            },
+            entityType: 'device',
+            entityId: msg.deviceId,
+            payload: {
+              status: 'online',
+              cpu: msg.cpu,
+              mem: msg.mem,
+              disk: msg.disk,
+              ...(msg.latency ? { latency: msg.latency } : {}),
+            },
+          },
+          { dispatch: false },
+        );
+        return;
+      }
+
+      case 'ws:worker.chunk': {
+        const pending = this.pendingJobs.get(msg.jobId);
+        if (pending) {
+          pending.chunks.push(msg.chunk);
+          pending.onChunk?.(msg.chunk);
+        }
+        const sessionId = msg.sessionId ?? pending?.sessionId;
+        if (sessionId) {
+          this.kernel.eventBus.emitSessionChunk(sessionId, msg.chunk);
+        }
+        return;
+      }
+
+      case 'ws:worker.result': {
+        const pending = this.pendingJobs.get(msg.result.jobId);
+        if (!pending) return;
+
+        clearTimeout(pending.timer);
+        this.pendingJobs.delete(msg.result.jobId);
+
+        // Preserve accumulated streamed chunks on `data` if worker didn't bundle them
+        let data = msg.result.data;
+        if (pending.chunks.length > 0) {
+          if (data && typeof data === 'object' && !Array.isArray(data)) {
+            const rec = data as Record<string, unknown>;
+            if (!Array.isArray(rec.chunks)) {
+              data = { ...rec, chunks: pending.chunks };
+            }
+          } else if (data === undefined) {
+            data = { chunks: pending.chunks };
+          }
+        }
+
+        pending.resolve({
+          ...msg.result,
+          data,
+        });
+        return;
+      }
+
+      case 'ws:terminal.data': {
+        this.onTerminalData?.({
+          ptyId: msg.ptyId,
+          deviceId: msg.deviceId,
+          data: msg.data,
+        });
+        return;
+      }
+
+      case 'ws:ping': {
+        this.sendToSocket(socket, {
+          type: 'ws:pong',
+          ts: new Date().toISOString(),
+        });
+        return;
+      }
+
+      default:
+        return;
+    }
+  }
+
+  private async handleDisconnect(socket: WebSocket): Promise<void> {
+    const deviceId = this.socketToDeviceId.get(socket);
+    if (!deviceId) return;
+    this.socketToDeviceId.delete(socket);
+
+    const current = this.workers.get(deviceId);
+    if (current && current.socket === socket) {
+      this.workers.delete(deviceId);
+
+      // Fail all in-flight jobs for this worker cleanly
+      for (const [jobId, pending] of this.pendingJobs) {
+        if (pending.deviceId === deviceId) {
+          clearTimeout(pending.timer);
+          this.pendingJobs.delete(jobId);
+          pending.resolve({
+            jobId,
+            deviceId,
+            ok: false,
+            error: `Worker ${deviceId} 连接已断开`,
+          });
+        }
+      }
+
+      try {
+        await this.kernel.commitEvent(
+          {
+            type: 'device.status.updated',
+            actor: WORKER_ACTOR,
+            entityType: 'device',
+            entityId: deviceId,
+            payload: { status: 'offline' },
+          },
+          { dispatch: false },
+        );
+      } catch {
+        // Ignore if kernel is already closed during shutdown
+      }
+    }
+  }
+
+  private sendToSocket(socket: WebSocket, msg: WsServerMessage): void {
+    if (socket.readyState !== 1) return;
+    try {
+      socket.send(JSON.stringify(msg));
+    } catch {
+      // Ignore transient send failures
+    }
+  }
+}

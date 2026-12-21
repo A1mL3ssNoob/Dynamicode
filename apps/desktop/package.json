@@ -1,0 +1,22 @@
+{
+  "name": "@dynamic/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Ultra-thin Tauri v2 cross-platform desktop shell for Dynamic ADE (zero business logic)",
+  "type": "module",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "dev:isolated": "tauri dev -c src-tauri/tauri.dev.conf.json",
+    "build": "tauri build",
+    "build:dev": "tauri build -c src-tauri/tauri.dev.conf.json",
+    "icon": "tauri icon src-tauri/icons/icon.svg",
+    "info": "tauri info"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.5.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.5.0"
+  }
+}

@@ -1,0 +1,215 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Release channel (stable or beta)
+        required: true
+        default: stable
+        type: choice
+        options:
+          - stable
+          - beta
+      tag:
+        description: Version tag (e.g. v0.1.0)
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Release Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/cache@v4
+        with:
+          path: .pnpm-store
+          key: ${{ runner.os }}-pnpm-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm typecheck
+      - run: pnpm check:boundaries
+      - run: pnpm test
+
+  package-services:
+    name: Package Hub & Worker (${{ matrix.target }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: darwin-arm64
+            archive: tar.gz
+          - os: windows-latest
+            target: win32-x64
+            archive: zip
+          - os: ubuntu-latest
+            target: linux-x64
+            archive: tar.gz
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/cache@v4
+        with:
+          path: .pnpm-store
+          key: ${{ runner.os }}-pnpm-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-
+
+      - name: Install and build workspace
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      - name: Stage Hub, Worker, and Web static bundle
+        shell: bash
+        run: |
+          STAGE="release-staging/dynamic-ade-${{ matrix.target }}"
+          mkdir -p "$STAGE"
+          for dir in apps/hub/dist apps/worker/dist apps/web/dist; do
+            if [ -d "$dir" ]; then
+              mkdir -p "$STAGE/$dir"
+              cp -R "$dir/." "$STAGE/$dir/"
+            fi
+          done
+          cp package.json pnpm-workspace.yaml "$STAGE/"
+
+      - name: Create platform archive and SHA-256 checksum
+        shell: bash
+        run: |
+          mkdir -p release-artifacts
+          ARCHIVE_NAME="dynamic-ade-${{ matrix.target }}.${{ matrix.archive }}"
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            (cd release-staging && 7z a "../release-artifacts/$ARCHIVE_NAME" "dynamic-ade-${{ matrix.target }}")
+          else
+            tar -czf "release-artifacts/$ARCHIVE_NAME" -C release-staging "dynamic-ade-${{ matrix.target }}"
+          fi
+          (cd release-artifacts && sha256sum "$ARCHIVE_NAME" > "${ARCHIVE_NAME}.sha256")
+
+      - name: Upload service artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: services-${{ matrix.target }}
+          path: release-artifacts/*
+
+  package-desktop:
+    name: Package Tauri v2 Desktop (${{ matrix.target }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: darwin-arm64
+            bundles: dmg,app
+          - os: windows-latest
+            target: win32-x64
+            bundles: nsis,msi
+          - os: ubuntu-latest
+            target: linux-x64
+            bundles: appimage,deb
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/cache@v4
+        with:
+          path: .pnpm-store
+          key: ${{ runner.os }}-pnpm-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-
+
+      - name: Install Linux Tauri system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+
+      - name: Install workspace & desktop CLI dependencies
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter @dynamic/web... build
+          pnpm --dir apps/desktop install --frozen-lockfile
+
+      - name: Generate platform icons from icon.svg
+        run: pnpm --dir apps/desktop run icon
+
+      - name: Build Tauri v2 desktop installers & updater artifacts
+        uses: tauri-apps/tauri-action@v0
+        env:
+          CI: "true"
+          NO_STRIP: "true"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          projectPath: apps/desktop
+          tagName: ${{ inputs.tag || github.ref_name }}
+          releaseName: "Dynamic ADE ${{ inputs.tag || github.ref_name }}"
+          releaseBody: "See attached release notes, SHA-256 checksums, and Tauri updater manifest (`latest.json`)."
+          releaseDraft: true
+          prerelease: ${{ inputs.channel == 'beta' }}
+          args: -c src-tauri/tauri.release.conf.json --bundles ${{ matrix.bundles }}
+
+  publish-release:
+    name: Attach Service Archives & Checksums
+    needs: [package-services, package-desktop]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all service artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: services-*
+          merge-multiple: true
+          path: dist-release
+
+      - name: Combine SHA256SUMS.txt
+        run: |
+          cat dist-release/*.sha256 > dist-release/SHA256SUMS.txt
+          cat dist-release/SHA256SUMS.txt
+
+      - name: Upload service archives to draft GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh release upload "$RELEASE_TAG" dist-release/* --clobber

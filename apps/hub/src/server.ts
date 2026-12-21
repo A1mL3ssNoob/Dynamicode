@@ -1,0 +1,809 @@
+import fs from 'node:fs';
+import http, { type IncomingMessage, type ServerResponse } from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { WebSocketServer, type WebSocket } from 'ws';
+import {
+  createIntegrationsGateway,
+  type DefaultIntegrationsGateway,
+} from '@dynamic/integrations';
+import {
+  EventStore,
+  KernelHost,
+  resolveKernelConfig,
+  type KernelConfig,
+  type KernelConfigOverrides,
+} from '@dynamic/kernel';
+import {
+  detectAllClis,
+  ModelGatewayRegistry,
+  type CliDetectionResult,
+} from '@dynamic/model-gateway';
+import {
+  WsClientMessageSchema,
+  type WsServerMessage,
+} from '@dynamic/protocol';
+import {
+  createRouterBotV1Engine,
+  type RouterBotV1Engine,
+  type ScheduleExecutor,
+} from '@dynamic/router-bot-v1';
+import { CommandHandler } from './command-handler.js';
+import { WorkerHub, type ConnectedWorkerInfo } from './worker-hub.js';
+
+export const HUB_VERSION = '0.1.0';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const DEFAULT_STATIC_DIR = path.resolve(__dirname, '../../web/dist');
+
+const MAX_BODY_BYTES = 4 * 1024 * 1024;
+
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.txt': 'text/plain; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+};
+
+export interface HubServerOptions {
+  /** Override host bind address (defaults to `'127.0.0.1'`) */
+  host?: string;
+  /** Override HTTP/WS listen port (use `0` for ephemeral OS-assigned port in tests) */
+  port?: number;
+  /** Kernel configuration overrides (`channel`, `homeDir`, `port`, `seedMode`, `dbPath`) */
+  config?: KernelConfigOverrides;
+  /** Optional environment variable map */
+  env?: Record<string, string | undefined>;
+  /** Optional pre-configured KernelHost (e.g. `:memory:` EventStore for tests) */
+  kernel?: KernelHost;
+  /** Optional `:memory:` shortcut for tests (creates an in-memory EventStore) */
+  inMemory?: boolean;
+  /** Optional pre-configured ModelGatewayRegistry */
+  gatewayRegistry?: ModelGatewayRegistry;
+  /** Optional shared Worker authentication token (defaults to `env.DYNAMIC_WORKER_TOKEN`) */
+  workerToken?: string;
+  /** Static SPA build directory (defaults to `apps/web/dist`) */
+  staticDir?: string;
+  /** Schedule background tick interval in ms (defaults to `60_000`; `0` disables) */
+  scheduleTickIntervalMs?: number;
+  /** Optional custom schedule executor */
+  scheduleExecutor?: ScheduleExecutor;
+  /** Whether to auto-dispatch `cli.turn` jobs from RouterBot on chat messages (defaults to `false` unless explicitly enabled or sandbox/worker is ready) */
+  autoDispatchJobs?: boolean;
+  /** Optional pre-detected CLI list override (speeds up unit tests) */
+  detectedClisOverride?: CliDetectionResult[];
+}
+
+export interface HubServerInstance {
+  readonly httpServer: http.Server;
+  readonly kernel: KernelHost;
+  readonly config: KernelConfig;
+  readonly workerHub: WorkerHub;
+  readonly commandHandler: CommandHandler;
+  readonly gatewayRegistry: ModelGatewayRegistry;
+  readonly integrationsGateway: DefaultIntegrationsGateway;
+  readonly routerBot: RouterBotV1Engine;
+  readonly host: string;
+  readonly port: number;
+  readonly url: string;
+  readonly wsUrl: string;
+  readonly workerWsUrl: string;
+  getDetectedClis(forceRefresh?: boolean): Promise<CliDetectionResult[]>;
+  getConnectedWorkers(): ConnectedWorkerInfo[];
+  broadcastToWeb(message: WsServerMessage): void;
+  close(): Promise<void>;
+}
+
+function isSandboxEnabled(settings: unknown): boolean {
+  if (!settings || typeof settings !== 'object') return false;
+  const sb = (settings as { sandbox?: { enabled?: unknown } }).sandbox;
+  return sb?.enabled === true;
+}
+
+function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(payload),
+    'Cache-Control': 'no-store',
+  });
+  res.end(payload);
+}
+
+function applyCors(req: IncomingMessage, res: ServerResponse): void {
+  const origin = req.headers.origin;
+  res.setHeader('Access-Control-Allow-Origin', origin || '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  res.setHeader('Vary', 'Origin');
+}
+
+function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+
+    req.on('data', (chunk: Buffer | string) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > MAX_BODY_BYTES) {
+        reject(new Error('Request body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(buf);
+    });
+
+    req.on('end', () => {
+      if (chunks.length === 0) {
+        resolve({});
+        return;
+      }
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) {
+        resolve({});
+        return;
+      }
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          resolve(parsed as Record<string, unknown>);
+        } else {
+          reject(new Error('JSON body must be an object'));
+        }
+      } catch {
+        reject(new Error('Invalid JSON request body'));
+      }
+    });
+
+    req.on('error', (err) => {
+      reject(err);
+    });
+  });
+}
+
+function resolveSafeStaticFile(staticDir: string, pathname: string): string | null {
+  const decoded = decodeURIComponent(pathname);
+  const rel = decoded.replace(/^\/+/, '');
+  const resolvedRoot = path.resolve(staticDir);
+  const candidate = path.resolve(resolvedRoot, rel || 'index.html');
+  if (candidate !== resolvedRoot && !candidate.startsWith(resolvedRoot + path.sep)) {
+    return null;
+  }
+  return candidate;
+}
+
+function serveStaticFile(res: ServerResponse, filePath: string, isImmutableAsset: boolean): void {
+  const ext = path.extname(filePath).toLowerCase();
+  const contentType = MIME_TYPES[ext] ?? 'application/octet-stream';
+  const cacheControl = isImmutableAsset
+    ? 'public, max-age=31536000, immutable'
+    : ext === '.html'
+      ? 'no-cache'
+      : 'public, max-age=300';
+
+  fs.readFile(filePath, (err, data) => {
+    if (err) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Not Found');
+      return;
+    }
+    res.writeHead(200, {
+      'Content-Type': contentType,
+      'Content-Length': data.length,
+      'Cache-Control': cacheControl,
+    });
+    res.end(data);
+  });
+}
+
+/**
+ * Creates and starts the Dynamic ADE Hub Control Plane server (HTTP REST + `/ws` + `/ws/worker` + SPA).
+ */
+export async function createHubServer(
+  options: HubServerOptions = {},
+): Promise<HubServerInstance> {
+  const env = options.env ?? process.env;
+  const host = options.host ?? '127.0.0.1';
+  const resolvedConfig = resolveKernelConfig(
+    {
+      ...(options.config ?? {}),
+      ...(options.port !== undefined && options.port > 0 ? { port: options.port } : {}),
+    },
+    env,
+  );
+  const listenPort = options.port !== undefined ? options.port : resolvedConfig.port;
+
+  let ownsKernel = false;
+  let ownedStore: EventStore | null = null;
+  let kernel: KernelHost;
+
+  if (options.kernel) {
+    kernel = options.kernel;
+  } else if (options.inMemory) {
+    ownedStore = new EventStore({ dbPath: ':memory:' });
+    kernel = new KernelHost({
+      config: options.config,
+      env,
+      eventStore: ownedStore,
+    });
+    ownsKernel = true;
+  } else {
+    kernel = new KernelHost({
+      config: options.config,
+      env,
+    });
+    ownsKernel = true;
+  }
+
+  const initialSnapshot = kernel.getSnapshot();
+
+  const gatewayRegistry =
+    options.gatewayRegistry ??
+    new ModelGatewayRegistry({
+      sandboxMode: isSandboxEnabled(initialSnapshot.settings),
+      prices: initialSnapshot.modelPrices,
+    });
+
+  const integrationsGateway: DefaultIntegrationsGateway = createIntegrationsGateway({
+    settings: initialSnapshot.settings,
+    integrations: initialSnapshot.integrations,
+    releaseState: initialSnapshot.release,
+  });
+  kernel.setIntegrationsGateway(integrationsGateway);
+
+  const webClients = new Set<WebSocket>();
+
+  const broadcastToWeb = (message: WsServerMessage): void => {
+    if (webClients.size === 0) return;
+    const encoded = JSON.stringify(message);
+    for (const client of webClients) {
+      if (client.readyState === 1) {
+        try {
+          client.send(encoded);
+        } catch {
+          // ignore broken socket
+        }
+      }
+    }
+  };
+
+  const workerToken = options.workerToken ?? env.DYNAMIC_WORKER_TOKEN;
+  const workerHub = new WorkerHub({
+    kernel,
+    gatewayRegistry,
+    workerToken,
+    onTerminalData: (ev) => {
+      broadcastToWeb({
+        type: 'ws:terminal.data',
+        ptyId: ev.ptyId,
+        deviceId: ev.deviceId,
+        data: ev.data,
+      });
+    },
+    onTerminalExit: (ev) => {
+      broadcastToWeb({
+        type: 'ws:terminal.exit',
+        ptyId: ev.ptyId,
+        deviceId: ev.deviceId,
+        exitCode: ev.exitCode,
+      });
+    },
+  });
+
+  kernel.setJobDispatcher((deviceId, job) => workerHub.dispatchJob(deviceId, job));
+
+  const routerBot: RouterBotV1Engine = createRouterBotV1Engine({
+    gatewayRegistry,
+    autoDispatchJobs: options.autoDispatchJobs ?? true,
+  });
+  kernel.registerOrchestrator(routerBot, { activate: true });
+
+  const commandHandler = new CommandHandler({
+    kernel,
+    workerHub,
+    gatewayRegistry,
+    integrationsGateway,
+    routerBot,
+  });
+
+  // Subscribe Kernel EventBus -> Web `/ws` realtime broadcast
+  const unsubEvent = kernel.eventBus.onEvent((event) => {
+    broadcastToWeb({ type: 'ws:event', event });
+  });
+  const unsubSnapshot = kernel.eventBus.onSnapshot((snapshot) => {
+    broadcastToWeb({ type: 'ws:snapshot', snapshot });
+  });
+  const unsubChunk = kernel.eventBus.onSessionChunk(({ sessionId, chunk }) => {
+    broadcastToWeb({ type: 'ws:session.chunk', sessionId, chunk });
+  });
+  const unsubUi = kernel.eventBus.onUiEmission((emission) => {
+    if (emission.kind === 'snapshot.refresh') {
+      broadcastToWeb({ type: 'ws:snapshot', snapshot: kernel.getSnapshot() });
+    }
+  });
+
+  // Cached CLI detection
+  let cachedClis: CliDetectionResult[] | null = options.detectedClisOverride ?? null;
+  let cachedClisAt = options.detectedClisOverride ? Date.now() : 0;
+
+  const getDetectedClis = async (forceRefresh = false): Promise<CliDetectionResult[]> => {
+    if (options.detectedClisOverride && !forceRefresh) {
+      return options.detectedClisOverride;
+    }
+    const stale = Date.now() - cachedClisAt > 30_000;
+    if (!cachedClis || forceRefresh || stale) {
+      const record = await detectAllClis();
+      cachedClis = Object.values(record);
+      cachedClisAt = Date.now();
+    }
+    return cachedClis;
+  };
+
+  const staticDir = options.staticDir ?? DEFAULT_STATIC_DIR;
+  const startedAtMs = Date.now();
+
+  const handleHttpRequest = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): Promise<void> => {
+    applyCors(req, res);
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    const parsedUrl = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
+    const pathname = parsedUrl.pathname;
+    const method = (req.method || 'GET').toUpperCase();
+
+    // ---- REST API Routes ----
+    if (pathname === '/api/health' && method === 'GET') {
+      const snap = kernel.getSnapshot();
+      const headSeq = kernel.eventStore.getHeadSeq();
+      const clis = await getDetectedClis();
+      const activeOrch = kernel.getActiveOrchestrator();
+      const actualPort = getBoundPort();
+      sendJson(res, 200, {
+        ok: true,
+        status: 'ok',
+        version: HUB_VERSION,
+        channel: kernel.config.channel,
+        mode: kernel.config.seedMode,
+        port: actualPort,
+        home: kernel.config.homeDir,
+        dataDir: kernel.config.homeDir,
+        uptimeSec: Math.round((Date.now() - startedAtMs) / 1000),
+        headSeq,
+        lastEventSeq: snap.lastEventSeq,
+        activeOrchestrator: activeOrch ? `${activeOrch.id}@${activeOrch.version}` : null,
+        connectedWorkers: workerHub.listConnectedWorkers(),
+        detectedClis: clis,
+      });
+      return;
+    }
+
+    if (pathname === '/api/snapshot' && method === 'GET') {
+      const snapshot = kernel.getSnapshot();
+      const headSeq = kernel.eventStore.getHeadSeq();
+      sendJson(res, 200, { snapshot, headSeq });
+      return;
+    }
+
+    if (pathname === '/api/events' && method === 'GET') {
+      const sinceRaw = parsedUrl.searchParams.get('since');
+      const limitRaw = parsedUrl.searchParams.get('limit');
+      const since = sinceRaw ? Math.max(0, Number.parseInt(sinceRaw, 10) || 0) : 0;
+      const limit = limitRaw ? Math.max(1, Math.min(1000, Number.parseInt(limitRaw, 10) || 200)) : undefined;
+      const events = kernel.eventStore.listSince(since, limit);
+      const headSeq = kernel.eventStore.getHeadSeq();
+      sendJson(res, 200, { events, headSeq });
+      return;
+    }
+
+    if (pathname === '/api/commands' && method === 'POST') {
+      let body: Record<string, unknown>;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        sendJson(res, 400, {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Invalid request body',
+        });
+        return;
+      }
+
+      const type = typeof body.type === 'string' ? body.type : '';
+      if (!type) {
+        sendJson(res, 400, { ok: false, error: 'Missing command "type"' });
+        return;
+      }
+
+      const payload =
+        body.payload && typeof body.payload === 'object' && !Array.isArray(body.payload)
+          ? (body.payload as Record<string, unknown>)
+          : {};
+
+      const result = await commandHandler.execute({ type, payload });
+      sendJson(res, 200, result);
+      return;
+    }
+
+    if (pathname === '/api/workspace/seed' && method === 'POST') {
+      await kernel.resetWorkspace('prototype');
+      const snapshot = kernel.getSnapshot();
+      const headSeq = kernel.eventStore.getHeadSeq();
+      gatewayRegistry.setSandboxMode(isSandboxEnabled(snapshot.settings));
+      integrationsGateway.updateSettings(snapshot.settings);
+      sendJson(res, 200, { ok: true, mode: 'prototype', snapshot, headSeq });
+      return;
+    }
+
+    if (pathname === '/api/workspace/reset' && method === 'POST') {
+      let mode: 'prototype' | 'empty' = 'empty';
+      try {
+        const body = await readJsonBody(req);
+        if (body.mode === 'prototype' || body.mode === 'empty') {
+          mode = body.mode;
+        }
+      } catch {
+        // default to empty
+      }
+
+      await kernel.resetWorkspace(mode);
+      const snapshot = kernel.getSnapshot();
+      const headSeq = kernel.eventStore.getHeadSeq();
+      gatewayRegistry.setSandboxMode(isSandboxEnabled(snapshot.settings));
+      integrationsGateway.updateSettings(snapshot.settings);
+      sendJson(res, 200, { ok: true, mode, snapshot, headSeq });
+      return;
+    }
+
+    if (pathname === '/api/clis' && method === 'GET') {
+      const refresh = parsedUrl.searchParams.get('refresh') === '1';
+      const clis = await getDetectedClis(refresh);
+      sendJson(res, 200, {
+        ok: true,
+        platform: process.platform,
+        clis,
+        updatedAt: new Date(cachedClisAt || Date.now()).toISOString(),
+      });
+      return;
+    }
+
+    if (pathname === '/api/github/status' && method === 'GET') {
+      const auth = await integrationsGateway.github.checkAuthStatus();
+      const prRaw = parsedUrl.searchParams.get('pr');
+      const prNum = prRaw ? Number.parseInt(prRaw, 10) : NaN;
+      const prChecks =
+        Number.isInteger(prNum) && prNum > 0
+          ? await integrationsGateway.github.getPullRequestChecks(prNum)
+          : undefined;
+      sendJson(res, 200, {
+        ok: true,
+        auth,
+        ...(prChecks ? { prChecks } : {}),
+      });
+      return;
+    }
+
+    if (pathname.startsWith('/api/')) {
+      sendJson(res, 404, { ok: false, error: `Unknown API route: ${method} ${pathname}` });
+      return;
+    }
+
+    // ---- Static SPA Hosting (apps/web/dist) ----
+    if (method !== 'GET' && method !== 'HEAD') {
+      res.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Method Not Allowed');
+      return;
+    }
+
+    if (fs.existsSync(staticDir)) {
+      const safePath = resolveSafeStaticFile(staticDir, pathname);
+      if (safePath && fs.existsSync(safePath) && fs.statSync(safePath).isFile()) {
+        const isAsset = pathname.startsWith('/assets/');
+        serveStaticFile(res, safePath, isAsset);
+        return;
+      }
+
+      const indexFile = path.join(staticDir, 'index.html');
+      if (fs.existsSync(indexFile)) {
+        serveStaticFile(res, indexFile, false);
+        return;
+      }
+    }
+
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Dynamic ADE Hub is running. Build apps/web (`pnpm --filter @dynamic/web build`) to serve the Web UI.');
+  };
+
+  const httpServer = http.createServer((req, res) => {
+    void handleHttpRequest(req, res).catch((err) => {
+      if (!res.headersSent) {
+        sendJson(res, 500, {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Internal Server Error',
+        });
+      }
+    });
+  });
+
+  // WebSocket Servers (noServer mode routed via HTTP upgrade)
+  const webWss = new WebSocketServer({ noServer: true });
+  const workerWss = new WebSocketServer({ noServer: true });
+
+  webWss.on('connection', (socket) => {
+    webClients.add(socket);
+
+    // Send initial workspace snapshot immediately upon connect
+    try {
+      socket.send(
+        JSON.stringify({
+          type: 'ws:snapshot',
+          snapshot: kernel.getSnapshot(),
+        } satisfies WsServerMessage),
+      );
+    } catch {
+      // ignore
+    }
+
+    socket.on('message', (raw) => {
+      const text =
+        typeof raw === 'string'
+          ? raw
+          : Buffer.isBuffer(raw)
+            ? raw.toString('utf8')
+            : String(raw ?? '');
+
+      let json: unknown;
+      try {
+        json = JSON.parse(text);
+      } catch {
+        return;
+      }
+
+      if (!json || typeof json !== 'object' || !('type' in json)) return;
+      const obj = json as Record<string, unknown>;
+
+      // Handle extended terminal open/close frames for web terminal relay
+      if (obj.type === 'ws:terminal.open') {
+        const deviceId = typeof obj.deviceId === 'string' ? obj.deviceId : 'auto';
+        const ptyId = typeof obj.ptyId === 'string' ? obj.ptyId : 'pty-default';
+        void workerHub.openTerminal(deviceId, ptyId, {
+          cwd: typeof obj.cwd === 'string' ? obj.cwd : undefined,
+          cols: typeof obj.cols === 'number' ? obj.cols : undefined,
+          rows: typeof obj.rows === 'number' ? obj.rows : undefined,
+        });
+        return;
+      }
+      if (obj.type === 'ws:terminal.close') {
+        const deviceId = typeof obj.deviceId === 'string' ? obj.deviceId : 'auto';
+        const ptyId = typeof obj.ptyId === 'string' ? obj.ptyId : 'pty-default';
+        workerHub.closeTerminal(deviceId, ptyId);
+        return;
+      }
+
+      const parsed = WsClientMessageSchema.safeParse(json);
+      if (!parsed.success) return;
+      const msg = parsed.data;
+
+      if (msg.type === 'ws:ping') {
+        if (socket.readyState === 1) {
+          socket.send(
+            JSON.stringify({
+              type: 'ws:pong',
+              ts: new Date().toISOString(),
+            } satisfies WsServerMessage),
+          );
+        }
+        return;
+      }
+
+      if (msg.type === 'ws:subscribe') {
+        if (typeof msg.sinceSeq === 'number' && msg.sinceSeq > 0) {
+          const missed = kernel.eventStore.listSince(msg.sinceSeq);
+          for (const ev of missed) {
+            if (socket.readyState === 1) {
+              socket.send(JSON.stringify({ type: 'ws:event', event: ev } satisfies WsServerMessage));
+            }
+          }
+        }
+        return;
+      }
+
+      if (msg.type === 'ws:terminal.data') {
+        workerHub.sendTerminalInput(msg.deviceId, msg.ptyId, msg.data);
+        return;
+      }
+
+      if (msg.type === 'ws:terminal.resize') {
+        void workerHub.resizeTerminal(msg.deviceId, msg.ptyId, msg.cols, msg.rows);
+      }
+    });
+
+    socket.on('close', () => {
+      webClients.delete(socket);
+    });
+
+    socket.on('error', () => {
+      webClients.delete(socket);
+    });
+  });
+
+  workerWss.on('connection', (socket) => {
+    workerHub.handleConnection(socket);
+  });
+
+  httpServer.on('upgrade', (req, socket, head) => {
+    const parsedUrl = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
+    if (parsedUrl.pathname === '/ws') {
+      webWss.handleUpgrade(req, socket, head, (ws) => {
+        webWss.emit('connection', ws, req);
+      });
+      return;
+    }
+    if (parsedUrl.pathname === '/ws/worker') {
+      workerWss.handleUpgrade(req, socket, head, (ws) => {
+        workerWss.emit('connection', ws, req);
+      });
+      return;
+    }
+    socket.destroy();
+  });
+
+  // Start HTTP Server
+  await new Promise<void>((resolve, reject) => {
+    const onError = (err: Error) => {
+      httpServer.off('listening', onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      httpServer.off('error', onError);
+      resolve();
+    };
+    httpServer.once('error', onError);
+    httpServer.once('listening', onListening);
+    httpServer.listen(listenPort, host);
+  });
+
+  const getBoundPort = (): number => {
+    const addr = httpServer.address();
+    if (addr && typeof addr === 'object') {
+      return addr.port;
+    }
+    return listenPort;
+  };
+
+  // Background Schedule Ticker
+  const scheduleIntervalMs = options.scheduleTickIntervalMs ?? 60_000;
+  const scheduleExecutor: ScheduleExecutor =
+    options.scheduleExecutor ??
+    ((schedule) => ({
+      status: 'ok',
+      summary: `按计划执行完成：${schedule.name}`,
+      hasFinding: false,
+      changed: false,
+      goalAchieved: false,
+      requiresAction: false,
+    }));
+
+  let scheduleTimer: ReturnType<typeof setInterval> | null = null;
+  let scheduleTickRunning = false;
+  if (scheduleIntervalMs > 0) {
+    scheduleTimer = setInterval(() => {
+      if (scheduleTickRunning) return;
+      scheduleTickRunning = true;
+      void routerBot
+        .runScheduleTick(kernel.getKernelContext(), new Date(), scheduleExecutor)
+        .catch(() => {
+          // Keep background ticker resilient
+        })
+        .finally(() => {
+          scheduleTickRunning = false;
+        });
+    }, scheduleIntervalMs);
+    scheduleTimer.unref?.();
+  }
+
+  let closed = false;
+  const close = async (): Promise<void> => {
+    if (closed) return;
+    closed = true;
+
+    if (scheduleTimer) {
+      clearInterval(scheduleTimer);
+      scheduleTimer = null;
+    }
+
+    unsubEvent();
+    unsubSnapshot();
+    unsubChunk();
+    unsubUi();
+
+    for (const client of webClients) {
+      try {
+        client.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    webClients.clear();
+
+    workerHub.close();
+
+    for (const client of webWss.clients) {
+      try {
+        client.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    for (const client of workerWss.clients) {
+      try {
+        client.terminate();
+      } catch {
+        // ignore
+      }
+    }
+
+    await Promise.all([
+      new Promise<void>((resolve) => webWss.close(() => resolve())),
+      new Promise<void>((resolve) => workerWss.close(() => resolve())),
+    ]);
+
+    await new Promise<void>((resolve) => {
+      httpServer.close(() => resolve());
+      httpServer.closeAllConnections?.();
+    });
+
+    await integrationsGateway.mcp.disconnectAll();
+
+    if (ownsKernel) {
+      kernel.close();
+    }
+    if (ownedStore) {
+      ownedStore.close();
+    }
+  };
+
+  const boundPort = getBoundPort();
+  const baseHttpUrl = `http://${host}:${boundPort}`;
+  const baseWsUrl = `ws://${host}:${boundPort}`;
+
+  return {
+    httpServer,
+    kernel,
+    config: kernel.config,
+    workerHub,
+    commandHandler,
+    gatewayRegistry,
+    integrationsGateway,
+    routerBot,
+    host,
+    port: boundPort,
+    url: baseHttpUrl,
+    wsUrl: `${baseWsUrl}/ws`,
+    workerWsUrl: `${baseWsUrl}/ws/worker`,
+    getDetectedClis,
+    getConnectedWorkers: () => workerHub.listConnectedWorkers(),
+    broadcastToWeb,
+    close,
+  };
+}

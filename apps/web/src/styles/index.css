@@ -1,0 +1,167 @@
+@import "./tokens.css";
+@import "./views.css";
+
+/* ---------- connection indicator (subtle dot on rail, never blocks controls) ---------- */
+.conn-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin-bottom: 4px;
+  flex: none;
+  background: var(--ok);
+  transition: background 0.2s;
+}
+.conn-dot.connecting,
+.conn-dot.reconnecting {
+  background: var(--warn);
+  animation: pulse 1.6s ease-in-out infinite;
+}
+.conn-dot.offline {
+  background: var(--danger);
+}
+
+/* ---------- mobile drawer trigger (hidden on desktop) ---------- */
+.mobile-list-btn {
+  display: none;
+}
+.mobile-scrim {
+  display: none;
+}
+
+/* ---------- responsive PWA adaptation (preserves desktop pixel-perfection > 834px) ---------- */
+@media (max-width: 1120px) {
+  :root {
+    --list-w: 256px;
+    --right-w: 320px;
+  }
+}
+
+@media (max-width: 834px) {
+  .app {
+    flex-direction: column-reverse;
+    height: 100dvh;
+    width: 100vw;
+  }
+
+  /* Bottom navigation rail for mobile PWA */
+  .rail {
+    width: 100%;
+    height: calc(56px + env(safe-area-inset-bottom, 0px));
+    padding: 6px 10px calc(6px + env(safe-area-inset-bottom, 0px));
+    flex-direction: row;
+    justify-content: space-around;
+    border-right: 0;
+    border-top: 0.5px solid var(--border);
+    z-index: 30;
+  }
+  .rail .logo,
+  .rail .rail-spacer,
+  .rail .conn-dot {
+    display: none;
+  }
+  .rail .me {
+    margin-top: 0;
+  }
+
+  /* Slide-over drawer for context list on mobile */
+  .list {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: calc(56px + env(safe-area-inset-bottom, 0px));
+    width: min(300px, 84vw);
+    z-index: 45;
+    transform: translateX(-104%);
+    transition: transform 0.2s ease-out;
+    box-shadow: var(--shadow-modal);
+  }
+  .list.mobile-open {
+    transform: translateX(0);
+  }
+
+  /* Slide-over sheet for right panel on mobile */
+  .right {
+    position: fixed;
+    top: 8px;
+    right: 8px;
+    bottom: calc(64px + env(safe-area-inset-bottom, 0px));
+    width: min(360px, calc(100vw - 16px));
+    margin: 0;
+    z-index: 42;
+    box-shadow: var(--shadow-modal);
+  }
+
+  .mobile-list-btn {
+    display: inline-grid;
+  }
+  .mobile-scrim {
+    display: block;
+    position: fixed;
+    inset: 0;
+    bottom: calc(56px + env(safe-area-inset-bottom, 0px));
+    background: var(--scrim);
+    z-index: 40;
+  }
+
+  .main {
+    min-height: 0;
+  }
+  .main-head {
+    padding: 0 10px 0 12px;
+  }
+  .thread {
+    padding: 8px 14px 20px;
+  }
+  .composer-wrap {
+    padding: 0 12px 12px;
+  }
+  .page {
+    padding: 8px 16px 32px;
+  }
+  .grid.c3,
+  .grid.c4,
+  .grid.c5 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .req-detail {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .issue-page {
+    flex-direction: column;
+  }
+  .issue-side {
+    width: 100%;
+    border-left: 0;
+    border-top: 0.5px solid var(--border);
+  }
+  .mp {
+    flex-direction: column;
+  }
+  .mp-v {
+    width: 100%;
+    flex-direction: row;
+    overflow-x: auto;
+    border-right: 0;
+    border-bottom: 0.5px solid var(--border-strong);
+    padding-right: 0;
+    padding-bottom: 6px;
+  }
+  .mp-m {
+    width: 100%;
+  }
+}
+
+@media (max-width: 640px) {
+  .grid.c2,
+  .grid.c3,
+  .grid.c4,
+  .grid.c5 {
+    grid-template-columns: 1fr;
+  }
+  .swatches {
+    grid-template-columns: repeat(3, 1fr);
+  }
+  .th-strip {
+    width: calc(100% - 24px);
+  }
+}
