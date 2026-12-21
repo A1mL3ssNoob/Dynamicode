@@ -9,6 +9,7 @@ import {
   StatusBadge,
   ToggleSwitch,
 } from '../../components/Primitives';
+import { getHubBaseUrl, isTauriRuntime } from '../../api/client';
 import { useApp } from '../../store/AppContext';
 
 export interface DevicesViewProps {
@@ -35,6 +36,8 @@ export const DevicesView: React.FC<DevicesViewProps> = ({ snapshot, deviceId }) 
     getModelName,
     setMobileListOpen,
     mobileListOpen,
+    desktopConfig,
+    connectionStatus,
   } = useApp();
 
   const [wakingId, setWakingId] = useState<string | null>(null);
@@ -143,6 +146,75 @@ export const DevicesView: React.FC<DevicesViewProps> = ({ snapshot, deviceId }) 
     if (res.ok && !res.toast) {
       showToast(`${dev.name} 已接入`);
     }
+  };
+
+  const renderRuntimeModeSection = () => {
+    const hubUrl = desktopConfig?.hubUrl || getHubBaseUrl();
+    const isRemote = desktopConfig
+      ? desktopConfig.mode === 'remote'
+      : Boolean(hubUrl && !/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(hubUrl));
+    const allowRemote = Boolean(desktopConfig?.allowRemote);
+    const inTauri = isTauriRuntime();
+    const statusKind =
+      connectionStatus === 'connected'
+        ? 'online'
+        : connectionStatus === 'offline'
+          ? 'offline'
+          : 'run';
+    const statusText =
+      connectionStatus === 'connected'
+        ? '引擎运行中'
+        : connectionStatus === 'offline'
+          ? '未连接'
+          : '连接中';
+
+    const desc = isRemote
+      ? `主节点：${desktopConfig?.remoteHubUrl || hubUrl || '远程 Hub'}${
+          desktopConfig?.connectWorkerInRemote ? ' · 本机同时作为执行节点加入协同' : ''
+        }`
+      : allowRemote
+        ? `本机内置 Hub 与执行节点已就绪，并允许其他设备接入协同（端口 ${desktopConfig?.port ?? 5173}）。`
+        : '单机即可完整使用全部功能，无需手动配置组网；需要在多台电脑间协同时随时可一键切换。';
+
+    return (
+      <div className="section">
+        <div className="section-head">
+          <span className="section-title">运行模式与多机协同</span>
+          <StatusBadge status={statusKind} label={statusText} />
+        </div>
+        <div className="rows">
+          <div className="r" style={{ paddingTop: 12, paddingBottom: 12 }}>
+            <div className="col grow" style={{ gap: 6 }}>
+              <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                <span
+                  className={`tag ${isRemote ? 'blue' : 'add'}`}
+                  style={{ fontWeight: 600 }}
+                >
+                  {isRemote ? '多机协同 · 已连接主节点' : '本机独立运行（默认 · 完全体）'}
+                </span>
+                {!isRemote && allowRemote && (
+                  <span className="tag mod">允许其他设备接入</span>
+                )}
+                {inTauri && desktopConfig?.daemonManaged && (
+                  <span className="tag">内置引擎托管</span>
+                )}
+              </div>
+              <span className="muted" style={{ fontSize: 13, lineHeight: 1.5 }}>
+                {desc}
+              </span>
+            </div>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => openModal('hubConfig')}
+            >
+              <Icon name="wifi" size="sm" />
+              切换运行模式 / 组网设置
+            </button>
+          </div>
+        </div>
+      </div>
+    );
   };
 
   const renderRoutingRulesSection = () => (
@@ -254,6 +326,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({ snapshot, deviceId }) 
         />
         <div className="main-body scroll">
           <div className="page narrow">
+            {renderRuntimeModeSection()}
             <div className="empty">
               <div className="serif">还没有接入 Worker 设备</div>
               <p>在本机或远程开发机上运行接入命令，即可将它注册为执行 Worker。</p>
@@ -342,7 +415,8 @@ export const DevicesView: React.FC<DevicesViewProps> = ({ snapshot, deviceId }) 
       <div className="main-body scroll">
         {active.status === 'offline' ? (
           <div className="page narrow">
-            <div className="empty" style={{ paddingTop: 44, paddingBottom: 24 }}>
+            {renderRuntimeModeSection()}
+            <div className="empty" style={{ paddingTop: 28, paddingBottom: 24 }}>
               <div className="serif" style={{ fontSize: 24 }}>
                 {active.name} 还没有接入
               </div>
@@ -385,6 +459,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({ snapshot, deviceId }) 
           </div>
         ) : (
           <div className="page">
+            {renderRuntimeModeSection()}
             {active.status === 'sleep' && (
               <div className="card row" style={{ padding: '12px 16px', marginTop: 8 }}>
                 <span className="muted">

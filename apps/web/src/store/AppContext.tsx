@@ -10,8 +10,14 @@ import React, {
 import { createEmptySeedState } from '@dynamic/protocol';
 import {
   apiClient,
+  fetchDesktopRuntimeConfig,
+  getDesktopRuntimeConfig,
   HubRealtimeClient,
   initApiBase,
+  isTauriRuntime,
+  restartDesktopDaemon as invokeRestartDesktopDaemon,
+  setDesktopMode as invokeSetDesktopMode,
+  subscribeDesktopConfigChange,
   subscribeHubUrlChange,
   type WsEnvelope,
 } from '../api/client';
@@ -20,6 +26,8 @@ import type {
   BoardViewMode,
   CommandResult,
   ConnectionStatus,
+  DesktopModePatch,
+  DesktopRuntimeConfig,
   ModalState,
   ModelDescriptor,
   PopoverAnchor,
@@ -98,6 +106,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('connecting');
+  const [desktopConfig, setDesktopConfig] = useState<DesktopRuntimeConfig | null>(() =>
+    getDesktopRuntimeConfig(),
+  );
 
   // Routing & in-app history stack (matches Prototype NAV stack + Alt+Left/Right + mouse side buttons)
   const [route, setRoute] = useState<RouteState>(() => parseHashRoute(window.location.hash || '#/chat'));
@@ -269,40 +280,112 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return () => window.removeEventListener('hashchange', onHashChange);
   }, [syncNavFlags]);
 
-  // Data fetching & WebSocket sync
+  // Data fetching & WebSocket sync (with smooth sidecar warmup retries on boot)
   const offlineFallbackNotifiedRef = useRef<boolean>(false);
 
-  const refreshSnapshot = useCallback(async () => {
-    try {
+  const sleep = (ms: number) => new Promise<void>((resolve) => window.setTimeout(resolve, ms));
+
+  const fetchSnapshotWithWarmup = useCallback(
+    async (maxAttempts: number, delayMs: number, shouldStop?: () => boolean): Promise<boolean> => {
       await initApiBase();
-      const data = await apiClient.fetchSnapshot();
-      setSnapshot(data);
-      setError(null);
-      offlineFallbackNotifiedRef.current = false;
-    } catch (err) {
-      const message = err instanceof Error ? err.message : '无法连接到 Hub';
-      setError(message);
+      let lastError = '无法连接到 Dynamicode 引擎';
+
+      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        if (shouldStop?.()) return false;
+        try {
+          const data = await apiClient.fetchSnapshot();
+          if (shouldStop?.()) return false;
+          setSnapshot(data);
+          setError(null);
+          offlineFallbackNotifiedRef.current = false;
+          setLoading(false);
+          return true;
+        } catch (err) {
+          lastError = err instanceof Error ? err.message : '无法连接到 Dynamicode 引擎';
+          if (attempt < maxAttempts) {
+            await sleep(delayMs);
+          }
+        }
+      }
+
+      if (shouldStop?.()) return false;
+      setError(lastError);
       setConnectionStatus('offline');
-      // Fall back immediately to a clean empty workspace when Hub isn't running yet
+      // Fall back immediately to a clean empty workspace when Hub isn't reachable
       // so the desktop/web app is immediately interactive instead of an error screen.
       setSnapshot((prev) => prev ?? createEmptySeedState());
+      setLoading(false);
       if (!offlineFallbackNotifiedRef.current) {
         offlineFallbackNotifiedRef.current = true;
-        showToast('未检测到本地 Hub，已进入本地空白工作区（运行 pnpm start 自动同步）');
+        const cfg = getDesktopRuntimeConfig();
+        if (isTauriRuntime()) {
+          showToast(
+            cfg?.mode === 'remote'
+              ? '暂未连接到远程主节点，可点左下角状态点检查地址或切回本机运行'
+              : '正在等待本地引擎就绪，可点左下角状态点查看或重启引擎',
+          );
+        } else {
+          showToast('未检测到本地 Hub，已进入本地空白工作区（运行 pnpm start 自动同步）');
+        }
       }
-    } finally {
-      setLoading(false);
+      return false;
+    },
+    [showToast],
+  );
+
+  const refreshSnapshot = useCallback(async () => {
+    await fetchSnapshotWithWarmup(1, 0);
+  }, [fetchSnapshotWithWarmup]);
+
+  const refreshDesktopConfig = useCallback(async () => {
+    const cfg = await fetchDesktopRuntimeConfig();
+    if (cfg) setDesktopConfig(cfg);
+    return cfg;
+  }, []);
+
+  const updateDesktopMode = useCallback(
+    async (patch: DesktopModePatch) => {
+      try {
+        const cfg = await invokeSetDesktopMode(patch);
+        if (cfg) setDesktopConfig(cfg);
+        return cfg;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '切换运行模式失败');
+        return null;
+      }
+    },
+    [showToast],
+  );
+
+  const restartDesktopDaemon = useCallback(async () => {
+    try {
+      const cfg = await invokeRestartDesktopDaemon();
+      if (cfg) setDesktopConfig(cfg);
+      showToast('本地引擎已重启');
+      return cfg;
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '重启本地引擎失败');
+      return null;
     }
   }, [showToast]);
 
   useEffect(() => {
     let cancelled = false;
     let rt: HubRealtimeClient | null = null;
+    const unsubDesktop = subscribeDesktopConfigChange((cfg) => {
+      if (!cancelled) setDesktopConfig(cfg);
+    });
     let unsubHubUrl: (() => void) | null = null;
 
-    void initApiBase().then(() => {
+    void initApiBase().then(async () => {
       if (cancelled) return;
-      void refreshSnapshot();
+      setDesktopConfig(getDesktopRuntimeConfig());
+
+      // Retry smoothly during sidecar warmup (up to 8 attempts x 250ms in Tauri; 3 x 200ms in web)
+      const attempts = isTauriRuntime() ? 8 : 3;
+      const delay = isTauriRuntime() ? 250 : 200;
+      await fetchSnapshotWithWarmup(attempts, delay, () => cancelled);
+      if (cancelled) return;
 
       rt = new HubRealtimeClient({
         onStatus: setConnectionStatus,
@@ -317,7 +400,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             if ('snapshot' in env && env.snapshot) {
               setSnapshot(env.snapshot as WorkspaceSnapshot);
             } else {
-              // Pull fresh state if the event carries a delta without an embedded snapshot
               void refreshSnapshot();
             }
           } else if (env.type === 'ws:error' && 'message' in env && typeof env.message === 'string') {
@@ -328,17 +410,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       rt.connect();
 
       unsubHubUrl = subscribeHubUrlChange(() => {
+        offlineFallbackNotifiedRef.current = false;
         rt?.reconnectNow();
-        void refreshSnapshot();
+        void fetchSnapshotWithWarmup(isTauriRuntime() ? 8 : 2, 250, () => cancelled);
       });
     });
 
     return () => {
       cancelled = true;
+      unsubDesktop();
       unsubHubUrl?.();
       rt?.disconnect();
     };
-  }, [refreshSnapshot, showToast]);
+  }, [fetchSnapshotWithWarmup, refreshSnapshot, showToast]);
 
   // Actions via Hub REST API
   const dispatchAction = useCallback(
@@ -561,6 +645,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setBoardView,
       mobileListOpen,
       setMobileListOpen,
+      desktopConfig,
+      refreshDesktopConfig,
+      updateDesktopMode,
+      restartDesktopDaemon,
       vendors,
       models,
       getModelName,
@@ -606,6 +694,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       updateProtoCanvasState,
       boardView,
       mobileListOpen,
+      desktopConfig,
+      refreshDesktopConfig,
+      updateDesktopMode,
+      restartDesktopDaemon,
       vendors,
       models,
       getModelName,

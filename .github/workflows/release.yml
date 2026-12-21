@@ -160,14 +160,18 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - name: Setup Bun (for bundled sidecar binary)
+        uses: oven-sh/setup-bun@v2
+
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/desktop/src-tauri -> target
 
-      - name: Install workspace & desktop CLI dependencies
+      - name: Install workspace, build packages, and compile bundled sidecar
         run: |
           pnpm install --frozen-lockfile
-          pnpm --filter @dynamic/web... build
+          pnpm build
+          node apps/desktop/scripts/build-sidecar.mjs
           pnpm --dir apps/desktop install --frozen-lockfile
 
       - name: Generate platform icons from icon.svg

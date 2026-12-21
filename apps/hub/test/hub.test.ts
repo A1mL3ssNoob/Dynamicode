@@ -753,4 +753,307 @@ describe('@dynamic/hub integration', () => {
 
     webWs.close();
   });
+
+  it('exercises full end-to-end user flow from default empty workspace with a live connected local Worker', async () => {
+    const hub = await createHubServer({
+      port: 0,
+      inMemory: true,
+      scheduleTickIntervalMs: 0,
+      autoDispatchJobs: true,
+      detectedClisOverride: MOCK_CLIS,
+    });
+    servers.push(hub);
+
+    // Connect a live local Worker (simulating standalone desktop sidecar)
+    const localDevice: DeviceNode = {
+      id: 'worker-local-win',
+      name: 'My Desktop',
+      role: 'Worker',
+      icon: 'monitor',
+      os: 'windows',
+      osVersion: 'Windows 11',
+      arch: 'x64',
+      status: 'online',
+      cpu: 12,
+      mem: [8, 32],
+      disk: [120, 512],
+      uptime: '1h',
+      latency: '2ms',
+      capabilities: ['Git', 'Node.js'],
+      tools: ['git', 'claude'],
+      cliProviders: ['claude'],
+      repos: [],
+      tailscaleIp: '100.64.0.10',
+    };
+
+    const workerWs = new WebSocket(hub.workerWsUrl);
+    await waitForWsOpen(workerWs);
+
+    // Worker handles both cli.turn (succeeding for claude, failing gracefully for uninstalled codex) and exec.run
+    workerWs.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+      if (msg.type !== 'ws:worker.job') return;
+      const job = msg.job as {
+        id: string;
+        kind: string;
+        sessionId?: string;
+        payload: { command?: string; provider?: string; model?: string; prompt?: string };
+      };
+      if (job.kind === 'exec.run') {
+        workerWs.send(
+          JSON.stringify({
+            type: 'ws:worker.result',
+            result: {
+              jobId: job.id,
+              deviceId: localDevice.id,
+              ok: true,
+              data: {
+                stdout: `win-ok:${job.payload.command ?? ''}`,
+                stderr: '',
+                exitCode: 0,
+              },
+              durationMs: 5,
+            },
+          }),
+        );
+        return;
+      }
+      if (job.kind === 'cli.turn') {
+        if (job.payload.provider === 'codex' || job.payload.model === 'codex') {
+          workerWs.send(
+            JSON.stringify({
+              type: 'ws:worker.result',
+              result: {
+                jobId: job.id,
+                deviceId: localDevice.id,
+                ok: false,
+                error: 'CLI codex 未安装或未登录',
+                durationMs: 4,
+              },
+            }),
+          );
+          return;
+        }
+        workerWs.send(
+          JSON.stringify({
+            type: 'ws:worker.chunk',
+            jobId: job.id,
+            sessionId: job.sessionId,
+            chunk: { kind: 'text', text: `已完成处理：${job.payload.prompt ?? ''}` },
+          }),
+        );
+        workerWs.send(
+          JSON.stringify({
+            type: 'ws:worker.result',
+            result: {
+              jobId: job.id,
+              deviceId: localDevice.id,
+              ok: true,
+              data: {
+                text: `已完成处理：${job.payload.prompt ?? ''}`,
+              },
+              durationMs: 15,
+            },
+          }),
+        );
+      }
+    });
+
+    workerWs.send(JSON.stringify({ type: 'ws:worker.register', device: localDevice }));
+
+    // Wait for registration & auto-binding of defaultDevice on empty workspace
+    await new Promise<void>((resolve, reject) => {
+      const deadline = Date.now() + 3000;
+      const check = () => {
+        const snap = hub.kernel.getSnapshot();
+        if (
+          snap.devices.some((d) => d.id === localDevice.id && d.status === 'online') &&
+          snap.settings.defaultDevice === localDevice.id
+        ) {
+          resolve();
+          return;
+        }
+        if (Date.now() > deadline) {
+          reject(new Error('Timed out waiting for local worker registration'));
+          return;
+        }
+        setTimeout(check, 20);
+      };
+      check();
+    });
+
+    const cmd = async <T = Record<string, unknown>>(
+      type: string,
+      payload: Record<string, unknown> = {},
+    ) => {
+      const res = await postJson<{
+        ok: boolean;
+        snapshot: WorkspaceSnapshot;
+        data?: T;
+        toast?: string;
+        error?: string;
+      }>(hub.url, '/api/commands', { type, payload });
+      expect(res.status).toBe(200);
+      return res.data;
+    };
+
+    // 1. Chat small talk & new demand on completely empty projects: []
+    const hi = await cmd('chat.send', { channelId: 'main', text: '你好' });
+    expect(hi.ok).toBe(true);
+    expect(hi.snapshot.threads).toHaveLength(0);
+
+    const firstDemand = await cmd('chat.send', {
+      channelId: 'main',
+      text: '帮我实现一个用户登录接口并补充单元测试',
+    });
+    expect(firstDemand.ok).toBe(true);
+    expect(firstDemand.snapshot.threads).toHaveLength(1);
+    expect(firstDemand.snapshot.threads[0].device).toBe(localDevice.id);
+    expect(firstDemand.snapshot.issues).toHaveLength(1);
+
+    // 2. Project, Channel, Bot CRUD
+    const proj = await cmd<{ id: string; channelId: string }>('project.create', {
+      name: '账单系统',
+      repo: 'me/billing',
+    });
+    expect(proj.ok).toBe(true);
+    expect(proj.data?.id).toBeTruthy();
+    expect(proj.data?.channelId).toBeTruthy();
+    expect((await cmd('project.update', { id: proj.data!.id, frame: 'web' })).ok).toBe(true);
+
+    const ch = await cmd<{ id: string }>('channel.create', {
+      name: '需求讨论',
+      project: proj.data!.id,
+    });
+    expect(ch.ok).toBe(true);
+    expect((await cmd('channel.update', { id: ch.data!.id, muted: true })).ok).toBe(true);
+    expect((await cmd('bot.update', { id: ch.data!.id, name: '账单助手' })).ok).toBe(true);
+    const memAdd = await cmd('bot.memory.add', {
+      id: ch.data!.id,
+      kind: 'pref',
+      text: '默认使用 TypeScript 严格模式',
+    });
+    expect(memAdd.ok).toBe(true);
+    const memId = memAdd.snapshot.bots[ch.data!.id].memories[0].id;
+    expect((await cmd('bot.memory.remove', { id: ch.data!.id, memoryId: memId })).ok).toBe(true);
+    expect((await cmd('channel.delete', { id: ch.data!.id })).ok).toBe(true);
+
+    // 3. Issue CRUD + run
+    const iss = await cmd<{ id: string }>('issue.create', {
+      title: '支持导出 PDF 账单',
+      project: proj.data!.id,
+      pri: 2,
+    });
+    expect(iss.ok).toBe(true);
+    expect((await cmd('issue.update', { id: iss.data!.id, status: 'progress' })).ok).toBe(true);
+    expect((await cmd('issue.comment', { id: iss.data!.id, text: '先从月度账单开始' })).ok).toBe(true);
+    const issRun = await cmd<{ threadId: string; sessionId: string }>('issue.run', {
+      id: iss.data!.id,
+    });
+    expect(issRun.ok).toBe(true);
+    expect(issRun.data?.threadId).toBeTruthy();
+    expect((await cmd('issue.delete', { id: iss.data!.id })).ok).toBe(true);
+
+    // 4. Triage create -> accept & dismiss
+    const tr1 = await cmd<{ id: string }>('triage.create', { raw: '给账单系统增加发票抬头管理' });
+    expect(tr1.ok).toBe(true);
+    expect((await cmd('triage.accept', { id: tr1.data!.id, status: 'todo' })).ok).toBe(true);
+    const tr2 = await cmd<{ id: string }>('triage.create', { raw: '临时想法忽略' });
+    expect((await cmd('triage.dismiss', { id: tr2.data!.id })).ok).toBe(true);
+
+    // 5. Schedule CRUD + run
+    const sch = await cmd<{ id: string }>('schedule.create', { raw: '每天早上 9 点检查账单对账异常' });
+    expect(sch.ok).toBe(true);
+    expect(sch.snapshot.schedules[0].device).toBe(localDevice.id);
+    expect((await cmd('schedule.update', { id: sch.data!.id, on: false })).ok).toBe(true);
+    expect((await cmd('schedule.run', { id: sch.data!.id })).ok).toBe(true);
+    const schDup = await cmd<{ id: string }>('schedule.duplicate', { id: sch.data!.id });
+    expect(schDup.ok).toBe(true);
+    expect((await cmd('schedule.delete', { id: schDup.data!.id })).ok).toBe(true);
+
+    // 6. Design System & Proto Workbench
+    const ds = await cmd<{ id: string }>('design-system.create', {
+      name: '账单规范',
+      bindProject: proj.data!.id,
+    });
+    expect(ds.ok).toBe(true);
+    expect((await cmd('design-system.update', { id: ds.data!.id, ver: 'v1.1' })).ok).toBe(true);
+    const dsDup = await cmd<{ id: string }>('design-system.duplicate', { id: ds.data!.id });
+    expect((await cmd('design-system.delete', { id: dsDup.data!.id })).ok).toBe(true);
+
+    const pg = await cmd<{ id: string }>('proto.page.generate', { project: proj.data!.id });
+    expect(pg.ok).toBe(true);
+    expect(
+      (await cmd('proto.page.revise', { id: pg.data!.id, instruction: '增加筛选栏' })).ok,
+    ).toBe(true);
+    expect((await cmd('proto.page.confirm', { id: pg.data!.id })).ok).toBe(true);
+
+    // 7. Session lifecycle (including live claude turn + graceful missing codex CLI error, NO HTTP 500)
+    const s1 = await cmd<{ id: string }>('session.create', {
+      prompt: '检查数据库连接池配置',
+      model: 'sonnet',
+      project: proj.data!.id,
+    });
+    expect(s1.ok).toBe(true);
+    expect(
+      s1.snapshot.transcripts[s1.data!.id].some(
+        (it) => it.k === 'assistant' && it.text.includes('已完成处理'),
+      ),
+    ).toBe(true);
+
+    expect((await cmd('session.pause', { id: s1.data!.id })).ok).toBe(true);
+    expect((await cmd('session.resume', { id: s1.data!.id })).ok).toBe(true);
+    expect((await cmd('session.switchModel', { id: s1.data!.id, model: 'codex' })).ok).toBe(true);
+
+    // Sending to uninstalled codex CLI returns HTTP 200 with clear actionable feedback in toast & transcript
+    const missingCli = await cmd<{ ok: boolean; error?: string }>('session.send', {
+      id: s1.data!.id,
+      text: '用 codex 重构这段代码',
+    });
+    expect(missingCli.ok).toBe(true);
+    expect(missingCli.toast).toContain('CLI codex 未安装或未登录');
+    expect(
+      missingCli.snapshot.transcripts[s1.data!.id].some(
+        (it) => it.k === 'assistant' && it.text.includes('CLI codex 未安装或未登录'),
+      ),
+    ).toBe(true);
+
+    expect((await cmd('session.switchDevice', { id: s1.data!.id, device: localDevice.id })).ok).toBe(true);
+    expect((await cmd('session.stop', { id: s1.data!.id })).ok).toBe(true);
+    expect((await cmd('session.delete', { id: s1.data!.id })).ok).toBe(true);
+
+    // 8. Device rescan & exec against live connected local Worker
+    expect((await cmd('device.rescan', { id: 'local' })).ok).toBe(true);
+    const execRes = await cmd<{ stdout: string; deviceId: string }>('device.exec', {
+      deviceId: 'local',
+      command: 'git status',
+    });
+    expect(execRes.ok).toBe(true);
+    expect(execRes.data?.deviceId).toBe(localDevice.id);
+    expect(execRes.data?.stdout).toBe('win-ok:git status');
+
+    // 9. Settings, Benchmarks, Routing, Guide, Integrations
+    expect((await cmd('settings.update', { theme: 'dark' })).ok).toBe(true);
+    expect((await cmd('benchmark.refresh', {})).ok).toBe(true);
+    expect((await cmd('route.update', { id: 'backend', strategy: 'balanced' })).ok).toBe(true);
+    expect((await cmd('route.rewriteWeights', { id: 'backend' })).ok).toBe(true);
+    expect((await cmd('guide.update', { content: '自定义编排指南' })).ok).toBe(true);
+    const firstIntId = hub.kernel.getSnapshot().integrations[0]?.id;
+    if (firstIntId) {
+      expect((await cmd('integration.toggle', { id: firstIntId, on: true })).ok).toBe(true);
+    }
+    expect((await cmd('integration.add', { name: 'Linear MCP', cat: 'mcp' })).ok).toBe(true);
+
+    // Verify full persistence via /api/snapshot & /api/events
+    const finalSnap = await getJson<{ snapshot: WorkspaceSnapshot; headSeq: number }>(
+      hub.url,
+      '/api/snapshot',
+    );
+    expect(finalSnap.status).toBe(200);
+    expect(finalSnap.data.headSeq).toBeGreaterThan(25);
+    expect(finalSnap.data.snapshot.projects.some((p) => p.name === '账单系统')).toBe(true);
+    expect(finalSnap.data.snapshot.settings.theme).toBe('dark');
+
+    workerWs.close();
+  });
 });

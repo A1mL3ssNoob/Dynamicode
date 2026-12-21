@@ -137,7 +137,7 @@ export const AppShell: React.FC<AppShellProps> = ({
         />
         <PopoverMenuItem
           icon="server"
-          label="配置 Hub 地址"
+          label="运行模式与多机连接"
           onClick={() => {
             close();
             openModal('hubConfig');
@@ -176,12 +176,14 @@ export const AppShell: React.FC<AppShellProps> = ({
 
   const connLabel =
     connectionStatus === 'connected'
-      ? 'Hub 已连接'
+      ? ctx.desktopConfig?.mode === 'remote'
+        ? '已连接远程主节点'
+        : '本机引擎已连接'
       : connectionStatus === 'connecting'
-        ? '正在连接 Hub…'
+        ? '正在连接 Dynamicode 引擎…'
         : connectionStatus === 'reconnecting'
-          ? '正在重连 Hub…'
-          : 'Hub 离线';
+          ? '正在重连 Dynamicode 引擎…'
+          : 'Dynamicode 引擎离线';
 
   return (
     <>

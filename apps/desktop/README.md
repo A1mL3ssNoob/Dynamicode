@@ -2,10 +2,11 @@
 
 Ultra-thin **Tauri v2** native desktop wrapper for Dynamicode (`macOS`, `Windows`, `Linux`).
 
-By design, this shell contains **zero business logic** (<100 lines of Rust):
+By design, this shell contains **zero business logic** and bundles the standalone `dynamicode-daemon` sidecar (Hub + embedded local Worker compiled with Bun) so installing Dynamicode on a single machine works immediately out of the box:
 
-- Renders the shared React Web/PWA client (`apps/web/dist`) or navigates directly to a configured `DYNAMIC_HUB_URL` (local Hub or remote Tailscale MagicDNS URL).
-- Exposes a single read-only IPC command (`get_runtime_config`) returning `{ hubUrl, port, homeDir, channel, version }`.
+- Launches the bundled `dynamicode-daemon` sidecar automatically in **Standalone** mode (`127.0.0.1:5173`, optional LAN/Tailscale `0.0.0.0`) or connects as a **Remote** Worker node in multi-machine mesh mode (persisted in `~/.dynamic/desktop-mode.json`).
+- Renders the shared React Web/PWA client (`apps/web/dist`) or navigates directly to a configured `DYNAMIC_HUB_URL`.
+- Exposes minimal desktop IPC commands (`get_runtime_config`, `set_desktop_mode`, `restart_daemon`) and cleanly terminates the managed sidecar on app exit.
 - Provides optional system tray controls (**Open Dynamicode** / **Quit**), native OS notifications, single-instance focus, and signed auto-updates via `tauri-plugin-updater`.
 
 > **Workspace note:** `apps/desktop` is intentionally excluded from root `pnpm-workspace.yaml` so headless Node/TypeScript setups (`pnpm install`, `pnpm build`, `pnpm test`) work without requiring a Rust toolchain. Run desktop commands with `pnpm --dir apps/desktop ...`.
@@ -42,18 +43,22 @@ Install **Node.js 24**, **pnpm 12+**, and **Rust stable (`rustup`)**:
 
 ---
 
-## 2. Install & Regenerate Platform Icons
+## 2. Install, Compile Sidecar & Regenerate Platform Icons
 
-From the repository root:
+From the repository root (requires [Bun](https://bun.sh) for compiling the bundled sidecar binary):
 
 ```bash
-# 1. Install workspace dependencies (for @dynamic/protocol & @dynamic/web)
+# 1. Install workspace dependencies and build Hub/Worker/Web
 pnpm install --frozen-lockfile
+pnpm build
 
-# 2. Install Tauri v2 CLI & API dependencies inside apps/desktop
+# 2. Compile the standalone native sidecar (src-tauri/binaries/dynamicode-daemon-<triple>)
+node apps/desktop/scripts/build-sidecar.mjs
+
+# 3. Install Tauri v2 CLI & API dependencies inside apps/desktop
 pnpm --dir apps/desktop install --frozen-lockfile
 
-# 3. (Optional) Regenerate .png/.icns/.ico icons after editing src-tauri/icons/icon.svg
+# 4. (Optional) Regenerate .png/.icns/.ico icons after editing src-tauri/icons/icon.svg
 pnpm --dir apps/desktop run icon
 ```
 

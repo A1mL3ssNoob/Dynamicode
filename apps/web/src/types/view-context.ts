@@ -17,6 +17,32 @@ export type ThemeMode = 'light' | 'dark' | 'system';
 export type BoardViewMode = 'list' | 'board';
 export type ConnectionStatus = 'connecting' | 'connected' | 'reconnecting' | 'offline';
 export type RailSection = 'chat' | 'tasks' | 'sessions' | 'review' | 'proto' | 'settings';
+export type DesktopMode = 'standalone' | 'remote';
+
+export interface DesktopRuntimeConfig {
+  hubUrl: string;
+  port: number;
+  homeDir: string;
+  channel: string;
+  version: string;
+  mode: DesktopMode;
+  allowRemote: boolean;
+  remoteHubUrl: string;
+  workerToken: string;
+  connectWorkerInRemote: boolean;
+  daemonManaged: boolean;
+  daemonRunning: boolean;
+  daemonError?: string | null;
+}
+
+export interface DesktopModePatch {
+  mode?: DesktopMode;
+  port?: number;
+  allowRemote?: boolean;
+  remoteHubUrl?: string;
+  workerToken?: string;
+  connectWorkerInRemote?: boolean;
+}
 
 export type StatusKind =
   | 'run'
@@ -209,6 +235,12 @@ export interface AppContextValue {
   // Mobile PWA drawer
   mobileListOpen: boolean;
   setMobileListOpen: (open: boolean) => void;
+
+  // Desktop runtime mode & daemon management (Tauri v2)
+  desktopConfig: DesktopRuntimeConfig | null;
+  refreshDesktopConfig: () => Promise<DesktopRuntimeConfig | null>;
+  updateDesktopMode: (patch: DesktopModePatch) => Promise<DesktopRuntimeConfig | null>;
+  restartDesktopDaemon: () => Promise<DesktopRuntimeConfig | null>;
 
   // Model/vendor helpers
   vendors: VendorDescriptor[];

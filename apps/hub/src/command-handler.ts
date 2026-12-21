@@ -116,6 +116,19 @@ function slugId(prefix: string): string {
   return `${prefix}-${crypto.randomBytes(3).toString('hex')}`;
 }
 
+function resolveDefaultDeviceId(
+  snapshot: WorkspaceSnapshot,
+  requested?: string,
+): string {
+  if (requested && requested.trim()) return requested.trim();
+  if (snapshot.settings.defaultDevice && snapshot.settings.defaultDevice.trim()) {
+    return snapshot.settings.defaultDevice.trim();
+  }
+  const online = snapshot.devices.find((d) => d.status === 'online');
+  if (online) return online.id;
+  return 'local';
+}
+
 function bumpVersionString(ver: string): string {
   const match = /^v(\d+)$/i.exec(ver.trim());
   if (match) {
@@ -859,7 +872,7 @@ export class CommandHandler {
         const snapshot = this.kernel.getSnapshot();
         const prompt = asString(payload.prompt)?.trim() ?? '';
         const model = asString(payload.model) ?? snapshot.settings.mainModel;
-        const device = asString(payload.device) ?? snapshot.settings.defaultDevice ?? 'local';
+        const device = resolveDefaultDeviceId(snapshot, asString(payload.device));
         const project = asString(payload.project);
         const thread = asString(payload.thread);
         const sessionId = `S-${snapshot.counters.nextSession}`;
@@ -1556,7 +1569,7 @@ export class CommandHandler {
           time: asString(payload.time) ?? parsed?.time ?? '09:00',
           channel: asString(payload.channel) ?? 'main',
           model: asString(payload.model) ?? snapshot.settings.mainModel,
-          device: asString(payload.device) ?? snapshot.settings.defaultDevice ?? 'local',
+          device: resolveDefaultDeviceId(snapshot, asString(payload.device)),
           notify: (asString(payload.notify) as ScheduleItem['notify'] | undefined) ?? parsed?.notify ?? 'found',
           until: (asString(payload.until) as ScheduleItem['until'] | undefined) ?? parsed?.until ?? 'never',
           on: asBoolean(payload.on) ?? true,
@@ -2405,7 +2418,12 @@ export class CommandHandler {
       }
 
       case 'device.rescan': {
-        const id = asString(payload.id);
+        const snapshot = this.kernel.getSnapshot();
+        const requestedId = asString(payload.id);
+        const id =
+          requestedId && requestedId !== 'local'
+            ? requestedId
+            : resolveDefaultDeviceId(snapshot);
         if (!id) return { ok: false, error: '缺少设备 ID' };
 
         const detectedMap = await detectAllClis();

@@ -1,9 +1,55 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Manager, Url,
+    Manager, RunEvent, Url,
 };
+#[cfg(desktop)]
+use tauri_plugin_shell::{
+    process::{CommandChild, CommandEvent},
+    ShellExt,
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DesktopModeConfig {
+    pub mode: String,
+    pub port: u16,
+    pub allow_remote: bool,
+    pub remote_hub_url: String,
+    pub worker_token: String,
+    pub connect_worker_in_remote: bool,
+}
+
+impl Default for DesktopModeConfig {
+    fn default() -> Self {
+        Self {
+            mode: "standalone".into(),
+            port: 5173,
+            allow_remote: false,
+            remote_hub_url: String::new(),
+            worker_token: String::new(),
+            connect_worker_in_remote: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DesktopModePatch {
+    pub mode: Option<String>,
+    pub port: Option<u16>,
+    pub allow_remote: Option<bool>,
+    pub remote_hub_url: Option<String>,
+    pub worker_token: Option<String>,
+    pub connect_worker_in_remote: Option<bool>,
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -13,23 +59,408 @@ pub struct RuntimeConfig {
     pub home_dir: String,
     pub channel: String,
     pub version: String,
+    pub mode: String,
+    pub allow_remote: bool,
+    pub remote_hub_url: String,
+    pub worker_token: String,
+    pub connect_worker_in_remote: bool,
+    pub daemon_managed: bool,
+    pub daemon_running: bool,
+    pub daemon_error: Option<String>,
+}
+
+struct DaemonInner {
+    #[cfg(desktop)]
+    child: Option<CommandChild>,
+    mode_config: DesktopModeConfig,
+    home_dir: PathBuf,
+    channel: String,
+    managed: bool,
+    running: bool,
+    last_error: Option<String>,
+    generation: u64,
+}
+
+pub struct DaemonState {
+    inner: Mutex<DaemonInner>,
 }
 
 fn env_var(key: &str) -> Option<String> {
     std::env::var(key).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
 
-fn resolve_runtime_config() -> RuntimeConfig {
-    let port = env_var("DYNAMIC_PORT").and_then(|v| v.parse::<u16>().ok()).unwrap_or(5173);
-    let channel = env_var("DYNAMIC_CHANNEL").unwrap_or_else(|| if port == 5174 { "dev" } else { "stable" }.into());
-    let home_dir = env_var("DYNAMIC_HOME")
-        .unwrap_or_else(|| if channel == "dev" { "~/.dynamic-dev" } else { "~/.dynamic" }.into());
-    let hub_url = env_var("DYNAMIC_HUB_URL").unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
-    RuntimeConfig { hub_url, port, home_dir, channel, version: env!("CARGO_PKG_VERSION").into() }
+fn resolve_user_home() -> PathBuf {
+    env_var("HOME")
+        .or_else(|| env_var("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+fn resolve_dynamic_home(channel: &str) -> PathBuf {
+    if let Some(raw) = env_var("DYNAMIC_HOME") {
+        if raw == "~" {
+            return resolve_user_home();
+        }
+        if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+            return resolve_user_home().join(rest);
+        }
+        return PathBuf::from(raw);
+    }
+    resolve_user_home().join(if channel == "dev" { ".dynamic-dev" } else { ".dynamic" })
+}
+
+fn load_mode_config(home_dir: &Path, default_port: u16) -> DesktopModeConfig {
+    let mut fallback = DesktopModeConfig { port: default_port, ..DesktopModeConfig::default() };
+    if let Some(tok) = env_var("DYNAMIC_WORKER_TOKEN") {
+        fallback.worker_token = tok;
+    }
+    let path = home_dir.join("desktop-mode.json");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return fallback;
+    };
+    let mut parsed: DesktopModeConfig = serde_json::from_str(&raw).unwrap_or(fallback);
+    if parsed.mode != "standalone" && parsed.mode != "remote" {
+        parsed.mode = "standalone".into();
+    }
+    if parsed.port == 0 {
+        parsed.port = default_port;
+    }
+    parsed
+}
+
+fn save_mode_config(home_dir: &Path, cfg: &DesktopModeConfig) -> Result<(), String> {
+    fs::create_dir_all(home_dir).map_err(|e| format!("Failed to create home directory: {e}"))?;
+    let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
+    fs::write(home_dir.join("desktop-mode.json"), json)
+        .map_err(|e| format!("Failed to write desktop-mode.json: {e}"))
+}
+
+fn check_local_health(port: u16) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+    let req = format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 256];
+    let Ok(n) = stream.read(&mut buf) else {
+        return false;
+    };
+    let resp = String::from_utf8_lossy(&buf[..n]);
+    resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.0 200")
+}
+
+fn build_runtime_config(inner: &DaemonInner) -> RuntimeConfig {
+    let cfg = &inner.mode_config;
+    let hub_url = if let Some(explicit) = env_var("DYNAMIC_HUB_URL") {
+        explicit.trim_end_matches('/').to_string()
+    } else if cfg.mode == "remote" && !cfg.remote_hub_url.trim().is_empty() {
+        cfg.remote_hub_url.trim().trim_end_matches('/').to_string()
+    } else {
+        format!("http://127.0.0.1:{}", cfg.port)
+    };
+    RuntimeConfig {
+        hub_url,
+        port: cfg.port,
+        home_dir: inner.home_dir.to_string_lossy().to_string(),
+        channel: inner.channel.clone(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        mode: cfg.mode.clone(),
+        allow_remote: cfg.allow_remote,
+        remote_hub_url: cfg.remote_hub_url.clone(),
+        worker_token: cfg.worker_token.clone(),
+        connect_worker_in_remote: cfg.connect_worker_in_remote,
+        daemon_managed: inner.managed,
+        daemon_running: inner.running,
+        daemon_error: inner.last_error.clone(),
+    }
+}
+
+fn snapshot_runtime_config(app: &tauri::AppHandle) -> RuntimeConfig {
+    let state = app.state::<DaemonState>();
+    let (should_probe, port) = {
+        let guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.mode_config.mode == "standalone" && !guard.running, guard.mode_config.port)
+    };
+    if should_probe && check_local_health(port) {
+        let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.running = true;
+        guard.last_error = None;
+        return build_runtime_config(&guard);
+    }
+    let guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+    build_runtime_config(&guard)
+}
+
+fn stop_daemon(app: &tauri::AppHandle) {
+    let Some(state) = app.try_state::<DaemonState>() else {
+        return;
+    };
+    #[cfg(desktop)]
+    let old_child = {
+        let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.managed = false;
+        guard.running = false;
+        guard.child.take()
+    };
+    #[cfg(desktop)]
+    if let Some(child) = old_child {
+        let _ = child.kill();
+    }
+}
+
+#[cfg(desktop)]
+fn spawn_sidecar(app: &tauri::AppHandle, args: Vec<String>) -> Result<u64, String> {
+    let cmd = app
+        .shell()
+        .sidecar("dynamicode-daemon")
+        .map_err(|e| format!("Bundled dynamicode-daemon sidecar unavailable: {e}"))?;
+    let (mut rx, child) = cmd
+        .args(args)
+        .spawn()
+        .map_err(|e| format!("Failed to spawn dynamicode-daemon: {e}"))?;
+
+    let state = app.state::<DaemonState>();
+    let run_id = {
+        let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.child = Some(child);
+        guard.managed = true;
+        guard.running = true;
+        guard.last_error = None;
+        guard.generation
+    };
+
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut last_stderr: Option<String> = None;
+        while let Some(event) = rx.recv().await {
+            match event {
+                CommandEvent::Stderr(bytes) => {
+                    let msg = String::from_utf8_lossy(&bytes).trim().to_string();
+                    if !msg.is_empty() {
+                        last_stderr = Some(msg);
+                    }
+                }
+                CommandEvent::Error(err) => {
+                    if let Some(st) = app_handle.try_state::<DaemonState>() {
+                        let mut g = st.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        if g.generation == run_id {
+                            g.last_error = Some(err);
+                        }
+                    }
+                }
+                CommandEvent::Terminated(payload) => {
+                    if let Some(st) = app_handle.try_state::<DaemonState>() {
+                        let mut g = st.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        if g.generation == run_id {
+                            g.child = None;
+                            g.managed = false;
+                            g.running = false;
+                            if payload.code != Some(0) {
+                                g.last_error = last_stderr.clone().or_else(|| {
+                                    Some(format!("dynamicode-daemon exited (code={:?})", payload.code))
+                                });
+                            }
+                        }
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    Ok(run_id)
+}
+
+#[cfg(desktop)]
+fn start_daemon(app: &tauri::AppHandle, wait_ms: u64) -> Result<(), String> {
+    stop_daemon(app);
+    let (cfg, home_dir, channel) = {
+        let state = app.state::<DaemonState>();
+        let guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.mode_config.clone(), guard.home_dir.clone(), guard.channel.clone())
+    };
+
+    if cfg.mode == "standalone" {
+        if check_local_health(cfg.port) {
+            let state = app.state::<DaemonState>();
+            let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.managed = false;
+            guard.running = true;
+            guard.last_error = None;
+            return Ok(());
+        }
+        let host = if cfg.allow_remote { "0.0.0.0" } else { "127.0.0.1" };
+        let mut args = vec![
+            "--mode".into(),
+            "standalone".into(),
+            "--host".into(),
+            host.into(),
+            "--port".into(),
+            cfg.port.to_string(),
+            "--home".into(),
+            home_dir.to_string_lossy().to_string(),
+            "--channel".into(),
+            channel,
+        ];
+        if !cfg.worker_token.trim().is_empty() {
+            args.push("--token".into());
+            args.push(cfg.worker_token.trim().to_string());
+        }
+        let run_id = match spawn_sidecar(app, args) {
+            Ok(id) => id,
+            Err(err) => {
+                let state = app.state::<DaemonState>();
+                let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.running = false;
+                guard.last_error = Some(err.clone());
+                return Err(err);
+            }
+        };
+
+        let steps = (wait_ms / 100).max(1);
+        for _ in 0..steps {
+            if check_local_health(cfg.port) {
+                let state = app.state::<DaemonState>();
+                let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.generation == run_id {
+                    guard.running = true;
+                    guard.last_error = None;
+                }
+                return Ok(());
+            }
+            let exited = {
+                let state = app.state::<DaemonState>();
+                let guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.generation != run_id || !guard.running
+            };
+            if exited {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        return Ok(());
+    }
+
+    // Remote mode: optionally connect local WorkerDaemon to the remote Hub.
+    if cfg.connect_worker_in_remote && !cfg.remote_hub_url.trim().is_empty() {
+        let mut args = vec![
+            "--mode".into(),
+            "worker".into(),
+            "--hub-url".into(),
+            cfg.remote_hub_url.trim().to_string(),
+            "--home".into(),
+            home_dir.to_string_lossy().to_string(),
+            "--channel".into(),
+            channel,
+        ];
+        if !cfg.worker_token.trim().is_empty() {
+            args.push("--token".into());
+            args.push(cfg.worker_token.trim().to_string());
+        }
+        if let Err(err) = spawn_sidecar(app, args) {
+            let state = app.state::<DaemonState>();
+            let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.running = false;
+            guard.last_error = Some(err.clone());
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+fn apply_desktop_mode(app: &tauri::AppHandle, patch: DesktopModePatch) -> Result<RuntimeConfig, String> {
+    let (updated_cfg, home_dir) = {
+        let state = app.state::<DaemonState>();
+        let guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cfg = guard.mode_config.clone();
+        if let Some(mode) = patch.mode {
+            let m = mode.trim().to_string();
+            if m != "standalone" && m != "remote" {
+                return Err("mode must be 'standalone' or 'remote'".into());
+            }
+            cfg.mode = m;
+        }
+        if let Some(port) = patch.port {
+            if port < 1024 {
+                return Err("port must be between 1024 and 65535".into());
+            }
+            cfg.port = port;
+        }
+        if let Some(allow_remote) = patch.allow_remote {
+            cfg.allow_remote = allow_remote;
+        }
+        if let Some(remote_hub_url) = patch.remote_hub_url {
+            cfg.remote_hub_url = remote_hub_url.trim().trim_end_matches('/').to_string();
+        }
+        if let Some(worker_token) = patch.worker_token {
+            cfg.worker_token = worker_token.trim().to_string();
+        }
+        if let Some(connect) = patch.connect_worker_in_remote {
+            cfg.connect_worker_in_remote = connect;
+        }
+        if cfg.mode == "remote" {
+            let url = cfg.remote_hub_url.as_str();
+            if url.is_empty() || (!url.starts_with("http://") && !url.starts_with("https://")) {
+                return Err("remoteHubUrl must start with http:// or https:// in remote mode".into());
+            }
+        }
+        (cfg, guard.home_dir.clone())
+    };
+
+    save_mode_config(&home_dir, &updated_cfg)?;
+    {
+        let state = app.state::<DaemonState>();
+        let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.mode_config = updated_cfg;
+        guard.last_error = None;
+    }
+
+    #[cfg(desktop)]
+    if let Err(err) = start_daemon(app, 5000) {
+        let state = app.state::<DaemonState>();
+        let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.last_error = Some(err);
+    }
+
+    Ok(snapshot_runtime_config(app))
 }
 
 #[tauri::command]
-fn get_runtime_config() -> RuntimeConfig { resolve_runtime_config() }
+fn get_runtime_config(app: tauri::AppHandle) -> RuntimeConfig {
+    snapshot_runtime_config(&app)
+}
+
+#[tauri::command]
+async fn set_desktop_mode(app: tauri::AppHandle, patch: DesktopModePatch) -> Result<RuntimeConfig, String> {
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || apply_desktop_mode(&handle, patch))
+        .await
+        .map_err(|e| format!("Failed to update desktop mode: {e}"))?
+}
+
+#[tauri::command]
+async fn restart_daemon(app: tauri::AppHandle) -> Result<RuntimeConfig, String> {
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<RuntimeConfig, String> {
+        #[cfg(desktop)]
+        if let Err(err) = start_daemon(&handle, 5000) {
+            let state = handle.state::<DaemonState>();
+            let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.last_error = Some(err);
+        }
+        Ok(snapshot_runtime_config(&handle))
+    })
+    .await
+    .map_err(|e| format!("Failed to restart daemon: {e}"))?
+}
 
 fn focus_main(app: &tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
@@ -41,8 +472,27 @@ fn focus_main(app: &tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let config = resolve_runtime_config();
+    let default_port = env_var("DYNAMIC_PORT").and_then(|v| v.parse::<u16>().ok()).unwrap_or(5173);
+    let channel = env_var("DYNAMIC_CHANNEL").unwrap_or_else(|| if default_port == 5174 { "dev" } else { "stable" }.into());
+    let home_dir = resolve_dynamic_home(&channel);
+    let mode_config = load_mode_config(&home_dir, default_port);
+
+    let daemon_state = DaemonState {
+        inner: Mutex::new(DaemonInner {
+            #[cfg(desktop)]
+            child: None,
+            mode_config,
+            home_dir,
+            channel: channel.clone(),
+            managed: false,
+            running: false,
+            last_error: None,
+            generation: 0,
+        }),
+    };
+
     let mut builder = tauri::Builder::default()
+        .manage(daemon_state)
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_notification::init());
 
@@ -53,15 +503,30 @@ pub fn run() {
             .plugin(tauri_plugin_updater::Builder::new().build());
     }
 
-    builder
-        .invoke_handler(tauri::generate_handler![get_runtime_config])
+    let app = builder
+        .invoke_handler(tauri::generate_handler![
+            get_runtime_config,
+            set_desktop_mode,
+            restart_daemon
+        ])
         .setup(move |app| {
+            #[cfg(desktop)]
+            if env_var("DYNAMIC_NO_DAEMON").as_deref() != Some("1") {
+                let handle = app.handle().clone();
+                if let Err(err) = start_daemon(&handle, 2000) {
+                    eprintln!("[dynamicode] Sidecar startup warning: {err}");
+                }
+            }
+
             if let Some(win) = app.get_webview_window("main") {
                 if let Some(url) = env_var("DYNAMIC_HUB_URL").and_then(|raw| Url::parse(&raw).ok()) {
                     let _ = win.navigate(url);
                 }
-                if config.channel == "dev" { let _ = win.set_title("Dynamicode (Dev)"); }
+                if channel == "dev" {
+                    let _ = win.set_title("Dynamicode (Dev)");
+                }
             }
+
             #[cfg(desktop)]
             if env_var("DYNAMIC_NO_TRAY").as_deref() != Some("1") {
                 let open = MenuItem::with_id(app, "open", "Open Dynamicode", true, None::<&str>)?;
@@ -72,19 +537,37 @@ pub fn run() {
                     .show_menu_on_left_click(false)
                     .on_menu_event(|app, e| match e.id.as_ref() {
                         "open" => focus_main(app),
-                        "quit" => app.exit(0),
+                        "quit" => {
+                            stop_daemon(app);
+                            app.exit(0);
+                        }
                         _ => {}
                     })
                     .on_tray_icon_event(|tray, e| {
-                        if matches!(e, TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. }) {
+                        if matches!(
+                            e,
+                            TrayIconEvent::Click {
+                                button: MouseButton::Left,
+                                button_state: MouseButtonState::Up,
+                                ..
+                            }
+                        ) {
                             focus_main(tray.app_handle());
                         }
                     });
-                if let Some(icon) = app.default_window_icon() { tray = tray.icon(icon.clone()); }
+                if let Some(icon) = app.default_window_icon() {
+                    tray = tray.icon(icon.clone());
+                }
                 tray.build(app)?;
             }
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running Dynamicode desktop shell");
+        .build(tauri::generate_context!())
+        .expect("error while building Dynamicode desktop shell");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            stop_daemon(app_handle);
+        }
+    });
 }

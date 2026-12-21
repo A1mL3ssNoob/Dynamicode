@@ -88,6 +88,9 @@ jobs:
         with:
           node-version: "24"
 
+      - name: Setup Bun (for bundled sidecar binary)
+        uses: oven-sh/setup-bun@v2
+
       - name: Cache pnpm store
         uses: actions/cache@v4
         with:
@@ -124,10 +127,11 @@ jobs:
         run: |
           node -e "for (const p of ['apps/desktop/package.json','apps/desktop/src-tauri/tauri.conf.json','apps/desktop/src-tauri/tauri.dev.conf.json','apps/desktop/src-tauri/tauri.macos.conf.json','apps/desktop/src-tauri/tauri.windows.conf.json','apps/desktop/src-tauri/tauri.linux.conf.json','apps/desktop/src-tauri/tauri.release.conf.json','apps/desktop/src-tauri/capabilities/default.json']) { JSON.parse(require('fs').readFileSync(p, 'utf8')); console.log('OK', p); }"
 
-      - name: Install workspace deps & build web frontend
+      - name: Install workspace deps, build packages, and compile bundled sidecar
         run: |
           pnpm install --frozen-lockfile
-          pnpm --filter @dynamic/web... build
+          pnpm build
+          node apps/desktop/scripts/build-sidecar.mjs
 
       - name: Install desktop CLI & verify icon generation
         run: |

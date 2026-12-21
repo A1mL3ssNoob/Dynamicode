@@ -1,11 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { Icon } from './Icons';
-import { ModalShell, StatusBadge } from './Primitives';
+import { ModalShell, StatusBadge, ToggleSwitch } from './Primitives';
 import { CommandPalette } from './CommandPalette';
 import { ShortcutModal } from './ShortcutModal';
 import { useApp } from '../store/AppContext';
 import { getRegisteredModal } from '../views/registry';
 import { getHubBaseUrl, isTauriRuntime, setHubBaseUrl } from '../api/client';
+import type { DesktopMode } from '../types/view-context';
 
 export const GlobalModals: React.FC = () => {
   const ctx = useApp();
@@ -15,13 +16,37 @@ export const GlobalModals: React.FC = () => {
   const [termLines, setTermLines] = useState<Array<{ cmd?: string; out?: string }>>([]);
   const [termInput, setTermInput] = useState('');
   const [ciRunNum, setCiRunNum] = useState<number | null>(null);
-  const [hubUrlInput, setHubUrlInput] = useState('');
+
+  // Desktop / Hub mode modal state
+  const [hubMode, setHubMode] = useState<DesktopMode>('standalone');
+  const [allowRemote, setAllowRemote] = useState(false);
+  const [remoteHubUrl, setRemoteHubUrl] = useState('');
+  const [workerToken, setWorkerToken] = useState('');
+  const [connectWorkerInRemote, setConnectWorkerInRemote] = useState(true);
+  const [modeBusy, setModeBusy] = useState(false);
 
   useEffect(() => {
     if (modal?.type === 'hubConfig') {
-      setHubUrlInput(getHubBaseUrl());
+      const cfg = ctx.desktopConfig;
+      if (isTauriRuntime() && cfg) {
+        setHubMode(cfg.mode);
+        setAllowRemote(cfg.allowRemote);
+        setRemoteHubUrl(cfg.remoteHubUrl);
+        setWorkerToken(cfg.workerToken);
+        setConnectWorkerInRemote(cfg.connectWorkerInRemote);
+      } else {
+        const cur = getHubBaseUrl();
+        setHubMode(cur ? 'remote' : 'standalone');
+        setAllowRemote(false);
+        setRemoteHubUrl(cur);
+        setWorkerToken('');
+        setConnectWorkerInRemote(true);
+      }
+      if (isTauriRuntime()) {
+        void ctx.refreshDesktopConfig();
+      }
     }
-  }, [modal?.type]);
+  }, [modal?.type, ctx.desktopConfig]);
 
   if (!modal) return null;
 
@@ -395,6 +420,8 @@ export const GlobalModals: React.FC = () => {
     }
 
     case 'hubConfig': {
+      const inTauri = isTauriRuntime();
+      const cfg = ctx.desktopConfig;
       const statusKind =
         ctx.connectionStatus === 'connected'
           ? 'online'
@@ -407,70 +434,310 @@ export const GlobalModals: React.FC = () => {
           : ctx.connectionStatus === 'offline'
             ? '离线（本地空白）'
             : '连接中…';
+
+      const port = cfg?.port ?? 5173;
+      const localHubDevice = snapshot?.devices?.find((d) => d.status === 'online');
+      const advertisedHost =
+        localHubDevice?.tailscaleIp && localHubDevice.tailscaleIp !== '127.0.0.1'
+          ? localHubDevice.tailscaleIp
+          : '本机局域网IP或Tailscale地址';
+      const shareAddress = `http://${advertisedHost}:${port}`;
+
+      const handleSaveMode = async () => {
+        if (hubMode === 'remote' && !remoteHubUrl.trim()) {
+          showToast('请输入主节点地址，例如 http://mac-mini.ts.net:5173');
+          return;
+        }
+        setModeBusy(true);
+        try {
+          if (inTauri) {
+            const updated = await ctx.updateDesktopMode({
+              mode: hubMode,
+              allowRemote,
+              remoteHubUrl: remoteHubUrl.trim(),
+              workerToken: workerToken.trim(),
+              connectWorkerInRemote,
+            });
+            if (updated) {
+              showToast(
+                updated.mode === 'standalone'
+                  ? updated.allowRemote
+                    ? '已切到本机独立运行，并允许其他设备接入'
+                    : '已切到本机独立运行（完全体）'
+                  : `正在连接到主节点 ${updated.hubUrl}`,
+              );
+              closeModal();
+            }
+          } else {
+            const next = setHubBaseUrl(hubMode === 'remote' ? remoteHubUrl.trim() : '');
+            showToast(next ? `正在连接 ${next}` : '已切回同源本机 Hub');
+            closeModal();
+          }
+        } finally {
+          setModeBusy(false);
+        }
+      };
+
+      const handleRestartDaemon = async () => {
+        setModeBusy(true);
+        try {
+          await ctx.restartDesktopDaemon();
+        } finally {
+          setModeBusy(false);
+        }
+      };
+
+      const modeCardStyle = (active: boolean): React.CSSProperties => ({
+        padding: '14px 16px',
+        cursor: 'pointer',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 10,
+        boxShadow: active
+          ? '0 0 0 1.5px var(--accent)'
+          : '0 0 0 0.5px var(--border-strong)',
+      });
+
       return (
         <ModalShell
           open
-          title="配置 Hub 地址"
-          onClose={closeModal}
+          size="wide"
+          title="运行模式与多机连接"
+          onClose={() => {
+            if (!modeBusy) closeModal();
+          }}
           footer={
             <>
+              {inTauri ? (
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={modeBusy}
+                  onClick={() => void handleRestartDaemon()}
+                >
+                  <Icon name="refresh" size="sm" />
+                  重启本地引擎
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn ghost"
+                  disabled={modeBusy}
+                  onClick={() => {
+                    setHubBaseUrl('');
+                    setHubMode('standalone');
+                    setRemoteHubUrl('');
+                    showToast('已恢复同源默认地址');
+                    closeModal();
+                  }}
+                >
+                  恢复默认
+                </button>
+              )}
+              <div className="grow" />
               <button
                 type="button"
-                className="btn ghost"
-                onClick={() => {
-                  const next = setHubBaseUrl('');
-                  setHubUrlInput(next);
-                  showToast('已恢复默认 Hub 地址');
-                  closeModal();
-                }}
+                className="btn"
+                disabled={modeBusy}
+                onClick={closeModal}
               >
-                恢复默认
-              </button>
-              <div className="grow" />
-              <button type="button" className="btn" onClick={closeModal}>
                 取消
               </button>
               <button
                 type="button"
                 className="btn primary"
-                onClick={() => {
-                  const next = setHubBaseUrl(hubUrlInput);
-                  showToast(next ? `正在连接 ${next}` : '已切回同源 Hub');
-                  closeModal();
-                }}
+                disabled={modeBusy}
+                onClick={() => void handleSaveMode()}
               >
-                保存并连接
+                {modeBusy ? <span className="spinner" /> : null}
+                保存并应用
               </button>
             </>
           }
         >
           <div className="rows" style={{ marginBottom: 14 }}>
             <div className="r">
-              <span className="lbl">当前状态</span>
+              <span className="lbl">当前连接状态</span>
               <StatusBadge status={statusKind} label={statusLabel} />
             </div>
             <div className="r">
-              <span className="lbl">运行环境</span>
-              <span className="muted">{isTauriRuntime() ? '桌面客户端 (Tauri v2)' : 'Web / PWA'}</span>
+              <span className="lbl">当前地址</span>
+              <span className="muted mono">{getHubBaseUrl() || window.location.origin}</span>
             </div>
+            {inTauri && cfg?.daemonError && (
+              <div className="r">
+                <span className="lbl" style={{ color: 'var(--danger)' }}>
+                  本地引擎提示
+                </span>
+                <span style={{ color: 'var(--danger)', fontSize: 13 }}>{cfg.daemonError}</span>
+              </div>
+            )}
           </div>
-          <div className="field">
-            <label htmlFor="hub-url-input">Hub 服务地址</label>
-            <input
-              id="hub-url-input"
-              className="input mono"
-              autoFocus
-              value={hubUrlInput}
-              onChange={(e) => setHubUrlInput(e.target.value)}
-              placeholder="http://127.0.0.1:5173 或 http://mac-mini:5173"
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  const next = setHubBaseUrl(hubUrlInput);
-                  showToast(next ? `正在连接 ${next}` : '已切回同源 Hub');
-                  closeModal();
-                }
-              }}
-            />
+
+          <div className="col" style={{ gap: 12 }}>
+            {/* 模式一：本机独立运行 */}
+            <div
+              className="card"
+              style={modeCardStyle(hubMode === 'standalone')}
+              onClick={() => setHubMode('standalone')}
+            >
+              <div className="row">
+                <span
+                  className="dot"
+                  style={{
+                    width: 14,
+                    height: 14,
+                    boxShadow:
+                      hubMode === 'standalone'
+                        ? 'inset 0 0 0 4px var(--accent)'
+                        : 'inset 0 0 0 1.5px var(--border-strong)',
+                    background: 'var(--bg-0)',
+                  }}
+                />
+                <span className="card-title grow">本机独立运行（默认 · 完全体）</span>
+                <span className="tag blue">推荐</span>
+              </div>
+              <div className="muted" style={{ fontSize: 13.5, lineHeight: 1.55, paddingLeft: 22 }}>
+                自动在本机运行内置 Hub 与本机执行节点，单机即可完整使用全部功能，无需手动配置组网。
+              </div>
+
+              {hubMode === 'standalone' && inTauri && (
+                <div
+                  className="col"
+                  style={{
+                    gap: 10,
+                    marginTop: 4,
+                    paddingTop: 10,
+                    paddingLeft: 22,
+                    borderTop: '0.5px solid var(--border)',
+                  }}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className="row">
+                    <span className="grow" style={{ fontSize: 14 }}>
+                      允许其他设备接入本机（作为多机协同主节点）
+                    </span>
+                    <ToggleSwitch
+                      checked={allowRemote}
+                      onChange={setAllowRemote}
+                      ariaLabel="允许其他设备接入本机"
+                    />
+                  </div>
+                  {allowRemote && (
+                    <div className="col" style={{ gap: 10 }}>
+                      <div className="row" style={{ gap: 8 }}>
+                        <span className="muted" style={{ fontSize: 13, flex: 'none' }}>
+                          其他设备接入地址
+                        </span>
+                        <span className="mono grow ellipsis" style={{ fontSize: 13 }}>
+                          {shareAddress}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => {
+                            navigator.clipboard?.writeText(shareAddress).catch(() => {});
+                            showToast('已复制接入地址');
+                          }}
+                        >
+                          <Icon name="copy" size="sm" />
+                          复制
+                        </button>
+                      </div>
+                      <div className="field" style={{ marginBottom: 0 }}>
+                        <label htmlFor="hub-worker-token">接入令牌（可选，留空则不校验）</label>
+                        <input
+                          id="hub-worker-token"
+                          className="input mono"
+                          value={workerToken}
+                          onChange={(e) => setWorkerToken(e.target.value)}
+                          placeholder="设置一个共享口令，防止局域网陌生设备接入"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* 模式二：连接到其他设备的主节点 */}
+            <div
+              className="card"
+              style={modeCardStyle(hubMode === 'remote')}
+              onClick={() => setHubMode('remote')}
+            >
+              <div className="row">
+                <span
+                  className="dot"
+                  style={{
+                    width: 14,
+                    height: 14,
+                    boxShadow:
+                      hubMode === 'remote'
+                        ? 'inset 0 0 0 4px var(--accent)'
+                        : 'inset 0 0 0 1.5px var(--border-strong)',
+                    background: 'var(--bg-0)',
+                  }}
+                />
+                <span className="card-title grow">连接到其他设备的主节点（多机协同）</span>
+              </div>
+              <div className="muted" style={{ fontSize: 13.5, lineHeight: 1.55, paddingLeft: 22 }}>
+                连接到另一台已开启「允许其他设备接入」的 Dynamicode 设备，共享对话、任务与多机算力。
+              </div>
+
+              {hubMode === 'remote' && (
+                <div
+                  className="col"
+                  style={{
+                    gap: 10,
+                    marginTop: 4,
+                    paddingTop: 10,
+                    paddingLeft: 22,
+                    borderTop: '0.5px solid var(--border)',
+                  }}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className="field" style={{ marginBottom: 0 }}>
+                    <label htmlFor="hub-remote-url">主节点地址</label>
+                    <input
+                      id="hub-remote-url"
+                      className="input mono"
+                      autoFocus
+                      value={remoteHubUrl}
+                      onChange={(e) => setRemoteHubUrl(e.target.value)}
+                      placeholder="http://mac-mini.ts.net:5173 或 http://192.168.1.10:5173"
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') void handleSaveMode();
+                      }}
+                    />
+                  </div>
+                  {inTauri && (
+                    <>
+                      <div className="field" style={{ marginBottom: 0 }}>
+                        <label htmlFor="hub-remote-token">接入令牌（若主节点已设置）</label>
+                        <input
+                          id="hub-remote-token"
+                          className="input mono"
+                          value={workerToken}
+                          onChange={(e) => setWorkerToken(e.target.value)}
+                          placeholder="选填"
+                        />
+                      </div>
+                      <div className="row" style={{ marginTop: 2 }}>
+                        <span className="grow" style={{ fontSize: 14 }}>
+                          同时将本机作为执行节点加入协同网络
+                        </span>
+                        <ToggleSwitch
+                          checked={connectWorkerInRemote}
+                          onChange={setConnectWorkerInRemote}
+                          ariaLabel="同时将本机作为执行节点加入协同网络"
+                        />
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
         </ModalShell>
       );

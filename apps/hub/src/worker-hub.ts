@@ -448,7 +448,10 @@ export class WorkerHub {
       if (exact && exact.socket.readyState === 1) {
         return exact;
       }
-      return null;
+      // If targeting generic 'local' and an embedded/local worker is connected, route to it
+      if (deviceId !== 'local') {
+        return null;
+      }
     }
 
     const defaultId = this.kernel.getSnapshot().settings.defaultDevice;
@@ -750,6 +753,50 @@ export class WorkerHub {
           },
           { dispatch: false },
         );
+
+        // Auto-bind default routing devices when starting from an empty workspace
+        const snap = this.kernel.getSnapshot();
+        const settingsPatch: Record<string, unknown> = {};
+        if (!snap.settings.defaultDevice || snap.settings.defaultDevice === 'local') {
+          settingsPatch.defaultDevice = device.id;
+        }
+        if (
+          !snap.settings.xcodeDevice &&
+          (device.os === 'macos' || device.tools.some((t) => /xcode|xcrun/i.test(t)))
+        ) {
+          settingsPatch.xcodeDevice = device.id;
+        }
+        if (
+          !snap.settings.androidDevice &&
+          device.tools.some((t) => /adb|android/i.test(t))
+        ) {
+          settingsPatch.androidDevice = device.id;
+        }
+        if (Object.keys(settingsPatch).length > 0) {
+          await this.kernel.commitEvent(
+            {
+              type: 'setting.updated',
+              actor: WORKER_ACTOR,
+              entityType: 'setting',
+              entityId: 'settings',
+              payload: { patch: settingsPatch },
+            },
+            { dispatch: false },
+          );
+        }
+        const mainSession = snap.sessions.find((s) => s.id === 'main');
+        if (mainSession && mainSession.device === 'local') {
+          await this.kernel.commitEvent(
+            {
+              type: 'session.updated',
+              actor: WORKER_ACTOR,
+              entityType: 'session',
+              entityId: 'main',
+              payload: { device: device.id },
+            },
+            { dispatch: false },
+          );
+        }
         return;
       }
 
