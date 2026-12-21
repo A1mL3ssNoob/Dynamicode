@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { DEFAULT_ORCHESTRATION_GUIDE } from '@dynamic/protocol';
+import { apiClient } from '../../api/client';
 import { Icon } from '../../components/Icons';
 import { ModalShell, StatusBadge } from '../../components/Primitives';
 import { registerModal } from '../registry';
@@ -355,10 +356,41 @@ const ReleaseNotesModalBody: React.FC<{ modal: ModalState; ctx: AppContextValue 
 const SettingsNewProjectModalBody: React.FC<{ ctx: AppContextValue }> = ({ ctx }) => {
   const [name, setName] = useState('');
   const [repo, setRepo] = useState('');
+  const [localPath, setLocalPath] = useState('');
+  const [pickingDir, setPickingDir] = useState(false);
   const [ds, setDs] = useState<string>('');
   const [busy, setBusy] = useState(false);
 
   const designSystems = ctx.snapshot?.designSystems ?? [];
+
+  const handlePickDir = async () => {
+    if (pickingDir) return;
+    setPickingDir(true);
+    try {
+      const res = await apiClient.post<{
+        ok: boolean;
+        path?: string | null;
+        cancelled?: boolean;
+        error?: string;
+      }>(
+        '/api/fs/pick-dir',
+        localPath.trim() ? { initialDir: localPath.trim() } : {},
+      );
+      if (!res.ok) {
+        ctx.showToast(res.error || '无法打开文件夹选择器，请手动输入路径');
+        return;
+      }
+      if (!res.cancelled && res.path) {
+        setLocalPath(res.path);
+      }
+    } catch (err) {
+      ctx.showToast(
+        err instanceof Error ? err.message : '无法打开文件夹选择器，请手动输入路径',
+      );
+    } finally {
+      setPickingDir(false);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -368,6 +400,7 @@ const SettingsNewProjectModalBody: React.FC<{ ctx: AppContextValue }> = ({ ctx }
     const res = await ctx.dispatchAction('project.create', {
       name: trimmed,
       repo: repo.trim() || null,
+      localPath: localPath.trim() || null,
       ds: ds || null,
     });
     setBusy(false);
@@ -419,6 +452,36 @@ const SettingsNewProjectModalBody: React.FC<{ ctx: AppContextValue }> = ({ ctx }
             onChange={(e) => setRepo(e.target.value)}
             placeholder="例如：you/my-app（非代码项目留空即可）"
           />
+        </div>
+        <div className="field">
+          <label htmlFor="np-local-path">本地目录（可选）</label>
+          <div className="row" style={{ gap: 8 }}>
+            <input
+              id="np-local-path"
+              className="input mono grow"
+              value={localPath}
+              onChange={(e) => setLocalPath(e.target.value)}
+              placeholder="例如：D:\Dynamic"
+            />
+            <button
+              type="button"
+              className="btn"
+              disabled={pickingDir}
+              onClick={() => void handlePickDir()}
+            >
+              {pickingDir ? (
+                <>
+                  <span className="spinner" />
+                  选择中…
+                </>
+              ) : (
+                <>
+                  <Icon name="folder" size="xs" />
+                  选择文件夹
+                </>
+              )}
+            </button>
+          </div>
         </div>
         <div className="field">
           <label htmlFor="np-ds">设计规范（可选）</label>

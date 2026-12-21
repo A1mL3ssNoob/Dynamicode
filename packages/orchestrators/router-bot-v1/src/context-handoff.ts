@@ -26,6 +26,7 @@ export interface ResolvedChannelContext {
   channelName: string;
   project: Project | null;
   repo: string | null;
+  localPath: string | null;
   designSystem: DesignSystem | null;
   botId: string;
   botName: string;
@@ -76,6 +77,25 @@ const SECRET_PATTERNS: RegExp[] = [
   /\b(?:api[_-]?key|secret|token|password|passwd)\s*[:=]\s*['"]?[^\s'"；;，,]+['"]?/gi,
 ];
 
+const LOCAL_PATH_PATTERNS: RegExp[] = [
+  /^[A-Za-z]:[\\/]/, // Absolute Windows path (e.g. D:\Dynamic, C:/work)
+  /^\\\\/, // Windows UNC path (e.g. \\server\share\repo)
+  /^\//, // POSIX absolute path (e.g. /Users/dev/project)
+  /^~[\\/]/, // Home-relative path (e.g. ~/projects/app)
+];
+
+/**
+ * Distinguish a real local filesystem directory path from a GitHub `owner/repo` slug.
+ * Returns true ONLY for absolute Windows paths, UNC paths, POSIX absolute paths, or home paths.
+ * NEVER treats `owner/repo` (e.g. `A1mL3ssNoob/Dynamicode`) as a local path.
+ */
+export function looksLikeLocalPath(p?: string | null): boolean {
+  if (typeof p !== 'string') return false;
+  const trimmed = p.trim();
+  if (!trimmed) return false;
+  return LOCAL_PATH_PATTERNS.some((re) => re.test(trimmed));
+}
+
 /**
  * Redact accidental inline secrets so credentials never bleed across prompts or channels.
  */
@@ -105,6 +125,11 @@ export function resolveChannelContext(input: ResolveChannelContextInput): Resolv
   const project = targetProjectId
     ? (snapshot.projects.find((p) => p.id === targetProjectId) ?? null)
     : null;
+
+  const explicitLocalPath = project?.localPath?.trim();
+  const localPath =
+    (explicitLocalPath && explicitLocalPath.length > 0 ? explicitLocalPath : null) ??
+    (looksLikeLocalPath(project?.repo) ? (project?.repo?.trim() ?? null) : null);
 
   const designSystem =
     project?.ds
@@ -196,6 +221,9 @@ export function resolveChannelContext(input: ResolveChannelContextInput): Resolv
     promptLines.push(
       `当前项目边界：${project.name} (id=${project.id})${project.repo ? `，仓库：${project.repo}` : '，无代码仓库'}。`,
     );
+    if (localPath) {
+      promptLines.push(`本地工作目录：${localPath}`);
+    }
     if (isolateOtherProjects) {
       promptLines.push('严格隔离约束：仅使用当前项目的上下文、记忆与代码，严禁引用或泄露其他项目的数据、线程或密钥。');
     }
@@ -227,6 +255,7 @@ export function resolveChannelContext(input: ResolveChannelContextInput): Resolv
     channelName: channel?.name ?? channelId,
     project,
     repo: project?.repo ?? null,
+    localPath,
     designSystem,
     botId: bot?.id ?? channelId,
     botName: bot?.name ?? '主 Bot',

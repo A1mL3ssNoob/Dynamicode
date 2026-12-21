@@ -10,6 +10,7 @@ import {
   type CliAccountStatus,
   type EventActor,
   type HandoffPacket,
+  type MessageAttachment,
   type ModelBenchmark,
   type OrchestratorEngine,
   type UiEmission,
@@ -1368,6 +1369,163 @@ describe('Projection Determinism & Full Domain Coverage', () => {
       const capped = rebuildProjection(snap, bulkEvents);
       expect(capped.usageLogs).toHaveLength(2000);
       expect(capped.usageLogs[0].id).toBe('req-2004');
+    } finally {
+      host.close();
+    }
+  });
+
+  it('projects v0.1.6 attachments, chat preview fallbacks, project.localPath, and session.cwd deterministically', async () => {
+    const host = new KernelHost({ config: { dbPath: ':memory:' } });
+    try {
+      const imgAttachment: MessageAttachment = {
+        id: 'att-img-1',
+        kind: 'image',
+        name: 'mockup.png',
+        mimeType: 'image/png',
+        size: 12345,
+        url: '/api/attachments/att-img-1',
+        path: 'D:\\Dynamic\\tmp\\mockup.png',
+      };
+      const fileAttachment: MessageAttachment = {
+        id: 'att-file-1',
+        kind: 'file',
+        name: 'spec.pdf',
+        mimeType: 'application/pdf',
+        size: 54321,
+        url: '/api/attachments/att-file-1',
+        path: 'D:\\Dynamic\\tmp\\spec.pdf',
+      };
+
+      // 1. project.created & project.updated with localPath + clearing via null
+      await host.commitEvent({
+        type: 'project.created',
+        actor: USER_ACTOR,
+        entityType: 'project',
+        entityId: 'p-local',
+        payload: {
+          name: 'Local Repo Project',
+          repo: 'A1mL3ssNoob/Dynamicode',
+          localPath: 'D:\\Dynamic',
+        },
+      });
+      expect(host.getSnapshot().projects.find((p) => p.id === 'p-local')).toMatchObject({
+        repo: 'A1mL3ssNoob/Dynamicode',
+        localPath: 'D:\\Dynamic',
+      });
+
+      await host.commitEvent({
+        type: 'project.updated',
+        actor: USER_ACTOR,
+        entityType: 'project',
+        entityId: 'p-local',
+        payload: { localPath: 'D:\\Dynamic-v2' },
+      });
+      expect(host.getSnapshot().projects.find((p) => p.id === 'p-local')?.localPath).toBe(
+        'D:\\Dynamic-v2',
+      );
+
+      await host.commitEvent({
+        type: 'project.updated',
+        actor: USER_ACTOR,
+        entityType: 'project',
+        entityId: 'p-local',
+        payload: { localPath: null },
+      });
+      expect(host.getSnapshot().projects.find((p) => p.id === 'p-local')?.localPath).toBeNull();
+
+      // 2. chat.message.created: image-only empty text -> '[图片]', file-only -> '[附件] spec.pdf'
+      await host.commitEvent({
+        type: 'chat.message.created',
+        actor: USER_ACTOR,
+        entityType: 'chat',
+        entityId: 'main',
+        payload: { k: 'user', text: '   ', attachments: [imgAttachment] },
+      });
+      expect(host.getSnapshot().channels.find((c) => c.id === 'main')?.preview).toBe('[图片]');
+      const imgMsg = host.getSnapshot().chatMessages.main.at(-1);
+      expect(imgMsg).toMatchObject({ k: 'user', attachments: [imgAttachment] });
+
+      await host.commitEvent({
+        type: 'chat.message.created',
+        actor: USER_ACTOR,
+        entityType: 'chat',
+        entityId: 'main',
+        payload: {
+          message: {
+            id: 'm-file-only',
+            k: 'user',
+            time: '12:00',
+            text: '',
+            attachments: [fileAttachment],
+          },
+        },
+      });
+      expect(host.getSnapshot().channels.find((c) => c.id === 'main')?.preview).toBe(
+        '[附件] spec.pdf',
+      );
+      const fileMsg = host.getSnapshot().chatMessages.main.at(-1);
+      expect(fileMsg).toMatchObject({ id: 'm-file-only', k: 'user', attachments: [fileAttachment] });
+
+      // Non-empty text with attachments keeps text as preview
+      await host.commitEvent({
+        type: 'chat.message.created',
+        actor: USER_ACTOR,
+        entityType: 'chat',
+        entityId: 'main',
+        payload: { k: 'user', text: '看看这张设计稿', attachments: [imgAttachment] },
+      });
+      expect(host.getSnapshot().channels.find((c) => c.id === 'main')?.preview).toBe(
+        '看看这张设计稿',
+      );
+
+      // 3. session.created & session.updated with cwd + transcript.entry.appended with attachments
+      await host.commitEvent({
+        type: 'session.created',
+        actor: BOT_ACTOR,
+        entityType: 'session',
+        entityId: 'S-90',
+        payload: {
+          title: 'Multimodal Session',
+          model: 'anthropic/claude-sonnet-4.5',
+          device: 'local',
+          cwd: 'D:\\Dynamic',
+        },
+      });
+      expect(host.getSnapshot().sessions.find((s) => s.id === 'S-90')?.cwd).toBe('D:\\Dynamic');
+
+      await host.commitEvent({
+        type: 'session.updated',
+        actor: USER_ACTOR,
+        entityType: 'session',
+        entityId: 'S-90',
+        payload: { cwd: 'D:\\Dynamic\\apps\\web' },
+      });
+      expect(host.getSnapshot().sessions.find((s) => s.id === 'S-90')?.cwd).toBe(
+        'D:\\Dynamic\\apps\\web',
+      );
+
+      await host.commitEvent({
+        type: 'transcript.entry.appended',
+        actor: USER_ACTOR,
+        entityType: 'transcript',
+        entityId: 'S-90',
+        payload: {
+          id: 'tr-user-att',
+          k: 'user',
+          text: '请实现这个界面',
+          attachments: [imgAttachment, fileAttachment],
+        },
+      });
+      expect(host.getSnapshot().transcripts['S-90'][0]).toMatchObject({
+        id: 'tr-user-att',
+        k: 'user',
+        text: '请实现这个界面',
+        attachments: [imgAttachment, fileAttachment],
+      });
+
+      const snap = host.getSnapshot();
+      expect(() => WorkspaceSnapshotSchema.parse(snap)).not.toThrow();
+      expect(host.rebuildFromEventLog()).toEqual(snap);
     } finally {
       host.close();
     }

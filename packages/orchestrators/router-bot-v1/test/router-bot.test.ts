@@ -22,6 +22,7 @@ import {
   createStageHandoff,
   DiffReviewAgent,
   isNoisyChunk,
+  looksLikeLocalPath,
   MAIN_BOT_SYSTEM_PROMPT,
   parseDispatchThreadDirective,
   parseNaturalSchedule,
@@ -1027,6 +1028,47 @@ describe('2. Context & Handoff Manager (docs/00 §2.3 & docs/03 §3.2)', () => {
     expect(res.transcriptItem.k).toBe('handoff');
     expect(res.transcriptItem.toModel).toBe('google/gemini-2.5-pro');
   });
+
+  it('distinguishes real local filesystem paths from GitHub owner/repo slugs and exposes localPath in resolveChannelContext', () => {
+    // 1. looksLikeLocalPath unit checks
+    expect(looksLikeLocalPath('D:\\Dynamic')).toBe(true);
+    expect(looksLikeLocalPath('C:/Users/dev/project')).toBe(true);
+    expect(looksLikeLocalPath('\\\\fileserver\\repos\\app')).toBe(true);
+    expect(looksLikeLocalPath('/Users/dev/dynamicode')).toBe(true);
+    expect(looksLikeLocalPath('~/projects/dynamicode')).toBe(true);
+    expect(looksLikeLocalPath('~\\projects\\dynamicode')).toBe(true);
+
+    // NEVER treat GitHub owner/repo slugs, relative paths, or empty values as local paths
+    expect(looksLikeLocalPath('A1mL3ssNoob/Dynamicode')).toBe(false);
+    expect(looksLikeLocalPath('you/shop-app')).toBe(false);
+    expect(looksLikeLocalPath('src/app/index.ts')).toBe(false);
+    expect(looksLikeLocalPath('')).toBe(false);
+    expect(looksLikeLocalPath('   ')).toBe(false);
+    expect(looksLikeLocalPath(null)).toBe(false);
+    expect(looksLikeLocalPath(undefined)).toBe(false);
+
+    // 2. GitHub owner/repo slug ONLY -> localPath is null and systemPrompt does NOT claim a local workspace
+    const snapshot = createRealWorkspaceFixture();
+    const slugCtx = resolveChannelContext({ snapshot, channelId: 'backend' });
+    expect(slugCtx.repo).toBe('you/shop-app');
+    expect(slugCtx.localPath).toBeNull();
+    expect(slugCtx.systemPrompt).not.toContain('本地工作目录：');
+
+    // 3. Explicit project.localPath -> resolved into localPath & noted in systemPrompt
+    const shopProj = snapshot.projects.find((p) => p.id === 'shop')!;
+    shopProj.localPath = 'D:\\Work\\shop-app';
+    const boundCtx = resolveChannelContext({ snapshot, channelId: 'backend' });
+    expect(boundCtx.localPath).toBe('D:\\Work\\shop-app');
+    expect(boundCtx.systemPrompt).toContain('本地工作目录：D:\\Work\\shop-app');
+
+    // 4. Legacy project.repo holding a real local path (without project.localPath) -> falls back to project.repo
+    const adeProj = snapshot.projects.find((p) => p.id === 'ade')!;
+    adeProj.localPath = null;
+    adeProj.repo = '/Users/dev/Dynamicode';
+    const legacyLocalCtx = resolveChannelContext({ snapshot, channelId: 'ade' });
+    expect(legacyLocalCtx.localPath).toBe('/Users/dev/Dynamicode');
+    expect(legacyLocalCtx.systemPrompt).toContain('本地工作目录：/Users/dev/Dynamicode');
+  });
 });
 
 describe('3. Planner & Node Scheduler (Honest Empty / Authenticated-CLI Routing)', () => {
@@ -1993,9 +2035,33 @@ describe('8. Model-Driven Main Bot Directive & RouterBotV1Engine Orchestration',
     expect(res.effort).toBe('high');
     expect(mock.dispatchedJobs.length).toBe(1);
     expect(mock.dispatchedJobs[0].job.payload.effort).toBe('high');
+    // GitHub owner/repo slug must NOT be passed as repoPath
+    expect(mock.dispatchedJobs[0].job.repoPath).toBeUndefined();
 
     const sessCreated = mock.emittedEvents.find((e) => e.type === 'session.created');
-    const sessObj = sessCreated?.payload.session as { effort?: string } | undefined;
+    const sessObj = sessCreated?.payload.session as { effort?: string; cwd?: string } | undefined;
     expect(sessObj?.effort).toBe('high');
+    expect(sessObj?.cwd).toBeUndefined();
+
+    // When project.localPath is bound, session.cwd and job.repoPath receive it cleanly
+    const boundSnap = createRealWorkspaceFixture();
+    boundSnap.projects.find((p) => p.id === 'shop')!.localPath = 'D:\\Work\\shop-app';
+    const boundMock = createMockKernelContext(boundSnap);
+    await engine.dispatchStructuredThread(boundMock.ctx, {
+      channelId: 'backend',
+      userText: '检查订单接口',
+      directive: {
+        title: '检查订单接口',
+        category: 'backend',
+        ruleId: 'backend',
+        prompt: '检查订单接口性能',
+        summary: ['性能分析'],
+      },
+      nowTime: '17:45',
+    });
+    expect(boundMock.dispatchedJobs[0].job.repoPath).toBe('D:\\Work\\shop-app');
+    const boundSess = boundMock.emittedEvents.find((e) => e.type === 'session.created')
+      ?.payload.session as { cwd?: string } | undefined;
+    expect(boundSess?.cwd).toBe('D:\\Work\\shop-app');
   });
 });

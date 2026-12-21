@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import type { ChatMessage, WorkspaceSnapshot } from '@dynamic/protocol';
+import type { ChatMessage, MessageAttachment, WorkspaceSnapshot } from '@dynamic/protocol';
 import { Icon } from '../../components/Icons';
 import { MarkdownText } from '../../components/MarkdownText';
 import {
@@ -18,6 +18,7 @@ import { CiChip, ReviewChip } from './AskCardView';
 import { ChatComposer } from './ChatComposer';
 import { ThreadStrip } from './ChatRightPanel';
 import { LiveThinkingBlock, LiveToolsList } from './LiveStreamBlocks';
+import { MessageAttachments } from './MessageAttachments';
 import {
   formatScheduleFreq,
   formatScheduleNextRun,
@@ -427,12 +428,19 @@ export const ChatView: React.FC<ChatViewProps> = ({ channelId, snapshot }) => {
     activeId,
   );
 
-  const handleSend = async (text: string) => {
+  const handleSend = async (text: string, attachments?: MessageAttachment[]) => {
     pinToBottom();
+    const optimisticLabel =
+      text ||
+      (attachments && attachments.length > 0
+        ? attachments.some((a) => a.kind === 'image')
+          ? '[图片]'
+          : `[附件] ${attachments[0].name}`
+        : '');
     startOptimisticTurn(turnKey, {
       sessionId: turnKey,
       channelId: activeId,
-      prompt: text,
+      prompt: optimisticLabel,
       model: snapshot.settings.mainModel || undefined,
       effort: snapshot.settings.mainEffort,
     });
@@ -441,6 +449,7 @@ export const ChatView: React.FC<ChatViewProps> = ({ channelId, snapshot }) => {
       const res = await dispatchAction<{ sessionId?: string; threadId?: string }>('chat.send', {
         channelId: activeId,
         text,
+        ...(attachments && attachments.length > 0 ? { attachments } : {}),
       });
       if (!res.ok) {
         failOptimisticTurn(turnKey, res.error || '发送失败，请检查引擎连接');
@@ -556,6 +565,7 @@ export const ChatView: React.FC<ChatViewProps> = ({ channelId, snapshot }) => {
               case 'user':
                 return (
                   <div key={msg.id} className="msg-user">
+                    <MessageAttachments attachments={msg.attachments} />
                     {msg.text}
                   </div>
                 );
@@ -712,17 +722,22 @@ export const ChatView: React.FC<ChatViewProps> = ({ channelId, snapshot }) => {
             : () => clearTurnState(turnKey)
         }
         onSend={handleSend}
-        barLeft={
+        renderBarLeft={({ openImagePicker, openFilePicker }) => (
           <button
             type="button"
             className="tool"
-            data-tip="添加"
+            data-tip="添加图片或文件"
             aria-label="添加附件"
-            onClick={(e) => openMenu('attach', e.currentTarget)}
+            onClick={(e) =>
+              openMenu('attach', e.currentTarget, {
+                onPickImages: openImagePicker,
+                onPickFiles: openFilePicker,
+              })
+            }
           >
             <Icon name="plus" size="sm" />
           </button>
-        }
+        )}
       />
     </>
   );

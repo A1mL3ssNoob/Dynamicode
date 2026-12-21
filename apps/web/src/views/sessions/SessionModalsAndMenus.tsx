@@ -296,7 +296,7 @@ function renderSessModelMenu(menu: PopoverMenuState, ctx: AppContextValue): Reac
         if (modelId === s.model) return;
         const nextModel = snapshot.models.find((m) => m.id === modelId);
         const nextEffort = clampEffort(
-          s.effort ?? snapshot.settings.mainEffort ?? 'high',
+          s.effort ?? snapshot.settings.mainEffort ?? 'medium',
           nextModel?.supportedEfforts,
         );
         const res = await dispatchAction('session.switchModel', {

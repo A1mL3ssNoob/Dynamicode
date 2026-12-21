@@ -16,6 +16,7 @@ import { SandboxCliDriver } from './sandbox-driver.js';
 
 export interface ManageableCliProviderAdapter extends CliProviderAdapter {
   updatePrices?: (prices: Record<string, ModelPrice>) => void;
+  prewarm?: () => Promise<boolean>;
   dispose?: () => void;
 }
 
@@ -138,6 +139,21 @@ export class ModelGatewayRegistry {
     this.sandboxDriver.updatePrices(prices);
     for (const driver of this.drivers.values()) {
       driver.updatePrices?.(prices);
+    }
+  }
+
+  /**
+   * Pre-warm a provider's persistent background harness (e.g. shared `agy acp --stdio` server)
+   * so the user's first turn has zero cold-start latency.
+   */
+  async prewarmProvider(provider: CliProviderKind): Promise<boolean> {
+    if (this.sandboxMode) return true;
+    const driver = this.drivers.get(provider);
+    if (!driver?.prewarm) return false;
+    try {
+      return await driver.prewarm();
+    } catch {
+      return false;
     }
   }
 

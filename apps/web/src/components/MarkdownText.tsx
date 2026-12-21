@@ -40,19 +40,79 @@ const CodeBlock: React.FC<CodeBlockProps> = ({ lang, code }) => {
   );
 };
 
+interface FilePathLinkProps {
+  label: string;
+  path: string;
+}
+
+const FilePathLink: React.FC<FilePathLinkProps> = ({ label, path }) => {
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = () => {
+    navigator.clipboard?.writeText(path).catch(() => {});
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1500);
+  };
+
+  const cleanLabel = label.replace(/^`(.+)`$/, '$1');
+
+  return (
+    <button
+      type="button"
+      className={`md-file-link ${copied ? 'copied' : ''}`.trim()}
+      title={copied ? '已复制路径' : path}
+      onClick={handleCopy}
+    >
+      <Icon name={copied ? 'check' : 'file'} size="xs" />
+      <span>{cleanLabel}</span>
+      {copied && <span className="md-file-copied">已复制</span>}
+    </button>
+  );
+};
+
 function isSafeHttpUrl(url: string): boolean {
   return /^https?:\/\/[^\s<>]+$/i.test(url.trim());
 }
 
+function isSafeFileUrl(url: string): boolean {
+  return /^file:\/\/[^\s)]+$/i.test(url.trim());
+}
+
+function decodeFileUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  let withoutScheme = trimmed.replace(/^file:\/\//i, '');
+  if (/^localhost\//i.test(withoutScheme)) {
+    withoutScheme = withoutScheme.slice('localhost'.length);
+  }
+  const hashIdx = withoutScheme.indexOf('#');
+  const rawPath = hashIdx >= 0 ? withoutScheme.slice(0, hashIdx) : withoutScheme;
+  const fragment = hashIdx >= 0 ? withoutScheme.slice(hashIdx) : '';
+
+  let decodedPath = rawPath;
+  try {
+    decodedPath = decodeURIComponent(rawPath);
+  } catch {
+    // keep rawPath if malformed percent-encoding
+  }
+
+  // Windows drive letter: `/D:/Users/...` -> `D:/Users/...`
+  if (/^\/[A-Za-z]:/.test(decodedPath)) {
+    decodedPath = decodedPath.slice(1);
+  }
+
+  return `${decodedPath}${fragment}`;
+}
+
 /**
  * Renders inline Markdown safely into React nodes (no dangerouslySetInnerHTML):
- * inline code, links [label](url), bare http(s) URLs, bold, italic, strikethrough.
+ * inline code, [label](https://...), [label](file://...), bare http(s) URLs,
+ * bold, italic, strikethrough.
  */
 function renderInline(input: string, keyPrefix: string): React.ReactNode[] {
   const out: React.ReactNode[] = [];
   // Combined tokenizer ordered by precedence
   const tokenRe =
-    /(`[^`\n]+`)|(\[([^\]]+)\]\((https?:\/\/[^\s)]+)\))|(https?:\/\/[^\s<>"'`)\]]+)|(\*\*([^*\n]+)\*\*)|(__([^_\n]+)__)|(~~([^~\n]+)~~)|(\*([^*\n]+)\*)/g;
+    /(`[^`\n]+`)|(\[([^\]]+)\]\((https?:\/\/[^\s)]+)\))|(\[([^\]]+)\]\((file:\/\/[^\s)]+)\))|(https?:\/\/[^\s<>"'`)\]]+)|(\*\*([^*\n]+)\*\*)|(__([^_\n]+)__)|(~~([^~\n]+)~~)|(\*([^*\n]+)\*)/g;
 
   let lastIndex = 0;
   let match: RegExpExecArray | null;
@@ -79,9 +139,14 @@ function renderInline(input: string, keyPrefix: string): React.ReactNode[] {
           {renderInline(match[3], k)}
         </a>,
       );
-    } else if (match[5] && isSafeHttpUrl(match[5])) {
+    } else if (match[5] && match[6] && match[7] && isSafeFileUrl(match[7])) {
+      // [label](file://...)
+      out.push(
+        <FilePathLink key={k} label={match[6]} path={decodeFileUrl(match[7])} />,
+      );
+    } else if (match[8] && isSafeHttpUrl(match[8])) {
       // bare https://... URL (strip trailing Chinese/ASCII punctuation cleanly)
-      let rawUrl = match[5];
+      let rawUrl = match[8];
       let trailing = '';
       while (/[.,;:!?。，；：！？]$/.test(rawUrl)) {
         trailing = rawUrl.slice(-1) + trailing;
@@ -93,18 +158,18 @@ function renderInline(input: string, keyPrefix: string): React.ReactNode[] {
         </a>,
       );
       if (trailing) out.push(trailing);
-    } else if (match[6] && match[7]) {
+    } else if (match[9] && match[10]) {
       // **bold**
-      out.push(<strong key={k}>{renderInline(match[7], k)}</strong>);
-    } else if (match[8] && match[9]) {
+      out.push(<strong key={k}>{renderInline(match[10], k)}</strong>);
+    } else if (match[11] && match[12]) {
       // __bold__
-      out.push(<strong key={k}>{renderInline(match[9], k)}</strong>);
-    } else if (match[10] && match[11]) {
+      out.push(<strong key={k}>{renderInline(match[12], k)}</strong>);
+    } else if (match[13] && match[14]) {
       // ~~strike~~
-      out.push(<del key={k}>{renderInline(match[11], k)}</del>);
-    } else if (match[12] && match[13]) {
+      out.push(<del key={k}>{renderInline(match[14], k)}</del>);
+    } else if (match[15] && match[16]) {
       // *italic*
-      out.push(<em key={k}>{renderInline(match[13], k)}</em>);
+      out.push(<em key={k}>{renderInline(match[16], k)}</em>);
     } else {
       out.push(match[0]);
     }

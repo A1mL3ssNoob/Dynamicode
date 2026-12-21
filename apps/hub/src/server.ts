@@ -1,3 +1,5 @@
+import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
@@ -48,6 +50,10 @@ const __dirname = path.dirname(__filename);
 const DEFAULT_STATIC_DIR = path.resolve(__dirname, '../../web/dist');
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
+const MAX_ATTACHMENT_BODY_BYTES = 16 * 1024 * 1024;
+const MAX_ATTACHMENT_DECODED_BYTES = 10 * 1024 * 1024;
+const CATALOG_SYNC_DEDUP_TTL_MS = 30_000;
+const SAFE_ATTACHMENT_ID_RE = /^[a-zA-Z0-9._-]+$/;
 
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -61,13 +67,194 @@ const MIME_TYPES: Record<string, string> = {
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.bmp': 'image/bmp',
   '.ico': 'image/x-icon',
+  '.pdf': 'application/pdf',
+  '.md': 'text/markdown; charset=utf-8',
+  '.csv': 'text/csv; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
+  '.zip': 'application/zip',
   '.woff': 'font/woff',
   '.woff2': 'font/woff2',
   '.ttf': 'font/ttf',
   '.txt': 'text/plain; charset=utf-8',
   '.map': 'application/json; charset=utf-8',
 };
+
+const MIME_TO_EXT: Record<string, string> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+  'image/bmp': 'bmp',
+  'image/svg+xml': 'svg',
+  'application/pdf': 'pdf',
+  'text/plain': 'txt',
+  'text/markdown': 'md',
+  'application/json': 'json',
+  'text/csv': 'csv',
+  'application/zip': 'zip',
+};
+
+const EXT_TO_MIME: Record<string, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  bmp: 'image/bmp',
+  svg: 'image/svg+xml',
+  pdf: 'application/pdf',
+  txt: 'text/plain',
+  md: 'text/markdown',
+  json: 'application/json',
+  csv: 'text/csv',
+  zip: 'application/zip',
+};
+
+function resolveAttachmentExtension(mimeType: string, name?: string): string {
+  const normalizedMime = mimeType.toLowerCase().split(';')[0]?.trim() ?? '';
+  if (MIME_TO_EXT[normalizedMime]) {
+    return MIME_TO_EXT[normalizedMime];
+  }
+  if (name) {
+    const ext = path.extname(name).replace(/^\./, '').toLowerCase();
+    if (/^[a-z0-9]{1,8}$/.test(ext)) {
+      return ext;
+    }
+  }
+  return 'bin';
+}
+
+function execFileCapture(
+  file: string,
+  args: string[],
+  timeoutMs = 120_000,
+): Promise<{ ok: boolean; stdout: string; stderr: string; code: number | null; notFound?: boolean }> {
+  return new Promise((resolve) => {
+    execFile(
+      file,
+      args,
+      { timeout: timeoutMs, maxBuffer: 1024 * 1024, windowsHide: false },
+      (err, stdout, stderr) => {
+        const outStr = typeof stdout === 'string' ? stdout : String(stdout ?? '');
+        const errStr = typeof stderr === 'string' ? stderr : String(stderr ?? '');
+        if (!err) {
+          resolve({ ok: true, stdout: outStr, stderr: errStr, code: 0 });
+          return;
+        }
+        const errno = err as NodeJS.ErrnoException & { code?: number | string };
+        if (errno.code === 'ENOENT') {
+          resolve({ ok: false, stdout: outStr, stderr: errStr, code: null, notFound: true });
+          return;
+        }
+        resolve({
+          ok: false,
+          stdout: outStr,
+          stderr: errStr || err.message,
+          code: typeof errno.code === 'number' ? errno.code : 1,
+        });
+      },
+    );
+  });
+}
+
+async function pickNativeDirectory(
+  initialDir?: string,
+): Promise<{ ok: boolean; path: string | null; cancelled: boolean; error?: string }> {
+  const safeInitial =
+    initialDir && initialDir.trim() && fs.existsSync(initialDir.trim())
+      ? initialDir.trim()
+      : undefined;
+
+  try {
+    if (process.platform === 'win32') {
+      const escapedInit = safeInitial ? safeInitial.replace(/'/g, "''") : '';
+      const script = [
+        '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+        'Add-Type -AssemblyName System.Windows.Forms',
+        '$dlg = New-Object System.Windows.Forms.FolderBrowserDialog',
+        '$dlg.Description = "Select Project Folder"',
+        '$dlg.ShowNewFolderButton = $true',
+        ...(escapedInit ? [`$dlg.SelectedPath = '${escapedInit}'`] : []),
+        '$res = $dlg.ShowDialog()',
+        'if ($res -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.SelectedPath }',
+      ].join('; ');
+      const r = await execFileCapture('powershell.exe', [
+        '-NoProfile',
+        '-NonInteractive',
+        '-STA',
+        '-Command',
+        script,
+      ]);
+      if (!r.ok) {
+        return { ok: false, path: null, cancelled: false, error: r.stderr || '无法打开文件夹选择器' };
+      }
+      const picked = r.stdout.trim();
+      return { ok: true, path: picked || null, cancelled: !picked };
+    }
+
+    if (process.platform === 'darwin') {
+      const escapedInit = safeInitial ? safeInitial.replace(/\\/g, '\\\\').replace(/"/g, '\\"') : '';
+      const osaExpr = escapedInit
+        ? `POSIX path of (choose folder default location (POSIX file "${escapedInit}"))`
+        : 'POSIX path of (choose folder)';
+      const r = await execFileCapture('osascript', ['-e', osaExpr]);
+      if (!r.ok) {
+        if (/User canceled|-128/i.test(r.stderr)) {
+          return { ok: true, path: null, cancelled: true };
+        }
+        return { ok: false, path: null, cancelled: false, error: r.stderr || '无法打开文件夹选择器' };
+      }
+      const picked = r.stdout.trim().replace(/\/+$/, '') || r.stdout.trim();
+      return { ok: true, path: picked || null, cancelled: !picked };
+    }
+
+    // Linux: try zenity, then kdialog
+    const zenityArgs = ['--file-selection', '--directory'];
+    if (safeInitial) {
+      zenityArgs.push(`--filename=${safeInitial.endsWith('/') ? safeInitial : `${safeInitial}/`}`);
+    }
+    const z = await execFileCapture('zenity', zenityArgs);
+    if (!z.notFound) {
+      if (z.ok) {
+        const picked = z.stdout.trim();
+        return { ok: true, path: picked || null, cancelled: !picked };
+      }
+      if (z.code === 1) {
+        return { ok: true, path: null, cancelled: true };
+      }
+    }
+
+    const kArgs = ['--getexistingdirectory', ...(safeInitial ? [safeInitial] : [])];
+    const k = await execFileCapture('kdialog', kArgs);
+    if (!k.notFound) {
+      if (k.ok) {
+        const picked = k.stdout.trim();
+        return { ok: true, path: picked || null, cancelled: !picked };
+      }
+      if (k.code === 1) {
+        return { ok: true, path: null, cancelled: true };
+      }
+    }
+
+    return {
+      ok: false,
+      path: null,
+      cancelled: false,
+      error: '系统未安装 zenity 或 kdialog，请手动输入目录路径',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      path: null,
+      cancelled: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
 
 export interface HubServerOptions {
   /** Override host bind address (defaults to `'127.0.0.1'`) */
@@ -190,7 +377,10 @@ function sendJson(
   res.end(payload);
 }
 
-function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+function readJsonBody(
+  req: IncomingMessage,
+  maxBytes = MAX_BODY_BYTES,
+): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
@@ -198,7 +388,7 @@ function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
     req.on('data', (chunk: Buffer | string) => {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       total += buf.length;
-      if (total > MAX_BODY_BYTES) {
+      if (total > maxBytes) {
         reject(new Error('Request body too large'));
         req.destroy();
         return;
@@ -514,10 +704,35 @@ export async function createHubServer(
 
   let closed = false;
   let catalogSyncInFlight: Promise<LiveCatalogSyncSummary> | null = null;
+  let lastCatalogSyncAt = 0;
+  let lastCatalogSyncSummary: LiveCatalogSyncSummary | null = null;
 
   const syncLiveCatalog = async (forceRefresh = false): Promise<LiveCatalogSyncSummary> => {
     if (catalogSyncInFlight && !forceRefresh) {
       return catalogSyncInFlight;
+    }
+
+    // Deduplicate back-to-back non-forced syncs (e.g. startup + embedded Worker connecting 1s later)
+    if (
+      !forceRefresh &&
+      lastCatalogSyncSummary &&
+      Date.now() - lastCatalogSyncAt < CATALOG_SYNC_DEDUP_TTL_MS
+    ) {
+      const workerAccounts = workerHub.collectConnectedCliAccounts();
+      const workerAuth = Array.from(
+        new Set(
+          workerAccounts
+            .filter((a) => a.authenticated === true && AI_MODEL_PROVIDERS.has(a.provider))
+            .map((a) => a.provider),
+        ),
+      ).sort();
+      const prevAuth = [...lastCatalogSyncSummary.authenticatedProviders].sort();
+      if (
+        lastCatalogSyncSummary.modelsCount > 0 ||
+        (workerAccounts.length === 0 || JSON.stringify(workerAuth) === JSON.stringify(prevAuth))
+      ) {
+        return lastCatalogSyncSummary;
+      }
     }
 
     const run = (async (): Promise<LiveCatalogSyncSummary> => {
@@ -575,12 +790,17 @@ export async function createHubServer(
         );
       }
 
-      return {
+      const summary: LiveCatalogSyncSummary = {
         cliAccounts,
         authenticatedProviders,
         modelsCount: catalog.models.length,
         warnings: catalog.warnings,
       };
+      if (!closed) {
+        lastCatalogSyncAt = Date.now();
+        lastCatalogSyncSummary = summary;
+      }
+      return summary;
     })();
 
     catalogSyncInFlight = run;
@@ -845,8 +1065,142 @@ export async function createHubServer(
       return;
     }
 
+    if (pathname === '/api/attachments' && method === 'POST') {
+      let body: Record<string, unknown>;
+      try {
+        body = await readJsonBody(req, MAX_ATTACHMENT_BODY_BYTES);
+      } catch (err) {
+        sendJson(req, res, 413, {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Request body too large',
+        });
+        return;
+      }
+
+      const rawData = typeof body.dataBase64 === 'string' ? body.dataBase64.trim() : '';
+      if (!rawData) {
+        sendJson(req, res, 400, { ok: false, error: 'Missing dataBase64' });
+        return;
+      }
+
+      let dataUriMime: string | undefined;
+      let base64Body = rawData;
+      const dataUriMatch = /^data:([^;,]+);base64,(.*)$/is.exec(rawData);
+      if (dataUriMatch) {
+        dataUriMime = dataUriMatch[1].trim().toLowerCase();
+        base64Body = dataUriMatch[2].trim();
+      }
+
+      const rawName = typeof body.name === 'string' ? body.name.trim() : '';
+      const providedMime =
+        typeof body.mimeType === 'string' && body.mimeType.trim()
+          ? body.mimeType.trim().toLowerCase()
+          : dataUriMime;
+      const extFromName = rawName ? path.extname(rawName).replace(/^\./, '').toLowerCase() : '';
+      const mimeType =
+        providedMime || EXT_TO_MIME[extFromName] || 'application/octet-stream';
+
+      const buf = Buffer.from(base64Body, 'base64');
+      if (buf.length === 0) {
+        sendJson(req, res, 400, { ok: false, error: 'Empty or invalid base64 payload' });
+        return;
+      }
+      if (buf.length > MAX_ATTACHMENT_DECODED_BYTES) {
+        sendJson(req, res, 413, {
+          ok: false,
+          error: `附件超过 10 MiB 大小限制（当前 ${(buf.length / (1024 * 1024)).toFixed(1)} MiB）`,
+        });
+        return;
+      }
+
+      const ext = resolveAttachmentExtension(mimeType, rawName);
+      const id = `att-${crypto.randomBytes(6).toString('hex')}`;
+      const fileId = `${id}.${ext}`;
+      const kind: 'image' | 'file' = mimeType.startsWith('image/') ? 'image' : 'file';
+      const safeName = rawName || fileId;
+
+      const attachmentsDir = path.join(kernel.config.homeDir, 'attachments');
+      await fs.promises.mkdir(attachmentsDir, { recursive: true });
+      const destPath = path.join(attachmentsDir, fileId);
+      const tmpPath = `${destPath}.tmp-${process.pid}-${Date.now()}`;
+      try {
+        await fs.promises.writeFile(tmpPath, buf);
+        await fs.promises.rename(tmpPath, destPath);
+      } catch (err) {
+        await fs.promises.unlink(tmpPath).catch(() => {});
+        sendJson(req, res, 500, {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Failed to store attachment',
+        });
+        return;
+      }
+
+      sendJson(req, res, 200, {
+        ok: true,
+        attachment: {
+          id: fileId,
+          kind,
+          name: safeName,
+          mimeType,
+          size: buf.length,
+          url: `/api/attachments/${fileId}`,
+          path: destPath,
+        },
+      });
+      return;
+    }
+
+    if (
+      pathname.startsWith('/api/attachments/') &&
+      (method === 'GET' || method === 'HEAD')
+    ) {
+      const fileId = pathname.slice('/api/attachments/'.length);
+      if (
+        !fileId ||
+        fileId.includes('..') ||
+        fileId === '.' ||
+        !SAFE_ATTACHMENT_ID_RE.test(fileId)
+      ) {
+        sendJson(req, res, 400, { ok: false, error: 'Invalid attachment id' });
+        return;
+      }
+
+      const attachmentsRoot = path.resolve(kernel.config.homeDir, 'attachments');
+      const targetPath = path.resolve(attachmentsRoot, fileId);
+      if (!targetPath.startsWith(attachmentsRoot + path.sep)) {
+        sendJson(req, res, 400, { ok: false, error: 'Invalid attachment path' });
+        return;
+      }
+
+      if (!fs.existsSync(targetPath) || !fs.statSync(targetPath).isFile()) {
+        sendJson(req, res, 404, { ok: false, error: 'Attachment not found' });
+        return;
+      }
+
+      serveStaticFile(res, targetPath, true, method === 'HEAD');
+      return;
+    }
+
+    if (pathname === '/api/fs/pick-dir' && method === 'POST') {
+      let body: Record<string, unknown> = {};
+      try {
+        body = await readJsonBody(req);
+      } catch {
+        // Optional body
+      }
+      const initialDir =
+        typeof body.initialDir === 'string' && body.initialDir.trim()
+          ? body.initialDir.trim()
+          : undefined;
+      const picked = await pickNativeDirectory(initialDir);
+      sendJson(req, res, 200, picked);
+      return;
+    }
+
     if (pathname === '/api/workspace/reset' && method === 'POST') {
       await commandHandler.abortAllActiveTurns({ reason: 'stop', clearProviderSessions: true });
+      lastCatalogSyncAt = 0;
+      lastCatalogSyncSummary = null;
       await kernel.resetWorkspace();
       await workerHub.reannounceConnectedWorkers();
       if (options.disableLiveCatalogFetch !== true) {
@@ -1052,8 +1406,8 @@ export async function createHubServer(
     });
   });
 
-  workerWss.on('connection', (socket) => {
-    workerHub.handleConnection(socket);
+  workerWss.on('connection', (socket, req) => {
+    workerHub.handleConnection(socket, req.socket.remoteAddress);
   });
 
   // 25s server WS ping/pong heartbeat reaping dead unresponsive Web sockets

@@ -1,5 +1,10 @@
 import React, { useEffect, useRef } from 'react';
-import type { ReasoningEffort, SessionViewMode, WorkspaceSnapshot } from '@dynamic/protocol';
+import type {
+  MessageAttachment,
+  ReasoningEffort,
+  SessionViewMode,
+  WorkspaceSnapshot,
+} from '@dynamic/protocol';
 import { Icon } from '../../components/Icons';
 import {
   EffortPicker,
@@ -187,7 +192,7 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
   const parentThread = session.thread ? getThreadById(session.thread, snapshot) : undefined;
   const currentModel = snapshot.models.find((m) => m.id === session.model);
   const currentEffort = clampEffort(
-    session.effort ?? snapshot.settings.mainEffort ?? 'high',
+    session.effort ?? snapshot.settings.mainEffort ?? 'medium',
     currentModel?.supportedEfforts,
   );
   const viewMode: SessionViewMode =
@@ -248,11 +253,18 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
         }
       : undefined;
 
-  const handleSend = async (text: string) => {
+  const handleSend = async (text: string, attachments?: MessageAttachment[]) => {
     pinToBottom();
+    const optimisticLabel =
+      text ||
+      (attachments && attachments.length > 0
+        ? attachments.some((a) => a.kind === 'image')
+          ? '[图片]'
+          : `[附件] ${attachments[0].name}`
+        : '');
     startOptimisticTurn(session.id, {
       sessionId: session.id,
-      prompt: text,
+      prompt: optimisticLabel,
       model: session.model,
       effort: currentEffort,
     });
@@ -262,6 +274,7 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
         id: session.id,
         text,
         effort: currentEffort,
+        ...(attachments && attachments.length > 0 ? { attachments } : {}),
       });
       if (!res.ok) {
         failOptimisticTurn(session.id, res.error || '发送失败，请检查引擎连接');
@@ -456,8 +469,22 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
           isRunning={isTurnActive(effectiveTurnState?.phase)}
           onStop={handleStopTurn}
           onSend={handleSend}
-          barLeft={
+          renderBarLeft={({ openImagePicker, openFilePicker }) => (
             <>
+              <button
+                type="button"
+                className="tool"
+                data-tip="添加图片或文件"
+                aria-label="添加附件"
+                onClick={(e) =>
+                  openMenu('attach', e.currentTarget, {
+                    onPickImages: openImagePicker,
+                    onPickFiles: openFilePicker,
+                  })
+                }
+              >
+                <Icon name="plus" size="sm" />
+              </button>
               <SelectButton
                 boxed
                 label={
@@ -475,7 +502,7 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
                 onClick={(e) => openMenu('sessDevice', e.currentTarget, { id: session.id })}
               />
             </>
-          }
+          )}
         />
       </div>
     </>

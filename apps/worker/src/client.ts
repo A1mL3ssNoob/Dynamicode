@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { z } from 'zod';
 import {
+  CliTurnAttachmentSchema,
   HandoffPacketSchema,
   ReasoningEffortSchema,
   SandboxModeSchema,
@@ -119,6 +120,8 @@ export interface WorkerDaemonOptions {
   cliRunner?: WorkerCliRunner;
   cliRunnerOptions?: WorkerCliRunnerOptions;
   capabilitiesOptions?: CapabilitiesDiscoveryOptions;
+  /** Pre-warm authenticated persistent providers (e.g. antigravity ACP) on start(). Defaults to true unless skipCliAccounts is set. */
+  prewarmProviders?: boolean;
   logger?: WorkerLogger;
   onStateChange?: (state: WorkerConnectionState) => void;
   env?: NodeJS.ProcessEnv;
@@ -228,6 +231,7 @@ export class WorkerDaemon {
   private readonly cliRunner: WorkerCliRunner;
   private readonly terminalManager: TerminalSessionManager;
   private readonly capabilitiesOptions: CapabilitiesDiscoveryOptions;
+  private readonly prewarmProviders: boolean;
   private readonly logger: WorkerLogger;
   private readonly onStateChange?: (state: WorkerConnectionState) => void;
 
@@ -267,6 +271,8 @@ export class WorkerDaemon {
       defaultCwd: this.defaultCwd,
       env: options.env ?? options.capabilitiesOptions?.env,
     };
+    this.prewarmProviders =
+      options.prewarmProviders ?? options.capabilitiesOptions?.skipCliAccounts !== true;
 
     this.terminalManager = new TerminalSessionManager({
       onData: (ptyId, data) => {
@@ -350,6 +356,14 @@ export class WorkerDaemon {
     const pending = (async () => {
       const discovered = await this.refreshCapabilities();
       if (!this.stopped) {
+        if (
+          this.prewarmProviders &&
+          discovered.device.cliAccounts?.some(
+            (acc) => acc.provider === 'antigravity' && acc.authenticated,
+          )
+        ) {
+          void this.cliRunner.prewarmProvider('antigravity').catch(() => {});
+        }
         this.connect();
       }
       return discovered;
@@ -924,7 +938,15 @@ export class WorkerDaemon {
         case 'cli.turn': {
           const sessionId = readString(p, 'sessionId') ?? job.sessionId ?? job.id;
           const model = readString(p, 'model');
-          const prompt = typeof p.prompt === 'string' ? p.prompt : undefined;
+          const attachments = Array.isArray(p.attachments)
+            ? z.array(CliTurnAttachmentSchema).parse(p.attachments)
+            : undefined;
+          const prompt =
+            typeof p.prompt === 'string'
+              ? p.prompt
+              : attachments && attachments.length > 0
+                ? ''
+                : undefined;
           if (!model || prompt === undefined) {
             throw new Error('cli.turn requires payload.model and payload.prompt');
           }
@@ -950,6 +972,7 @@ export class WorkerDaemon {
               provider,
               model,
               prompt,
+              ...(attachments && attachments.length > 0 ? { attachments } : {}),
               cwd,
               sandbox,
               effort,

@@ -980,4 +980,83 @@ describe('WorkerDaemon: WebSocket RPC dispatch, explicit sandbox opt-in, reconne
     await daemon.stop();
     expect(daemon.getState()).toBe('stopped');
   }, 15_000);
+
+  it('forwards cli.turn attachments cleanly and delegates prewarmProvider to native driver', async () => {
+    const root = await createTempDir('dynamic-att-');
+    let capturedAttachments: unknown;
+    let capturedPrompt: string | undefined;
+    let prewarmCalled = false;
+
+    const mockAntigravityDriver: CliProviderAdapter & { prewarm(): Promise<boolean> } = {
+      provider: 'antigravity',
+      probe: async () => ({
+        provider: 'antigravity',
+        installed: true,
+        supportsStreaming: true,
+        supportsResume: true,
+        supportsAcp: true,
+        defaultSandbox: 'workspace-write',
+      }),
+      prewarm: async () => {
+        prewarmCalled = true;
+        return true;
+      },
+      runTurn: async (req, onChunk) => {
+        capturedPrompt = req.prompt;
+        capturedAttachments = req.attachments;
+        onChunk({ kind: 'text', text: 'Reviewed attached screenshot.' });
+        onChunk({ kind: 'done', exitCode: 0 });
+        return { ok: true, text: 'Reviewed attached screenshot.', exitCode: 0 };
+      },
+    };
+
+    const cliRunner = new WorkerCliRunner({
+      gatewayOptions: {
+        drivers: { antigravity: mockAntigravityDriver },
+      },
+    });
+
+    expect(await cliRunner.prewarmProvider('antigravity')).toBe(true);
+    expect(prewarmCalled).toBe(true);
+
+    const daemon = new WorkerDaemon({
+      hubUrl: 'ws://127.0.0.1:5173/ws/worker',
+      workerId: 'worker-att-node',
+      defaultCwd: root,
+      cliRunner,
+      capabilitiesOptions: { skipTailscale: true, skipCliAccounts: true, cliTimeoutMs: 1000 },
+    });
+
+    const sampleAttachments = [
+      {
+        id: 'att-img-1.png',
+        kind: 'image' as const,
+        name: 'screenshot.png',
+        mimeType: 'image/png',
+        size: 128,
+        url: '/api/attachments/att-img-1.png',
+        path: path.join(root, 'screenshot.png'),
+        dataBase64: 'iVBORw0KGgo=',
+      },
+    ];
+
+    const res = await daemon.executeJob({
+      id: 'job-cli-attachments',
+      kind: 'cli.turn',
+      sessionId: 'sess-att-1',
+      repoPath: root,
+      payload: {
+        model: 'google/gemini-2.5-pro',
+        provider: 'antigravity',
+        prompt: '',
+        attachments: sampleAttachments,
+      },
+    });
+
+    expect(res.ok).toBe(true);
+    expect(capturedPrompt).toBe('');
+    expect(capturedAttachments).toEqual(sampleAttachments);
+
+    await daemon.stop();
+  }, 15_000);
 });

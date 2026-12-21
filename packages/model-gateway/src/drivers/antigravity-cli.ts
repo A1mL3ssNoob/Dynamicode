@@ -3,6 +3,7 @@ import {
   type CliProviderAdapter,
   type CliProviderCapabilities,
   type CliStreamChunk,
+  type CliTurnAttachment,
   type CliTurnRequest,
   type CliTurnResult,
   type ModelPrice,
@@ -17,6 +18,8 @@ import {
   composePromptWithContext,
   createLineSplitter,
   createThinkingDeltaFilter,
+  formatAttachmentFallbackNotes,
+  resolveAttachmentImageBase64,
   spawnCliProcess,
   terminateChildProcess,
   type SpawnedCliHandle,
@@ -33,11 +36,13 @@ import {
 
 export interface AntigravityCliDriverOptions {
   binaryName?: string;
-  /** Override base CLI args (default: ['acp', '--stdio']) — useful for mock stdio ACP tests */
+  /** Override base CLI args (default: ['acp', '--stdio', '--disable-telemetry']) — useful for mock stdio ACP tests */
   args?: string[];
-  /** Enable persistent warm ACP session pool (defaults to true for real `antigravity` CLI) */
+  /** Enable persistent warm session / server reuse (defaults to true for real `antigravity` CLI) */
   enablePool?: boolean;
-  /** Idle eviction TTL in ms for warm ACP sessions (default: 30 minutes) */
+  /** Explicitly opt into or out of the shared multiplexed `SharedAntigravityAcpServer` */
+  useSharedServer?: boolean;
+  /** Idle eviction TTL in ms for warm ACP servers (default: 30 minutes) */
   idleTtlMs?: number;
   prices?: Record<string, ModelPrice>;
 }
@@ -84,7 +89,13 @@ export interface DiscoverAntigravityAcpOptions {
   cwd?: string;
   timeoutMs?: number;
   env?: Record<string, string>;
+  /** Reuse the module-level SharedAntigravityAcpServer (defaults to true when binaryName==='antigravity' & no custom args/env) */
+  useSharedServer?: boolean;
 }
+
+export type AntigravityPromptBlock =
+  | { type: 'text'; text: string }
+  | { type: 'image'; data: string; mimeType: string };
 
 interface JsonRpcMessage {
   jsonrpc?: string;
@@ -150,6 +161,7 @@ const ANTIGRAVITY_SPEED_ENV: Record<string, string> = {
 
 const ANTIGRAVITY_POOL_IDLE_TTL_MS = 30 * 60_000;
 const ANTIGRAVITY_CANCEL_SETTLE_MS = 500;
+const ANTIGRAVITY_DEFAULT_ACP_ARGS = ['acp', '--stdio', '--disable-telemetry'] as const;
 
 function normalizeEffortToken(raw: string): ReasoningEffort | undefined {
   const lowered = raw.trim().toLowerCase().replace(/[\s_-]+/g, '');
@@ -230,6 +242,21 @@ function findConfigOptions(rawConfigOptions: AcpConfigOption[]): {
       /effort|thought|reasoning/i.test(opt.name ?? ''),
   );
   return { modelConfigOption, effortConfigOption };
+}
+
+function applyConfigOptionsUpdate(
+  currentMeta: AntigravityAcpSessionMeta,
+  rawConfigOptions: AcpConfigOption[],
+): AntigravityAcpSessionMeta {
+  if (rawConfigOptions.length === 0) return currentMeta;
+  const found = findConfigOptions(rawConfigOptions);
+  return {
+    ...currentMeta,
+    currentModelId: found.modelConfigOption?.currentValue ?? currentMeta.currentModelId,
+    rawConfigOptions,
+    modelConfigOption: found.modelConfigOption ?? currentMeta.modelConfigOption,
+    effortConfigOption: found.effortConfigOption ?? currentMeta.effortConfigOption,
+  };
 }
 
 /**
@@ -463,6 +490,43 @@ export function selectAcpPermissionOption(
   return preferred ? getOptionId(preferred) : undefined;
 }
 
+/**
+ * Build native ACP multimodal `prompt: ContentBlock[]` (T3 Code `buildAntigravityPrompt` aligned).
+ * Appends native `{ type: 'image', data, mimeType }` for image attachments and path references for files.
+ */
+export async function buildAntigravityPromptBlocks(
+  promptText: string,
+  attachments?: CliTurnAttachment[],
+): Promise<AntigravityPromptBlock[]> {
+  const imageBlocks: Array<{ type: 'image'; data: string; mimeType: string }> = [];
+  const fallbackAttachments: CliTurnAttachment[] = [];
+
+  for (const att of attachments ?? []) {
+    const resolved = await resolveAttachmentImageBase64(att);
+    if (resolved) {
+      imageBlocks.push({
+        type: 'image',
+        data: resolved.data,
+        mimeType: resolved.mimeType,
+      });
+    } else {
+      fallbackAttachments.push(att);
+    }
+  }
+
+  const fallbackNotes = formatAttachmentFallbackNotes(fallbackAttachments, { includeImages: true });
+  const trimmedText = promptText.trim();
+  const baseText =
+    trimmedText.length > 0
+      ? trimmedText
+      : imageBlocks.length > 0 || fallbackNotes.length > 0
+        ? '请查看附带的图片/文件。'
+        : promptText;
+  const finalText = fallbackNotes ? `${baseText}\n\n${fallbackNotes}` : baseText;
+
+  return [{ type: 'text', text: finalText }, ...imageBlocks];
+}
+
 function extractAcpContentText(obj: Record<string, unknown>): string {
   if (typeof obj.text === 'string') return obj.text;
   if (typeof obj.thinking === 'string') return obj.thinking;
@@ -497,9 +561,8 @@ export interface ParseAcpUpdateOptions {
 
 /**
  * Pure parser for ACP `session/update` notifications (supporting both ACP v1 `sessionUpdate`
- * and v2 `type`, plus string or `{ type: 'text', text }` content blocks).
- * Preserves whitespace/newlines in thinking deltas once non-whitespace thinking starts,
- * and normalizes all tool activities cleanly.
+ * and v2 `type`, plus string or `{ type: 'text', text }` content blocks, `usage_update`,
+ * and `config_option_update`).
  */
 export function parseAcpSessionUpdate(
   params: Record<string, unknown>,
@@ -508,6 +571,7 @@ export function parseAcpSessionUpdate(
   chunks: CliStreamChunk[];
   textDelta?: string;
   usage?: TurnUsageRaw;
+  configOptions?: AcpConfigOption[];
 } {
   const chunks: CliStreamChunk[] = [];
   let textDelta: string | undefined;
@@ -523,6 +587,18 @@ export function parseAcpSessionUpdate(
       : typeof update.type === 'string'
         ? update.type
         : '';
+
+  if (kind === 'config_option_update') {
+    const rawOpts = Array.isArray(update.configOptions)
+      ? update.configOptions
+      : Array.isArray(params.configOptions)
+        ? params.configOptions
+        : [];
+    return {
+      chunks,
+      configOptions: parseConfigOptionsArray(rawOpts),
+    };
+  }
 
   if (kind === 'usage_update') {
     const usage = extractAcpPromptUsage(update);
@@ -638,10 +714,7 @@ export function parseAcpSessionUpdate(
     if (isForwardedSubagentToolCall(callId)) return { chunks };
     const status = typeof update.status === 'string' ? update.status.toLowerCase() : '';
     const exitCode = extractToolExitCode(update.rawOutput);
-    const out =
-      typeof update.rawOutput === 'string'
-        ? update.rawOutput
-        : fallbackOut;
+    const out = typeof update.rawOutput === 'string' ? update.rawOutput : fallbackOut;
 
     if (
       kind === 'tool_result' ||
@@ -769,12 +842,12 @@ export function extractAcpPromptUsage(
 }
 
 /**
- * Official `agy acp --stdio` argument builder.
+ * Official `agy acp --stdio --disable-telemetry` argument builder.
  * Never passes Claude-only `--dangerously-skip-permissions` or `--sandbox`.
  */
 export function buildAntigravityAcpArgs(
   _sandbox: SandboxMode = 'workspace-write',
-  baseArgs: string[] = ['acp', '--stdio'],
+  baseArgs: readonly string[] = ANTIGRAVITY_DEFAULT_ACP_ARGS,
 ): string[] {
   return [...baseArgs];
 }
@@ -785,202 +858,68 @@ function isAcpAuthError(err: unknown): boolean {
   return /auth|not signed in|sign.?in|login required|unauthenticated|-32000/i.test(msg);
 }
 
+function isMethodNotSupportedError(err: unknown): boolean {
+  if (err instanceof JsonRpcError && err.code === -32601) return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /method not found|not supported|-32601/i.test(msg);
+}
+
 function isEnoentError(err: unknown): boolean {
   return Boolean(
     err && typeof err === 'object' && 'code' in err && (err as { code?: unknown }).code === 'ENOENT',
   );
 }
 
-/**
- * Spawn `agy acp --stdio` briefly (default timeout 30s), perform `initialize` + `session/new`,
- * and discover Antigravity's real authenticated subscription models and reasoning effort options.
- */
-export async function discoverAntigravityAcpModels(
-  options: DiscoverAntigravityAcpOptions = {},
-): Promise<AntigravityAcpDiscoveryResult> {
-  const binaryName = options.binaryName ?? 'antigravity';
-  const detected = await detectCli(binaryName, { env: options.env });
-  if (!detected.installed || !detected.binaryPath) {
-    return {
-      models: [],
-      rawConfigOptions: [],
-      authenticated: false,
-      error: 'CLI agy 未安装',
-    };
-  }
-
-  const timeoutMs = options.timeoutMs ?? 30_000;
-  const args = options.args ?? ['acp', '--stdio'];
-  const spawned = spawnCliProcess(detected.binaryPath, args, {
-    cwd: options.cwd ?? process.cwd(),
-    env: { ...ANTIGRAVITY_SPEED_ENV, ...(options.env ?? {}) },
-    timeoutMs,
+function shouldAttemptEagerOauthPersonal(initResult: Record<string, unknown>): boolean {
+  const authMethods = initResult.authMethods;
+  if (authMethods === undefined || authMethods === null) return true;
+  if (!Array.isArray(authMethods)) return true;
+  if (authMethods.length === 0) return false;
+  return authMethods.some((entry) => {
+    if (typeof entry === 'string') return entry === 'oauth-personal';
+    if (entry && typeof entry === 'object') {
+      const obj = entry as Record<string, unknown>;
+      return obj.id === 'oauth-personal' || obj.methodId === 'oauth-personal';
+    }
+    return false;
   });
-
-  let nextId = 1;
-  const pending = new Map<
-    number,
-    { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void }
-  >();
-  let settled = false;
-  const stderrChunks: string[] = [];
-
-  const writeMsg = (payload: Record<string, unknown>): void => {
-    if (spawned.child.stdin && !spawned.child.stdin.destroyed) {
-      spawned.child.stdin.write(`${JSON.stringify(payload)}\n`, 'utf8');
-    }
-  };
-
-  const sendRequest = (
-    method: string,
-    params?: Record<string, unknown>,
-  ): Promise<Record<string, unknown>> => {
-    const id = nextId++;
-    return new Promise((resolve, reject) => {
-      pending.set(id, { resolve, reject });
-      writeMsg({ jsonrpc: '2.0', id, method, params });
-    });
-  };
-
-  const rejectAll = (err: Error): void => {
-    for (const [, w] of pending) w.reject(err);
-    pending.clear();
-  };
-
-  const splitter = createLineSplitter((line) => {
-    const trimmed = line.trim();
-    if (!trimmed) return;
-    let msg: JsonRpcMessage;
-    try {
-      msg = JSON.parse(trimmed) as JsonRpcMessage;
-    } catch {
-      return;
-    }
-
-    if (typeof msg.id === 'number' && !msg.method && pending.has(msg.id)) {
-      const waiter = pending.get(msg.id)!;
-      pending.delete(msg.id);
-      if (msg.error) {
-        waiter.reject(
-          new JsonRpcError(
-            formatJsonRpcErrorMessage(msg.error),
-            msg.error.code,
-            msg.error.data,
-          ),
-        );
-      } else {
-        waiter.resolve(msg.result ?? {});
-      }
-      return;
-    }
-
-    if (msg.id !== undefined && msg.id !== null && typeof msg.method === 'string') {
-      writeMsg({
-        jsonrpc: '2.0',
-        id: msg.id,
-        error: { code: -32601, message: 'Method not supported by client' },
-      });
-    }
-  });
-
-  spawned.child.stdout?.on('data', (buf: Buffer) => splitter.push(buf));
-  spawned.child.stderr?.on('data', (buf: Buffer) => stderrChunks.push(buf.toString('utf8')));
-  spawned.child.on('error', (err) => {
-    if (isEnoentError(err)) {
-      invalidateCliCache('antigravity');
-      invalidateCliCache('agy');
-    }
-    rejectAll(err);
-  });
-  spawned.child.on('close', (code) => {
-    splitter.flush();
-    if (!settled) {
-      const detail = stderrChunks.join('').trim();
-      rejectAll(new Error(detail || `agy acp exited with code ${code ?? 1}`));
-    }
-  });
-
-  try {
-    await sendRequest('initialize', {
-      protocolVersion: 1,
-      clientCapabilities: {},
-      clientInfo: { name: 'dynamicode', version: DYNAMICODE_VERSION },
-    });
-
-    let sessionRes: Record<string, unknown>;
-    try {
-      sessionRes = await sendRequest('session/new', {
-        cwd: options.cwd ?? process.cwd(),
-        mcpServers: [],
-      });
-    } catch (err) {
-      if (!isAcpAuthError(err)) throw err;
-      // Try eager authenticate once before reporting login required
-      try {
-        await sendRequest('authenticate', { methodId: 'oauth-personal' });
-        sessionRes = await sendRequest('session/new', {
-          cwd: options.cwd ?? process.cwd(),
-          mcpServers: [],
-        });
-      } catch {
-        throw err;
-      }
-    }
-
-    settled = true;
-    const meta = extractModelsFromAcpSessionNew(sessionRes);
-    return {
-      models: meta.models,
-      rawConfigOptions: meta.rawConfigOptions,
-      authenticated: true,
-    };
-  } catch (err) {
-    settled = true;
-    if (isAcpAuthError(err)) {
-      return {
-        models: [],
-        rawConfigOptions: [],
-        authenticated: false,
-        error: 'Antigravity 尚未登录，请先运行 agy login 完成 Google 登录',
-      };
-    }
-    return {
-      models: [],
-      rawConfigOptions: [],
-      authenticated: false,
-      error: err instanceof Error ? err.message : String(err),
-    };
-  } finally {
-    spawned.dispose();
-    spawned.child.stdin?.end();
-    terminateChildProcess(spawned.child);
-  }
 }
 
 interface ActiveTurnHooks {
   sandbox: SandboxMode;
   loadingHistory: boolean;
-  toolTracker: ReturnType<typeof createAcpToolStateTracker>;
-  thinkingFilter: ReturnType<typeof createThinkingDeltaFilter>;
   onUpdate: (updateParams: Record<string, unknown>) => void;
 }
 
-class WarmAntigravityAcpRuntime implements PoolableRuntime {
+interface MultiplexedAcpSession {
+  logicalKey?: string;
+  acpSessionId: string;
+  sessionMeta: AntigravityAcpSessionMeta;
+  appliedModelId?: string;
+  appliedEffortValue?: string;
+  activeTurn?: ActiveTurnHooks;
+}
+
+/**
+ * Long-lived shared `agy acp --stdio --disable-telemetry` server multiplexing multiple
+ * ACP sessions on ONE warm process (30-minute idle eviction), avoiding repeated 1GB unpacks,
+ * Go LS boots, `initialize`, and `authenticate` handshakes!
+ */
+export class SharedAntigravityAcpServer implements PoolableRuntime {
   private readonly spawned: SpawnedCliHandle;
   private readonly pending = new Map<
     number,
     { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void }
   >();
+  private readonly sessions = new Map<string, MultiplexedAcpSession>();
+  private readonly logicalKeyToAcpId = new Map<string, string>();
   private readonly stderrChunks: string[] = [];
   private nextRpcId = 1;
   private alive = true;
   private disposed = false;
-  private activeTurn?: ActiveTurnHooks;
-
-  acpSessionId?: string;
-  sessionMeta: AntigravityAcpSessionMeta = { models: [], rawConfigOptions: [] };
-  appliedModelId?: string;
-  appliedEffortValue?: string;
+  private readyPromise?: Promise<void>;
+  initialized = false;
+  authenticated = false;
 
   constructor(
     binaryPath: string,
@@ -1020,10 +959,6 @@ class WarmAntigravityAcpRuntime implements PoolableRuntime {
 
   isAlive(): boolean {
     return this.alive && !this.disposed && this.spawned.child.exitCode === null;
-  }
-
-  setActiveTurn(hooks?: ActiveTurnHooks): void {
-    this.activeTurn = hooks;
   }
 
   writeJsonRpc(payload: Record<string, unknown>): void {
@@ -1067,22 +1002,90 @@ class WarmAntigravityAcpRuntime implements PoolableRuntime {
     });
   }
 
-  sendCancel(): void {
-    if (!this.acpSessionId) return;
+  /**
+   * Perform `initialize` (`protocolVersion: 2`) + eager `authenticate({ methodId: 'oauth-personal' })`
+   * ONCE per shared server (deduplicated across concurrent callers).
+   */
+  async ensureReady(timeoutMs = 30_000): Promise<void> {
+    if (this.initialized && this.authenticated) return;
+    if (this.readyPromise) return this.readyPromise;
+
+    const run = (async () => {
+      const initRes = await this.sendRequest(
+        'initialize',
+        {
+          protocolVersion: 2,
+          clientCapabilities: {},
+          clientInfo: { name: 'dynamicode', version: DYNAMICODE_VERSION },
+        },
+        timeoutMs,
+      );
+      this.initialized = true;
+
+      if (shouldAttemptEagerOauthPersonal(initRes)) {
+        try {
+          await this.sendRequest(
+            'authenticate',
+            { methodId: 'oauth-personal' },
+            Math.min(timeoutMs, 10_000),
+          );
+          this.authenticated = true;
+        } catch (authErr) {
+          if (isMethodNotSupportedError(authErr)) {
+            // Mock / older ACP servers without `authenticate` RPC — continue to `session/new`
+            this.authenticated = true;
+          } else if (isAcpAuthError(authErr)) {
+            this.authenticated = false;
+            throw authErr;
+          } else {
+            // Non-auth error on eager authenticate — let `session/new` be the source of truth
+            this.authenticated = true;
+          }
+        }
+      } else {
+        this.authenticated = true;
+      }
+    })();
+
+    this.readyPromise = run;
+    try {
+      await run;
+    } catch (err) {
+      this.readyPromise = undefined;
+      throw err;
+    }
+  }
+
+  getSessionByLogicalKey(logicalKey: string): MultiplexedAcpSession | undefined {
+    const acpId = this.logicalKeyToAcpId.get(logicalKey);
+    if (!acpId) return undefined;
+    return this.sessions.get(acpId);
+  }
+
+  registerSession(session: MultiplexedAcpSession): void {
+    this.sessions.set(session.acpSessionId, session);
+    if (session.logicalKey) {
+      this.logicalKeyToAcpId.set(session.logicalKey, session.acpSessionId);
+    }
+  }
+
+  removeSession(acpSessionId: string): void {
+    const existing = this.sessions.get(acpSessionId);
+    if (existing?.logicalKey && this.logicalKeyToAcpId.get(existing.logicalKey) === acpSessionId) {
+      this.logicalKeyToAcpId.delete(existing.logicalKey);
+    }
+    this.sessions.delete(acpSessionId);
+  }
+
+  sendCancel(acpSessionId: string): void {
     this.writeJsonRpc({
       jsonrpc: '2.0',
       method: 'session/cancel',
-      params: { sessionId: this.acpSessionId },
+      params: { sessionId: acpSessionId },
     });
   }
 
-  /**
-   * Wait briefly for any in-flight output/activity, resetting idle timer on stdout/stderr.
-   */
-  attachTurnTimeout(
-    timeoutMs: number | undefined,
-    onTimeout: () => void,
-  ): () => void {
+  attachTurnTimeout(timeoutMs: number | undefined, onTimeout: () => void): () => void {
     if (!timeoutMs || timeoutMs <= 0) return () => {};
     const useIdleMode = timeoutMs >= 30_000;
     let idleHandle: NodeJS.Timeout | undefined;
@@ -1114,6 +1117,21 @@ class WarmAntigravityAcpRuntime implements PoolableRuntime {
     return () => {
       if (wallHandle) clearTimeout(wallHandle);
     };
+  }
+
+  private resolveTargetSession(params?: Record<string, unknown>): MultiplexedAcpSession | undefined {
+    const sid =
+      params && typeof params.sessionId === 'string' && params.sessionId
+        ? params.sessionId
+        : undefined;
+    if (sid && this.sessions.has(sid)) {
+      return this.sessions.get(sid);
+    }
+    // Fallback to the sole active session when a mock omits `params.sessionId`
+    const active = Array.from(this.sessions.values()).filter((s) => Boolean(s.activeTurn));
+    if (active.length === 1) return active[0];
+    if (this.sessions.size === 1) return Array.from(this.sessions.values())[0];
+    return undefined;
   }
 
   private rejectAllPending(err: Error): void {
@@ -1150,12 +1168,13 @@ class WarmAntigravityAcpRuntime implements PoolableRuntime {
       return;
     }
 
-    // Bidirectional server-to-client JSON-RPC request (MUST ALWAYS reply so server never hangs!)
+    // Bidirectional server-to-client JSON-RPC request routed by `params.sessionId`
     if (msg.id !== undefined && msg.id !== null && typeof msg.method === 'string') {
       if (msg.method === 'session/request_permission') {
+        const target = this.resolveTargetSession(msg.params);
         const optionId = selectAcpPermissionOption(
           msg.params ?? {},
-          this.activeTurn?.sandbox ?? 'workspace-write',
+          target?.activeTurn?.sandbox ?? 'workspace-write',
         );
         this.writeJsonRpc({
           jsonrpc: '2.0',
@@ -1174,10 +1193,44 @@ class WarmAntigravityAcpRuntime implements PoolableRuntime {
       return;
     }
 
-    // Streaming notifications
+    // Streaming `session/update` notifications routed by `params.sessionId`
     if (msg.method === 'session/update' && msg.params) {
-      if (this.activeTurn && !this.activeTurn.loadingHistory) {
-        this.activeTurn.onUpdate(msg.params);
+      const target = this.resolveTargetSession(msg.params);
+      if (!target) return;
+
+      // Always track live `config_option_update` notifications on the session (even if idle!)
+      const updateObj =
+        msg.params.update && typeof msg.params.update === 'object'
+          ? (msg.params.update as Record<string, unknown>)
+          : msg.params;
+      const updateKind =
+        typeof updateObj.sessionUpdate === 'string'
+          ? updateObj.sessionUpdate
+          : typeof updateObj.type === 'string'
+            ? updateObj.type
+            : '';
+
+      if (updateKind === 'config_option_update') {
+        const rawOpts = Array.isArray(updateObj.configOptions)
+          ? updateObj.configOptions
+          : Array.isArray(msg.params.configOptions)
+            ? msg.params.configOptions
+            : [];
+        const parsedOpts = parseConfigOptionsArray(rawOpts);
+        if (parsedOpts.length > 0) {
+          target.sessionMeta = applyConfigOptionsUpdate(target.sessionMeta, parsedOpts);
+          if (target.sessionMeta.modelConfigOption?.currentValue) {
+            target.appliedModelId = target.sessionMeta.modelConfigOption.currentValue;
+          }
+          if (target.sessionMeta.effortConfigOption?.currentValue) {
+            target.appliedEffortValue = target.sessionMeta.effortConfigOption.currentValue;
+          }
+        }
+        return;
+      }
+
+      if (target.activeTurn && !target.activeTurn.loadingHistory) {
+        target.activeTurn.onUpdate(msg.params);
       }
     }
   }
@@ -1186,8 +1239,9 @@ class WarmAntigravityAcpRuntime implements PoolableRuntime {
     if (this.disposed) return;
     this.disposed = true;
     this.alive = false;
-    this.activeTurn = undefined;
-    this.rejectAllPending(new Error('agy acp runtime disposed'));
+    this.sessions.clear();
+    this.logicalKeyToAcpId.clear();
+    this.rejectAllPending(new Error('agy acp shared server disposed'));
     this.spawned.dispose();
     try {
       this.spawned.child.stdin?.end();
@@ -1198,24 +1252,160 @@ class WarmAntigravityAcpRuntime implements PoolableRuntime {
   }
 }
 
+const sharedAntigravityServers = new WarmSessionPool<SharedAntigravityAcpServer>(
+  ANTIGRAVITY_POOL_IDLE_TTL_MS,
+);
+
+function getSharedServerKey(binaryPath: string, args: string[]): string {
+  return `${binaryPath}\0${args.join('\0')}`;
+}
+
+function acquireSharedAntigravityServer(
+  binaryPath: string,
+  args: string[],
+  cwd: string,
+  env?: Record<string, string>,
+): { server: SharedAntigravityAcpServer; key: string } {
+  const key = getSharedServerKey(binaryPath, args);
+  let server = sharedAntigravityServers.get(key);
+  if (!server) {
+    server = new SharedAntigravityAcpServer(binaryPath, args, cwd, env);
+    sharedAntigravityServers.set(key, server);
+  } else {
+    sharedAntigravityServers.touch(key);
+  }
+  return { server, key };
+}
+
 /**
- * Official Google Antigravity (`agy acp --stdio`) BYOS CLI adapter speaking JSON-RPC 2.0 ACP,
- * backed by a 30-minute idle-evicted persistent warm session pool.
+ * Cleanly dispose all module-level shared `SharedAntigravityAcpServer` processes.
+ * Called automatically by `AntigravityCliDriver.dispose()` and safe to call on Hub/Worker shutdown or in tests.
+ */
+export function disposeSharedAntigravityServers(): void {
+  sharedAntigravityServers.disposeAll();
+}
+
+/**
+ * Discover Antigravity's real authenticated subscription models and reasoning effort options.
+ * When using the default real `antigravity` CLI (no custom args/env), reuses the module-level
+ * `SharedAntigravityAcpServer` and leaves it alive & hot so Turn 1 has 0ms cold-start latency!
+ */
+export async function discoverAntigravityAcpModels(
+  options: DiscoverAntigravityAcpOptions = {},
+): Promise<AntigravityAcpDiscoveryResult> {
+  const binaryName = options.binaryName ?? 'antigravity';
+  const detected = await detectCli(binaryName, { env: options.env });
+  if (!detected.installed || !detected.binaryPath) {
+    return {
+      models: [],
+      rawConfigOptions: [],
+      authenticated: false,
+      error: 'CLI agy 未安装',
+    };
+  }
+
+  const timeoutMs = options.timeoutMs ?? 30_000;
+  const args = options.args ?? [...ANTIGRAVITY_DEFAULT_ACP_ARGS];
+  const useShared =
+    options.useSharedServer ??
+    (binaryName === 'antigravity' && options.args === undefined && options.env === undefined);
+
+  let server: SharedAntigravityAcpServer;
+  let sharedKey: string | undefined;
+
+  if (useShared) {
+    const acquired = acquireSharedAntigravityServer(
+      detected.binaryPath,
+      args,
+      options.cwd ?? process.cwd(),
+      options.env,
+    );
+    server = acquired.server;
+    sharedKey = acquired.key;
+  } else {
+    server = new SharedAntigravityAcpServer(
+      detected.binaryPath,
+      args,
+      options.cwd ?? process.cwd(),
+      options.env,
+    );
+  }
+
+  try {
+    await server.ensureReady(timeoutMs);
+
+    const sessionRes = await server.sendRequest(
+      'session/new',
+      {
+        cwd: options.cwd ?? process.cwd(),
+        mcpServers: [],
+      },
+      timeoutMs,
+    );
+
+    const meta = extractModelsFromAcpSessionNew(sessionRes);
+    if (sharedKey) {
+      sharedAntigravityServers.touch(sharedKey);
+    }
+    return {
+      models: meta.models,
+      rawConfigOptions: meta.rawConfigOptions,
+      authenticated: true,
+    };
+  } catch (err) {
+    if (sharedKey && (!server.isAlive() || isAcpAuthError(err))) {
+      sharedAntigravityServers.evict(sharedKey);
+    }
+    if (isAcpAuthError(err)) {
+      return {
+        models: [],
+        rawConfigOptions: [],
+        authenticated: false,
+        error: 'Antigravity 尚未登录，请先运行 agy login 完成 Google 登录',
+      };
+    }
+    return {
+      models: [],
+      rawConfigOptions: [],
+      authenticated: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    if (!useShared) {
+      server.dispose();
+    }
+  }
+}
+
+/**
+ * Official Google Antigravity (`agy acp --stdio --disable-telemetry`) BYOS CLI adapter speaking
+ * JSON-RPC 2.0 ACP v2, multiplexing sessions on a shared 30-min warm `SharedAntigravityAcpServer`
+ * and supporting native multimodal image attachments.
  */
 export class AntigravityCliDriver implements CliProviderAdapter {
   readonly provider = 'antigravity' as const;
   private readonly binaryName: string;
   private readonly baseArgs: string[];
-  private readonly enablePool: boolean;
-  private readonly pool: WarmSessionPool<WarmAntigravityAcpRuntime>;
+  private readonly useSharedServer: boolean;
+  private readonly enableLocalPool: boolean;
+  private readonly localPool: WarmSessionPool<SharedAntigravityAcpServer>;
   private prices?: Record<string, ModelPrice>;
 
   constructor(options: AntigravityCliDriverOptions = {}) {
     this.binaryName = options.binaryName ?? 'antigravity';
-    this.baseArgs = options.args ?? ['acp', '--stdio'];
-    this.enablePool =
-      options.enablePool ?? (this.binaryName === 'antigravity' && options.args === undefined);
-    this.pool = new WarmSessionPool<WarmAntigravityAcpRuntime>(
+    this.baseArgs = options.args ?? [...ANTIGRAVITY_DEFAULT_ACP_ARGS];
+    const isDefaultRealCli = this.binaryName === 'antigravity' && options.args === undefined;
+    if (options.enablePool === false) {
+      this.useSharedServer = false;
+      this.enableLocalPool = false;
+    } else if (options.useSharedServer !== undefined) {
+      this.useSharedServer = options.useSharedServer;
+      this.enableLocalPool = !options.useSharedServer && options.enablePool === true;
+    } else {
+      this.useSharedServer = isDefaultRealCli;
+      this.enableLocalPool = !isDefaultRealCli && options.enablePool === true;
+    }
+    this.localPool = new WarmSessionPool<SharedAntigravityAcpServer>(
       options.idleTtlMs ?? ANTIGRAVITY_POOL_IDLE_TTL_MS,
     );
     this.prices = options.prices;
@@ -1226,7 +1416,10 @@ export class AntigravityCliDriver implements CliProviderAdapter {
   }
 
   dispose(): void {
-    this.pool.disposeAll();
+    this.localPool.disposeAll();
+    if (this.useSharedServer) {
+      disposeSharedAntigravityServers();
+    }
   }
 
   async probe(): Promise<CliProviderCapabilities> {
@@ -1243,21 +1436,33 @@ export class AntigravityCliDriver implements CliProviderAdapter {
     };
   }
 
-  private async initializeRuntime(
-    runtime: WarmAntigravityAcpRuntime,
+  /**
+   * Pre-warm the shared `agy acp --stdio --disable-telemetry` server (`initialize` + eager `authenticate`)
+   * so the user's first turn has zero cold-start latency.
+   */
+  async prewarm(cwd = process.cwd()): Promise<boolean> {
+    const caps = await this.probe();
+    if (!caps.installed || !caps.binaryPath) return false;
+    const args = buildAntigravityAcpArgs('workspace-write', this.baseArgs);
+    const { server, key } = acquireSharedAntigravityServer(caps.binaryPath, args, cwd);
+    try {
+      await server.ensureReady(30_000);
+      sharedAntigravityServers.touch(key);
+      return server.isAlive();
+    } catch {
+      if (!server.isAlive()) {
+        sharedAntigravityServers.evict(key);
+      }
+      return false;
+    }
+  }
+
+  private async openOrResumeSession(
+    server: SharedAntigravityAcpServer,
+    logicalKey: string,
     req: CliTurnRequest,
     turnHooks: ActiveTurnHooks,
-  ): Promise<void> {
-    await runtime.sendRequest(
-      'initialize',
-      {
-        protocolVersion: 1,
-        clientCapabilities: {},
-        clientInfo: { name: 'dynamicode', version: DYNAMICODE_VERSION },
-      },
-      30_000,
-    );
-
+  ): Promise<MultiplexedAcpSession> {
     const newSessionParams = (): Record<string, unknown> => {
       const p: Record<string, unknown> = { cwd: req.cwd, mcpServers: [] };
       if (req.systemPrompt?.trim()) {
@@ -1271,34 +1476,22 @@ export class AntigravityCliDriver implements CliProviderAdapter {
     };
 
     const openNewSession = async (): Promise<Record<string, unknown>> => {
-      try {
-        return await runtime.sendRequest('session/new', newSessionParams(), 30_000);
-      } catch (err) {
-        if (!isAcpAuthError(err)) throw err;
-        try {
-          await runtime.sendRequest('authenticate', { methodId: 'oauth-personal' }, 4_000);
-          return await runtime.sendRequest('session/new', newSessionParams(), 30_000);
-        } catch {
-          throw err;
-        }
-      }
+      return server.sendRequest('session/new', newSessionParams(), 30_000);
     };
 
     let sessionRes: Record<string, unknown>;
     if (req.resumeSessionId) {
       try {
-        // Prefer `session/resume` (no history replay)
-        sessionRes = await runtime.sendRequest(
+        sessionRes = await server.sendRequest(
           'session/resume',
           { sessionId: req.resumeSessionId, cwd: req.cwd, mcpServers: [] },
           30_000,
         );
       } catch (resumeErr) {
         if (isAcpAuthError(resumeErr)) throw resumeErr;
-        // Fall back to `session/load` with replay gated by `loadingHistory = true`
         turnHooks.loadingHistory = true;
         try {
-          sessionRes = await runtime.sendRequest(
+          sessionRes = await server.sendRequest(
             'session/load',
             { sessionId: req.resumeSessionId, cwd: req.cwd, mcpServers: [] },
             30_000,
@@ -1314,66 +1507,76 @@ export class AntigravityCliDriver implements CliProviderAdapter {
       sessionRes = await openNewSession();
     }
 
-    runtime.acpSessionId =
+    const acpSessionId =
       typeof sessionRes.sessionId === 'string' && sessionRes.sessionId
         ? sessionRes.sessionId
         : req.resumeSessionId ?? req.sessionId;
-    runtime.sessionMeta = extractModelsFromAcpSessionNew(sessionRes);
-    runtime.appliedModelId = runtime.sessionMeta.currentModelId;
-    runtime.appliedEffortValue = runtime.sessionMeta.effortConfigOption?.currentValue;
+    const sessionMeta = extractModelsFromAcpSessionNew(sessionRes);
+
+    const session: MultiplexedAcpSession = {
+      logicalKey,
+      acpSessionId,
+      sessionMeta,
+      appliedModelId: sessionMeta.currentModelId,
+      appliedEffortValue: sessionMeta.effortConfigOption?.currentValue,
+      activeTurn: turnHooks,
+    };
+    server.registerSession(session);
+    return session;
   }
 
   private async syncModelAndEffort(
-    runtime: WarmAntigravityAcpRuntime,
+    server: SharedAntigravityAcpServer,
+    session: MultiplexedAcpSession,
     req: CliTurnRequest,
   ): Promise<void> {
-    const acpSessionId = runtime.acpSessionId!;
+    const acpSessionId = session.acpSessionId;
 
     // 1. Model selection (re-read configOptions from response BEFORE matching thought_level!)
-    const matchedModelId = matchAcpModelId(req.model, runtime.sessionMeta);
-    if (matchedModelId && matchedModelId !== runtime.appliedModelId) {
-      if (runtime.sessionMeta.modelConfigOption) {
-        const res = await runtime.sendRequest('session/set_config_option', {
+    const matchedModelId = matchAcpModelId(req.model, session.sessionMeta);
+    if (matchedModelId && matchedModelId !== session.appliedModelId) {
+      if (session.sessionMeta.modelConfigOption) {
+        const res = await server.sendRequest('session/set_config_option', {
           sessionId: acpSessionId,
-          configId: runtime.sessionMeta.modelConfigOption.id,
+          configId: session.sessionMeta.modelConfigOption.id,
           value: matchedModelId,
         });
-        runtime.appliedModelId = matchedModelId;
-        // Re-read refreshed configOptions if returned by the server
+        session.appliedModelId = matchedModelId;
         if (Array.isArray(res.configOptions)) {
           const updatedOpts = parseConfigOptionsArray(res.configOptions);
-          const found = findConfigOptions(updatedOpts);
-          runtime.sessionMeta = {
-            ...runtime.sessionMeta,
-            currentModelId: matchedModelId,
-            rawConfigOptions: updatedOpts,
-            modelConfigOption: found.modelConfigOption ?? runtime.sessionMeta.modelConfigOption,
-            effortConfigOption: found.effortConfigOption ?? runtime.sessionMeta.effortConfigOption,
-          };
-          runtime.appliedEffortValue = runtime.sessionMeta.effortConfigOption?.currentValue;
+          session.sessionMeta = applyConfigOptionsUpdate(session.sessionMeta, updatedOpts);
+          session.appliedEffortValue = session.sessionMeta.effortConfigOption?.currentValue;
         }
       } else {
-        await runtime.sendRequest('session/set_model', {
+        await server.sendRequest('session/set_model', {
           sessionId: acpSessionId,
           modelId: matchedModelId,
         });
-        runtime.appliedModelId = matchedModelId;
+        session.appliedModelId = matchedModelId;
       }
     }
 
-    // 2. Reasoning effort selection using the active model's refreshed configOptions
-    const matchedEffort = matchAcpEffortValue(req.effort, runtime.sessionMeta.effortConfigOption);
+    // 2. Effort selection — non-fatal if the selected model rejects that effort level
+    const matchedEffort = matchAcpEffortValue(req.effort, session.sessionMeta.effortConfigOption);
     if (
       matchedEffort &&
-      runtime.sessionMeta.effortConfigOption &&
-      matchedEffort !== runtime.appliedEffortValue
+      session.sessionMeta.effortConfigOption &&
+      matchedEffort !== session.appliedEffortValue
     ) {
-      await runtime.sendRequest('session/set_config_option', {
-        sessionId: acpSessionId,
-        configId: runtime.sessionMeta.effortConfigOption.id,
-        value: matchedEffort,
-      });
-      runtime.appliedEffortValue = matchedEffort;
+      try {
+        const res = await server.sendRequest('session/set_config_option', {
+          sessionId: acpSessionId,
+          configId: session.sessionMeta.effortConfigOption.id,
+          value: matchedEffort,
+        });
+        session.appliedEffortValue = matchedEffort;
+        if (Array.isArray(res.configOptions)) {
+          const updatedOpts = parseConfigOptionsArray(res.configOptions);
+          session.sessionMeta = applyConfigOptionsUpdate(session.sessionMeta, updatedOpts);
+        }
+      } catch {
+        // Non-fatal: proceed to `session/prompt` with the model's current effort level
+      }
     }
   }
 
@@ -1396,24 +1599,37 @@ export class AntigravityCliDriver implements CliProviderAdapter {
       return { ok: false, text: '', error };
     }
 
-    const poolKey = `${caps.binaryPath}\0${req.sessionId}\0${req.cwd}\0${req.sandbox}`;
-    let runtime = this.enablePool ? this.pool.get(poolKey) : undefined;
-    let isFreshRuntime = false;
+    const args = buildAntigravityAcpArgs(req.sandbox, this.baseArgs);
+    const logicalSessionKey = `${req.sessionId}\0${req.cwd}\0${req.sandbox}`;
+    const localPoolKey = `${caps.binaryPath}\0${logicalSessionKey}`;
 
-    if (!runtime) {
-      try {
-        const args = buildAntigravityAcpArgs(req.sandbox, this.baseArgs);
-        runtime = new WarmAntigravityAcpRuntime(caps.binaryPath, args, req.cwd, req.env);
-        isFreshRuntime = true;
-      } catch (err) {
-        if (err instanceof AbortBeforeSpawnError) {
-          const msg = '任务已取消';
-          onChunk({ kind: 'error', message: msg, code: 'ABORTED' });
-          onChunk({ kind: 'done', exitCode: 130 });
-          return { ok: false, text: '', exitCode: 130, error: msg };
+    let server: SharedAntigravityAcpServer;
+    let sharedKey: string | undefined;
+
+    try {
+      if (this.useSharedServer && !req.env) {
+        const acquired = acquireSharedAntigravityServer(caps.binaryPath, args, req.cwd);
+        server = acquired.server;
+        sharedKey = acquired.key;
+      } else if (this.enableLocalPool) {
+        const existing = this.localPool.get(localPoolKey);
+        if (existing) {
+          server = existing;
+        } else {
+          server = new SharedAntigravityAcpServer(caps.binaryPath, args, req.cwd, req.env);
+          this.localPool.set(localPoolKey, server);
         }
-        throw err;
+      } else {
+        server = new SharedAntigravityAcpServer(caps.binaryPath, args, req.cwd, req.env);
       }
+    } catch (err) {
+      if (err instanceof AbortBeforeSpawnError) {
+        const msg = '任务已取消';
+        onChunk({ kind: 'error', message: msg, code: 'ABORTED' });
+        onChunk({ kind: 'done', exitCode: 130 });
+        return { ok: false, text: '', exitCode: 130, error: msg };
+      }
+      throw err;
     }
 
     const startMs = Date.now();
@@ -1422,14 +1638,13 @@ export class AntigravityCliDriver implements CliProviderAdapter {
     let streamedUsage: TurnUsageRaw | undefined;
     let aborted = false;
     let timedOut = false;
+    let session: MultiplexedAcpSession | undefined;
 
     const toolTracker = createAcpToolStateTracker();
     const thinkingFilter = createThinkingDeltaFilter();
     const turnHooks: ActiveTurnHooks = {
       sandbox: req.sandbox,
       loadingHistory: false,
-      toolTracker,
-      thinkingFilter,
       onUpdate: (updateParams) => {
         const mapped = parseAcpSessionUpdate(updateParams, { toolTracker, thinkingFilter });
         if (mapped.usage) {
@@ -1446,7 +1661,6 @@ export class AntigravityCliDriver implements CliProviderAdapter {
         }
       },
     };
-    runtime.setActiveTurn(turnHooks);
 
     let abortReject!: (err: Error) => void;
     const abortRacePromise = new Promise<never>((_res, rej) => {
@@ -1456,8 +1670,9 @@ export class AntigravityCliDriver implements CliProviderAdapter {
 
     const onAbort = (): void => {
       aborted = true;
-      // Send `session/cancel` FIRST, wait briefly for graceful settle, then evict/kill!
-      runtime!.sendCancel();
+      if (session) {
+        server.sendCancel(session.acpSessionId);
+      }
       setTimeout(() => {
         abortReject(new Error('任务已取消'));
       }, Math.min(ANTIGRAVITY_CANCEL_SETTLE_MS, 250)).unref();
@@ -1467,29 +1682,33 @@ export class AntigravityCliDriver implements CliProviderAdapter {
       signal.addEventListener('abort', onAbort, { once: true });
     }
 
-    const clearTurnTimeout = runtime.attachTurnTimeout(req.timeoutMs, () => {
+    const clearTurnTimeout = server.attachTurnTimeout(req.timeoutMs, () => {
       timedOut = true;
       abortReject(new Error(`agy acp 执行超时 (${req.timeoutMs}ms)`));
     });
 
     try {
-      if (isFreshRuntime) {
-        await Promise.race([this.initializeRuntime(runtime, req, turnHooks), abortRacePromise]);
-        if (this.enablePool) {
-          this.pool.set(poolKey, runtime);
-        }
+      await Promise.race([server.ensureReady(30_000), abortRacePromise]);
+
+      session = server.getSessionByLogicalKey(logicalSessionKey);
+      if (session) {
+        session.activeTurn = turnHooks;
       } else {
-        this.pool.touch(poolKey);
+        session = await Promise.race([
+          this.openOrResumeSession(server, logicalSessionKey, req, turnHooks),
+          abortRacePromise,
+        ]);
       }
 
-      await Promise.race([this.syncModelAndEffort(runtime, req), abortRacePromise]);
+      await Promise.race([this.syncModelAndEffort(server, session, req), abortRacePromise]);
 
-      // Never re-prepend systemPrompt on Turn 2+ (already injected once on session/new `_meta`)
       const promptText = composePromptWithContext(req, { includeSystemPrompt: false });
+      const promptBlocks = await buildAntigravityPromptBlocks(promptText, req.attachments);
+
       const promptRes = await Promise.race([
-        runtime.sendRequest('session/prompt', {
-          sessionId: runtime.acpSessionId,
-          prompt: [{ type: 'text', text: promptText }],
+        server.sendRequest('session/prompt', {
+          sessionId: session.acpSessionId,
+          prompt: promptBlocks,
         }),
         abortRacePromise,
       ]);
@@ -1521,24 +1740,34 @@ export class AntigravityCliDriver implements CliProviderAdapter {
         });
       }
 
-      if (this.enablePool) {
-        this.pool.touch(poolKey);
+      if (sharedKey) {
+        sharedAntigravityServers.touch(sharedKey);
+      } else if (this.enableLocalPool) {
+        this.localPool.touch(localPoolKey);
       }
 
-      onChunk({ kind: 'done', providerSessionId: runtime.acpSessionId, exitCode: 0 });
+      onChunk({ kind: 'done', providerSessionId: session.acpSessionId, exitCode: 0 });
       return {
         ok: true,
         text: streamedText,
-        providerSessionId: runtime.acpSessionId,
+        providerSessionId: session.acpSessionId,
         exitCode: 0,
         usage,
       };
     } catch (err) {
-      // On abort, timeout, or fatal process error, evict/kill runtime cleanly (`restartRuntimeAfterInterrupt`)
-      if (this.enablePool) {
-        this.pool.evict(poolKey);
+      if (sharedKey) {
+        // On abort of a single turn, remove ONLY that session — keep the shared server alive & hot!
+        if (aborted && server.isAlive() && !timedOut) {
+          if (session) server.removeSession(session.acpSessionId);
+        } else if (!server.isAlive() || timedOut || isAcpAuthError(err)) {
+          sharedAntigravityServers.evict(sharedKey);
+        } else if (session) {
+          server.removeSession(session.acpSessionId);
+        }
+      } else if (this.enableLocalPool) {
+        this.localPool.evict(localPoolKey);
       } else {
-        runtime.dispose();
+        server.dispose();
       }
 
       const message = aborted
@@ -1559,11 +1788,11 @@ export class AntigravityCliDriver implements CliProviderAdapter {
             : 'ANTIGRAVITY_ACP_ERROR';
 
       onChunk({ kind: 'error', message, code });
-      onChunk({ kind: 'done', providerSessionId: runtime.acpSessionId, exitCode: 1 });
+      onChunk({ kind: 'done', providerSessionId: session?.acpSessionId, exitCode: 1 });
       return {
         ok: false,
         text: streamedText,
-        providerSessionId: runtime.acpSessionId,
+        providerSessionId: session?.acpSessionId,
         exitCode: 1,
         error: message,
       };
@@ -1572,9 +1801,11 @@ export class AntigravityCliDriver implements CliProviderAdapter {
       if (signal) {
         signal.removeEventListener('abort', onAbort);
       }
-      runtime.setActiveTurn(undefined);
-      if (!this.enablePool) {
-        runtime.dispose();
+      if (session) {
+        session.activeTurn = undefined;
+      }
+      if (!sharedKey && !this.enableLocalPool) {
+        server.dispose();
       }
     }
   }

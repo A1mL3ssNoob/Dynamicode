@@ -28,9 +28,12 @@ import {
   SWEBENCH_LEADERBOARDS_URL,
   SandboxCliDriver,
   buildAntigravityAcpArgs,
+  buildAntigravityPromptBlocks,
   buildClaudeCliArgs,
   buildClaudePersistentArgs,
+  buildClaudeUserMessageFrame,
   buildCodexAppServerTurnParams,
+  buildCodexAppServerTurnParamsAsync,
   buildCodexApprovalResponse,
   buildCodexCliArgs,
   buildCodexThreadParams,
@@ -49,12 +52,14 @@ import {
   detectCliAccounts,
   detectCliAuth,
   discoverAntigravityAcpModels,
+  disposeSharedAntigravityServers,
   dominates,
   estimateTaskCost,
   extractLiveBenchScores,
   extractModelsFromAcpSessionNew,
   fetchLiveBenchmarks,
   fetchLiveModelsForProviders,
+  formatAttachmentFallbackNotes,
   inferSupportedEfforts,
   invalidateCliCache,
   isForwardedSubagentToolCall,
@@ -81,6 +86,7 @@ import {
   rankModelsForRule,
   rebalanceWeights,
   refreshBenchmarks,
+  resolveAttachmentImageBase64,
   resolveProviderForModel,
   selectAcpPermissionOption,
   spawnCliProcess,
@@ -1172,10 +1178,22 @@ describe('@dynamic/model-gateway — CLI Drivers, Effort Flags, Thinking Hygiene
     });
     expect(codexNone.args).not.toContain('-c');
 
-    // Antigravity ACP args & pure helpers (never passes invalid Claude flags like --dangerously-skip-permissions)
-    expect(buildAntigravityAcpArgs('workspace-write')).toEqual(['acp', '--stdio']);
-    expect(buildAntigravityAcpArgs('danger-full-access')).toEqual(['acp', '--stdio']);
-    expect(buildAntigravityAcpArgs('read-only')).toEqual(['acp', '--stdio']);
+    // Antigravity ACP args & pure helpers (passes --disable-telemetry, never passes invalid Claude flags)
+    expect(buildAntigravityAcpArgs('workspace-write')).toEqual([
+      'acp',
+      '--stdio',
+      '--disable-telemetry',
+    ]);
+    expect(buildAntigravityAcpArgs('danger-full-access')).toEqual([
+      'acp',
+      '--stdio',
+      '--disable-telemetry',
+    ]);
+    expect(buildAntigravityAcpArgs('read-only')).toEqual([
+      'acp',
+      '--stdio',
+      '--disable-telemetry',
+    ]);
 
     const acpSessionMeta = extractModelsFromAcpSessionNew({
       models: {
@@ -1323,9 +1341,13 @@ let promptId = null;
 rl.on('line', (line) => {
   const msg = JSON.parse(line);
   if (msg.method === 'initialize') {
-    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\\n');
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 2, authMethods: [{ id: 'oauth-personal' }] } }) + '\\n');
   } else if (msg.method === 'authenticate') {
-    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'Login required' } }) + '\\n');
+    if (process.env.MOCK_AUTH_FAIL === '1') {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'Login required' } }) + '\\n');
+    } else {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { ok: true } }) + '\\n');
+    }
   } else if (msg.method === 'session/new') {
     if (process.env.MOCK_AUTH_FAIL === '1') {
       process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'Authentication required' } }) + '\\n');
@@ -1560,9 +1582,13 @@ const rl = readline.createInterface({ input: process.stdin });
 rl.on('line', (line) => {
   const msg = JSON.parse(line);
   if (msg.method === 'initialize') {
-    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\\n');
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 2, authMethods: [{ id: 'oauth-personal' }] } }) + '\\n');
   } else if (msg.method === 'authenticate') {
-    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'Login required' } }) + '\\n');
+    if (process.env.MOCK_AUTH_FAIL === '1') {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'Login required' } }) + '\\n');
+    } else {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { ok: true } }) + '\\n');
+    }
   } else if (msg.method === 'session/new') {
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-sess-42' } }) + '\\n');
   } else if (msg.method === 'session/prompt') {
@@ -1959,7 +1985,10 @@ rl.on('line', (line) => {
   const msg = JSON.parse(line);
   if (msg.method === 'initialize') {
     append('INITIALIZE');
-    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\\n');
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 2, authMethods: [{ id: 'oauth-personal' }] } }) + '\\n');
+  } else if (msg.method === 'authenticate') {
+    append('AUTHENTICATE');
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { ok: true } }) + '\\n');
   } else if (msg.method === 'session/new') {
     append('SESSION_NEW');
     process.stdout.write(JSON.stringify({
@@ -2033,6 +2062,7 @@ rl.on('line', (line) => {
         expect(eventsAfterTwoTurns).toEqual([
           'SPAWN',
           'INITIALIZE',
+          'AUTHENTICATE',
           'SESSION_NEW',
           'PROMPT_1',
           'PROMPT_2',
@@ -2075,6 +2105,7 @@ rl.on('line', (line) => {
         // Registry updatePrices & dispose cleanly propagate
         const reg = new ModelGatewayRegistry({ sandboxMode: true });
         reg.updatePrices(SAMPLE_PRICES);
+        expect(await reg.prewarmProvider('antigravity')).toBe(true);
         reg.dispose();
       } finally {
         driver.dispose();
@@ -2084,4 +2115,316 @@ rl.on('line', (line) => {
     },
     15_000,
   );
+
+  it(
+    'multiplexes discovery + multiple sessions on ONE SharedAntigravityAcpServer (protocolVersion 2, eager authenticate, config_option_update, non-killing cancel)',
+    async () => {
+      const idSuffix = `${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
+      const mockScript = path.join(os.tmpdir(), `dynamic-shared-agy-${idSuffix}.mjs`);
+      const logFile = path.join(os.tmpdir(), `dynamic-shared-agy-log-${idSuffix}.txt`);
+
+      fs.writeFileSync(
+        mockScript,
+        `
+import fs from 'node:fs';
+import readline from 'node:readline';
+const logPath = process.argv[2];
+const append = (line) => fs.appendFileSync(logPath, line + '\\n', 'utf8');
+append('SPAWN');
+let sessSeq = 0;
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    append('INIT_V' + msg.params?.protocolVersion);
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { protocolVersion: 2, authMethods: [{ id: 'oauth-personal' }] },
+    }) + '\\n');
+  } else if (msg.method === 'authenticate') {
+    append('AUTH_' + msg.params?.methodId);
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { ok: true } }) + '\\n');
+  } else if (msg.method === 'session/new') {
+    sessSeq += 1;
+    const sid = 'shared-sess-' + sessSeq;
+    append('NEW_' + sid);
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        sessionId: sid,
+        models: {
+          currentModelId: 'gemini-4-neon',
+          availableModels: [{ modelId: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
+        },
+        configOptions: [
+          {
+            id: 'thought_level',
+            category: 'thought_level',
+            currentValue: 'medium',
+            options: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }],
+          },
+        ],
+      },
+    }) + '\\n');
+  } else if (msg.method === 'session/set_config_option') {
+    append('SET_' + msg.params?.configId + '=' + msg.params?.value);
+    if (msg.params?.value === 'low') {
+      // Simulate non-fatal effort rejection to verify driver proceeds cleanly
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0',
+        id: msg.id,
+        error: { code: -32602, message: 'Effort low unsupported on active model' },
+      }) + '\\n');
+      return;
+    }
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { ok: true } }) + '\\n');
+  } else if (msg.method === 'session/cancel') {
+    append('CANCEL_' + msg.params?.sessionId);
+  } else if (msg.method === 'session/prompt') {
+    const sid = msg.params?.sessionId;
+    const blocks = msg.params?.prompt || [];
+    const textBlock = blocks.find((b) => b.type === 'text')?.text || '';
+    const imgCount = blocks.filter((b) => b.type === 'image').length;
+    if (textBlock.includes('WAIT_ABORT')) {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: { sessionId: sid, update: { sessionUpdate: 'agent_thought_chunk', content: { text: 'Thinking' } } },
+      }) + '\\n');
+      return;
+    }
+    // Emit live config_option_update notification before replying!
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: sid,
+        update: {
+          sessionUpdate: 'config_option_update',
+          configOptions: [
+            {
+              id: 'thought_level',
+              category: 'thought_level',
+              currentValue: 'high',
+              options: [{ value: 'medium' }, { value: 'high' }, { value: 'max' }],
+            },
+          ],
+        },
+      },
+    }) + '\\n');
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: sid,
+        update: { sessionUpdate: 'agent_message_chunk', content: { text: sid + ':imgs=' + imgCount + ':' + textBlock } },
+      },
+    }) + '\\n');
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\\n');
+  }
+});
+`,
+        'utf8',
+      );
+
+      disposeSharedAntigravityServers();
+      const driver = new AntigravityCliDriver({
+        binaryName: process.execPath,
+        args: [mockScript, logFile],
+        useSharedServer: true,
+      });
+
+      try {
+        // 1. Discovery acquires & initializes the shared server and leaves it alive
+        const discovered = await discoverAntigravityAcpModels({
+          binaryName: process.execPath,
+          args: [mockScript, logFile],
+          useSharedServer: true,
+        });
+        expect(discovered.authenticated).toBe(true);
+        expect(discovered.models.map((m) => m.id)).toEqual(['gemini-4-neon']);
+
+        // 2. Session A runs on the EXACT SAME warm server (non-fatal effort 'low' rejection still succeeds!)
+        const rA = await driver.runTurn(
+          {
+            ...sampleReq,
+            sessionId: 'S-shared-A',
+            provider: 'antigravity',
+            model: 'gemini-4-neon',
+            effort: 'low',
+            prompt: 'Hello A',
+          },
+          () => {},
+        );
+        expect(rA.ok).toBe(true);
+        expect(rA.text).toBe('shared-sess-2:imgs=0:Hello A');
+
+        // 3. Session B aborts mid-turn -> sends session/cancel ONLY for Session B, keeps shared server ALIVE!
+        const ac = new AbortController();
+        const rB = await driver.runTurn(
+          {
+            ...sampleReq,
+            sessionId: 'S-shared-B',
+            provider: 'antigravity',
+            model: 'gemini-4-neon',
+            prompt: 'WAIT_ABORT',
+          },
+          (chunk) => {
+            if (chunk.kind === 'thinking') ac.abort();
+          },
+          ac.signal,
+        );
+        expect(rB.ok).toBe(false);
+        expect(rB.error).toBe('任务已取消');
+
+        // 4. Session C runs right after abort on the SAME alive shared server (STILL only 1 SPAWN total!)
+        const rC = await driver.runTurn(
+          {
+            ...sampleReq,
+            sessionId: 'S-shared-C',
+            provider: 'antigravity',
+            model: 'gemini-4-neon',
+            prompt: 'Hello C',
+          },
+          () => {},
+        );
+        expect(rC.ok).toBe(true);
+        expect(rC.text).toBe('shared-sess-4:imgs=0:Hello C');
+
+        const events = fs.readFileSync(logFile, 'utf8').trim().split(/\r?\n/);
+        expect(events.filter((e) => e === 'SPAWN')).toHaveLength(1);
+        expect(events.filter((e) => e === 'INIT_V2')).toHaveLength(1);
+        expect(events.filter((e) => e === 'AUTH_oauth-personal')).toHaveLength(1);
+        expect(events).toContain('CANCEL_shared-sess-3');
+      } finally {
+        driver.dispose();
+        disposeSharedAntigravityServers();
+        fs.rmSync(mockScript, { force: true });
+        fs.rmSync(logFile, { force: true });
+      }
+    },
+    15_000,
+  );
+
+  it('builds native multimodal image & file attachment payloads across Antigravity, Claude, and Codex', async () => {
+    // 1x1 transparent PNG
+    const pngBase64 =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+    const tmpPng = path.join(os.tmpdir(), `dynamic-test-img-${Date.now()}.png`);
+    const tmpTxt = path.join(os.tmpdir(), `dynamic-test-note-${Date.now()}.txt`);
+    fs.writeFileSync(tmpPng, Buffer.from(pngBase64, 'base64'));
+    fs.writeFileSync(tmpTxt, 'sample log content', 'utf8');
+
+    try {
+      const imgFromPath = {
+        id: 'att-img-1',
+        kind: 'image' as const,
+        name: 'screenshot.png',
+        mimeType: 'image/png',
+        size: 68,
+        url: '/api/attachments/att-img-1',
+        path: tmpPng,
+      };
+      const imgInline = {
+        id: 'att-img-2',
+        kind: 'image' as const,
+        name: 'inline.png',
+        mimeType: 'image/png',
+        size: 68,
+        url: '/api/attachments/att-img-2',
+        dataBase64: pngBase64,
+      };
+      const txtFile = {
+        id: 'att-file-1',
+        kind: 'file' as const,
+        name: 'error.log',
+        mimeType: 'text/plain',
+        size: 18,
+        url: '/api/attachments/att-file-1',
+        path: tmpTxt,
+      };
+
+      // Shared attachment helpers
+      const resolvedPath = await resolveAttachmentImageBase64(imgFromPath);
+      expect(resolvedPath).toEqual({ data: pngBase64, mimeType: 'image/png' });
+      const resolvedInline = await resolveAttachmentImageBase64(imgInline);
+      expect(resolvedInline).toEqual({ data: pngBase64, mimeType: 'image/png' });
+      expect(await resolveAttachmentImageBase64(txtFile)).toBeUndefined();
+      expect(formatAttachmentFallbackNotes([imgFromPath, txtFile])).toContain(
+        `[Attached file: "error.log" (${tmpTxt})]`,
+      );
+
+      // 1. Antigravity ACP multimodal ContentBlocks (empty prompt -> default Chinese fallback text)
+      const agyBlocks = await buildAntigravityPromptBlocks('', [imgFromPath, txtFile]);
+      expect(agyBlocks).toHaveLength(2);
+      expect(agyBlocks[0]).toMatchObject({ type: 'text' });
+      expect((agyBlocks[0] as { type: 'text'; text: string }).text).toContain('请查看附带的图片/文件。');
+      expect((agyBlocks[0] as { type: 'text'; text: string }).text).toContain('error.log');
+      expect(agyBlocks[1]).toEqual({
+        type: 'image',
+        data: pngBase64,
+        mimeType: 'image/png',
+      });
+
+      // 2. Claude Code persistent stream-json multimodal message frame + one-shot `-p` fallback
+      const claudeFrame = await buildClaudeUserMessageFrame('分析这张报错截图', [
+        imgFromPath,
+        txtFile,
+      ]);
+      expect(claudeFrame.type).toBe('user');
+      expect(Array.isArray(claudeFrame.message.content)).toBe(true);
+      expect(claudeFrame.message.content).toEqual([
+        {
+          type: 'image',
+          source: { type: 'base64', media_type: 'image/png', data: pngBase64 },
+        },
+        {
+          type: 'text',
+          text: `分析这张报错截图\n\n[Attached file: "error.log" (${tmpTxt})]`,
+        },
+      ]);
+
+      const claudeOneShot = buildClaudeCliArgs({
+        ...sampleReq,
+        prompt: '看图',
+        attachments: [imgFromPath, txtFile],
+      });
+      const promptArg = claudeOneShot[claudeOneShot.indexOf('-p') + 1];
+      expect(promptArg).toContain(`[Attached image: "screenshot.png" (${tmpPng})]`);
+      expect(promptArg).toContain(`[Attached file: "error.log" (${tmpTxt})]`);
+
+      // 3. Codex app-server multimodal turn/start + `codex exec -i <path>` fallback
+      const codexAppParams = await buildCodexAppServerTurnParamsAsync(
+        {
+          ...sampleReq,
+          provider: 'codex',
+          model: 'openai/gpt-5.2-codex',
+          prompt: '检查 UI 问题',
+          attachments: [imgFromPath, imgInline, txtFile],
+        },
+        'thr-mm-1',
+      );
+      expect(codexAppParams.input).toEqual([
+        { type: 'text', text: `检查 UI 问题\n\n[Attached file: "error.log" (${tmpTxt})]` },
+        { type: 'localImage', path: tmpPng },
+        { type: 'image', url: `data:image/png;base64,${pngBase64}` },
+      ]);
+
+      const codexExec = buildCodexCliArgs({
+        ...sampleReq,
+        provider: 'codex',
+        model: 'openai/gpt-5.2-codex',
+        prompt: '检查 UI 问题',
+        attachments: [imgFromPath, txtFile],
+      });
+      const iIdx = codexExec.args.indexOf('-i');
+      expect(iIdx).toBeGreaterThan(-1);
+      expect(codexExec.args[iIdx + 1]).toBe(tmpPng);
+    } finally {
+      fs.rmSync(tmpPng, { force: true });
+      fs.rmSync(tmpTxt, { force: true });
+    }
+  });
 });

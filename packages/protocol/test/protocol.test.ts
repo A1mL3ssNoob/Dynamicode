@@ -1,19 +1,26 @@
 import { describe, expect, it } from 'vitest';
 import {
   CanonicalEventSchema,
+  ChatMessageSchema,
   CliAccountStatusSchema,
   CliStreamChunkSchema,
+  CliTurnAttachmentSchema,
   CliTurnRequestSchema,
+  CreateProjectRequestSchema,
+  CreateSessionRequestSchema,
   DYNAMICODE_VERSION,
   DeviceNodeSchema,
   DiskVolumeSchema,
   IssueCommentSchema,
   IssueSchema,
+  MessageAttachmentSchema,
   ModelBenchmarkSchema,
   ModelDefinitionSchema,
+  ProjectSchema,
   ReasoningEffortSchema,
   ReleaseStateSchema,
   ResolveAskRequestSchema,
+  SendChatMessageRequestSchema,
   SessionSchema,
   TranscriptItemSchema,
   TurnPhaseSchema,
@@ -103,7 +110,7 @@ describe('@dynamic/protocol', () => {
       expect(Object.keys(rule.weights)).toHaveLength(0);
     }
 
-    expect(DYNAMICODE_VERSION).toBe('0.1.5');
+    expect(DYNAMICODE_VERSION).toBe('0.1.6');
     expect(parsed.settings.mainModel).toBe('');
     expect(parsed.settings.mainEffort).toBe('medium');
     expect(parsed.settings.hiddenAgents).toEqual([]);
@@ -118,9 +125,9 @@ describe('@dynamic/protocol', () => {
     });
     expect('sandbox' in parsed.settings).toBe(false);
     expect(parsed.release.repo).toBe('A1mL3ssNoob/Dynamicode');
-    expect(parsed.release.currentVersion).toBe('0.1.5');
-    expect(parsed.release.releases[0].notes).toContain('Dynamicode v0.1.5');
-    expect(parsed.release.devBuild.ver).toBe('0.1.5-dev');
+    expect(parsed.release.currentVersion).toBe('0.1.6');
+    expect(parsed.release.releases[0].notes).toContain('Dynamicode v0.1.6');
+    expect(parsed.release.devBuild.ver).toBe('0.1.6-dev');
 
     const liveRelease = ReleaseStateSchema.parse({
       ...parsed.release,
@@ -250,8 +257,61 @@ describe('@dynamic/protocol', () => {
       time: '刚刚',
       state: '执行中',
       providerSessionId: 'cli-sess-abc123',
+      cwd: 'D:/Dynamic',
     });
     expect(sessWithResume.providerSessionId).toBe('cli-sess-abc123');
+    expect(sessWithResume.cwd).toBe('D:/Dynamic');
+
+    const imgAtt = MessageAttachmentSchema.parse({
+      id: 'att-1',
+      kind: 'image',
+      name: 'screenshot.png',
+      mimeType: 'image/png',
+      size: 2048,
+      url: '/api/attachments/att-1',
+      path: 'C:/Users/dev/.dynamic/attachments/att-1.png',
+    });
+    const chatUserMsg = ChatMessageSchema.parse({
+      id: 'm-1',
+      k: 'user',
+      time: '01:20',
+      text: '',
+      attachments: [imgAtt],
+    });
+    expect(chatUserMsg.k === 'user' && chatUserMsg.attachments?.[0]?.name).toBe('screenshot.png');
+
+    const trUserMsg = TranscriptItemSchema.parse({
+      id: 'tr-u1',
+      k: 'user',
+      text: '',
+      attachments: [imgAtt],
+    });
+    expect(trUserMsg.k === 'user' && trUserMsg.attachments).toHaveLength(1);
+
+    const projWithPath = ProjectSchema.parse({
+      id: 'p-1',
+      name: 'Dynamicode',
+      repo: 'A1mL3ssNoob/Dynamicode',
+      localPath: 'D:/Dynamic',
+      ds: null,
+      frame: 'web',
+      features: [],
+    });
+    expect(projWithPath.localPath).toBe('D:/Dynamic');
+
+    const cliAtt = CliTurnAttachmentSchema.parse({ ...imgAtt, dataBase64: 'iVBORw0KGgo=' });
+    expect(cliAtt.dataBase64).toBe('iVBORw0KGgo=');
+    expect(SendChatMessageRequestSchema.parse({ text: '', attachments: [imgAtt] }).attachments).toHaveLength(1);
+    expect(CreateProjectRequestSchema.parse({ name: 'Demo', localPath: 'D:/Demo' }).localPath).toBe('D:/Demo');
+    expect(
+      CreateSessionRequestSchema.parse({
+        prompt: '',
+        attachments: [imgAtt],
+        model: 'anthropic/claude-sonnet-4',
+        device: 'dev-1',
+        cwd: 'D:/Demo',
+      }).cwd,
+    ).toBe('D:/Demo');
 
     const cost = calculateRequestCost(
       'anthropic/claude-sonnet-4',

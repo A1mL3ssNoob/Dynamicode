@@ -69,6 +69,14 @@ export class WorkerCliRunner {
     return this.nativeRegistry.probeAll();
   }
 
+  /**
+   * Pre-warm a native provider's persistent background harness (e.g. `agy acp --stdio --disable-telemetry`)
+   * so the first interactive turn avoids cold-start latency.
+   */
+  async prewarmProvider(provider: CliProviderKind): Promise<boolean> {
+    return this.nativeRegistry.prewarmProvider(provider);
+  }
+
   async runTurn(
     jobId: string,
     rawRequest: CliTurnRequest | (Omit<CliTurnRequest, 'provider' | 'sandbox'> & {

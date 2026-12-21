@@ -33,6 +33,44 @@ function expandHome(raw: string): string {
   return trimmed;
 }
 
+function isAppInstallDirectory(dir: string): boolean {
+  if (fs.existsSync(path.join(dir, '.git'))) {
+    return false;
+  }
+  const installMarkers = [
+    'dynamic-ade.exe',
+    'Dynamicode.exe',
+    'dynamicode-daemon.exe',
+    'dynamicode-daemon',
+    'uninstall.exe',
+  ];
+  for (const marker of installMarkers) {
+    if (fs.existsSync(path.join(dir, marker))) {
+      return true;
+    }
+  }
+  const normalized = dir.replace(/\\/g, '/').toLowerCase();
+  return (
+    normalized.includes('/appdata/local/dynamicode') ||
+    normalized.includes('/program files/dynamicode') ||
+    normalized.includes('/applications/dynamicode.app') ||
+    normalized === '/usr/bin' ||
+    normalized === '/usr/local/bin' ||
+    normalized === '/'
+  );
+}
+
+function resolveDefaultWorkerCwd(explicitCwd?: string): string {
+  if (explicitCwd && explicitCwd.trim()) {
+    return expandHome(explicitCwd);
+  }
+  const cwd = process.cwd();
+  if (isAppInstallDirectory(cwd)) {
+    return os.homedir();
+  }
+  return cwd;
+}
+
 function resolveStaticDir(homeDir: string, explicitStaticDir?: string): string {
   if (explicitStaticDir) {
     const resolved = expandHome(explicitStaticDir);
@@ -266,13 +304,15 @@ async function main(): Promise<void> {
         ? `ws://127.0.0.1:${hubServer.port}/ws/worker`
         : toWorkerWsUrl(args.hubUrl ?? workerEnv.hubUrl);
 
+    const defaultCwd = resolveDefaultWorkerCwd(workerEnv.defaultCwd);
+
     workerDaemon = new WorkerDaemon({
       hubUrl: workerHubWsUrl,
       token: args.token ?? workerEnv.token,
       workerId: workerEnv.workerId,
       workerName: workerEnv.workerName,
       repos: workerEnv.repos,
-      defaultCwd: workerEnv.defaultCwd,
+      defaultCwd,
       logger: {
         info: (msg) => console.log(`[dynamicode-worker] ${msg}`),
         warn: (msg) => console.warn(`[dynamicode-worker] ${msg}`),
@@ -282,7 +322,7 @@ async function main(): Promise<void> {
 
     const discovered = await workerDaemon.start();
     console.log(
-      `[dynamicode-daemon] Worker "${discovered.device.name}" connected to ${workerHubWsUrl} (os=${discovered.device.os}/${discovered.device.arch}, clis=[${discovered.device.cliProviders.join(', ') || 'none'}])`,
+      `[dynamicode-daemon] Worker "${discovered.device.name}" connected to ${workerHubWsUrl} (os=${discovered.device.os}/${discovered.device.arch}, cwd=${defaultCwd}, clis=[${discovered.device.cliProviders.join(', ') || 'none'}])`,
     );
   }
 

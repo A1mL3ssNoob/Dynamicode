@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import type { WebSocket } from 'ws';
 import type { KernelHost } from '@dynamic/kernel';
 import {
@@ -7,10 +8,12 @@ import {
   type ModelGatewayRegistry,
 } from '@dynamic/model-gateway';
 import {
+  CliTurnAttachmentSchema,
   WsClientMessageSchema,
   type CliAccountStatus,
   type CliProviderKind,
   type CliStreamChunk,
+  type CliTurnAttachment,
   type DeviceNode,
   type EventActor,
   type ReasoningEffort,
@@ -96,6 +99,52 @@ interface ConnectedWorkerSocket {
   device: DeviceNode;
   connectedAt: string;
   lastHeartbeatAt: string;
+  isLoopback: boolean;
+}
+
+const MAX_ATTACHMENT_INLINE_BYTES = 10 * 1024 * 1024;
+
+function isLoopbackAddress(addr?: string): boolean {
+  if (!addr) return true;
+  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+}
+
+async function enrichJobAttachmentsForRemoteWorker(job: WorkerJob): Promise<WorkerJob> {
+  if (job.kind !== 'cli.turn') return job;
+  const payload = asRecord(job.payload);
+  if (!Array.isArray(payload.attachments) || payload.attachments.length === 0) {
+    return job;
+  }
+  const parsed = CliTurnAttachmentSchema.array().safeParse(payload.attachments);
+  if (!parsed.success || parsed.data.length === 0) return job;
+
+  let enrichedAny = false;
+  const enriched: CliTurnAttachment[] = [];
+  for (const att of parsed.data) {
+    if (att.kind === 'image' && !att.dataBase64 && att.path) {
+      try {
+        const stat = await fs.promises.stat(att.path);
+        if (stat.isFile() && stat.size > 0 && stat.size <= MAX_ATTACHMENT_INLINE_BYTES) {
+          const buf = await fs.promises.readFile(att.path);
+          enriched.push({ ...att, dataBase64: buf.toString('base64') });
+          enrichedAny = true;
+          continue;
+        }
+      } catch {
+        // Keep original attachment metadata if disk read fails
+      }
+    }
+    enriched.push(att);
+  }
+
+  if (!enrichedAny) return job;
+  return {
+    ...job,
+    payload: {
+      ...payload,
+      attachments: enriched,
+    },
+  };
 }
 
 export interface DispatchJobHooks {
@@ -219,6 +268,7 @@ export class WorkerHub {
 
   private readonly workers = new Map<string, ConnectedWorkerSocket>();
   private readonly socketToDeviceId = new Map<WebSocket, string>();
+  private readonly socketIsLoopback = new WeakMap<WebSocket, boolean>();
   private readonly pendingJobs = new Map<string, PendingJobEntry>();
 
   constructor(options: WorkerHubOptions) {
@@ -238,7 +288,8 @@ export class WorkerHub {
   /**
    * Attach a newly accepted `/ws/worker` WebSocket connection.
    */
-  handleConnection(socket: WebSocket): void {
+  handleConnection(socket: WebSocket, remoteAddress?: string): void {
+    this.socketIsLoopback.set(socket, isLoopbackAddress(remoteAddress));
     socket.on('message', (raw) => {
       void this.handleRawMessage(socket, raw);
     });
@@ -630,28 +681,31 @@ export class WorkerHub {
     return null;
   }
 
-  private dispatchToRemoteWorker(
+  private async dispatchToRemoteWorker(
     worker: ConnectedWorkerSocket,
     job: WorkerJob,
     hooks?: DispatchJobHooks,
   ): Promise<WorkerJobResult> {
-    const timeoutMs = job.timeoutMs ?? this.defaultJobTimeoutMs;
+    const outboundJob = worker.isLoopback
+      ? job
+      : await enrichJobAttachmentsForRemoteWorker(job);
+    const timeoutMs = outboundJob.timeoutMs ?? this.defaultJobTimeoutMs;
     const useIdleTimeout = timeoutMs >= this.inactivityTimeoutThresholdMs;
 
     return new Promise<WorkerJobResult>((resolve) => {
       const failOnTimeout = (reason: string) => {
-        const entry = this.pendingJobs.get(job.id);
+        const entry = this.pendingJobs.get(outboundJob.id);
         if (!entry) return;
         entry.clearTimers();
-        this.pendingJobs.delete(job.id);
+        this.pendingJobs.delete(outboundJob.id);
         if (worker.socket.readyState === 1) {
           this.sendToSocket(worker.socket, {
             type: 'ws:worker.cancel',
-            jobId: job.id,
+            jobId: outboundJob.id,
           });
         }
         resolve({
-          jobId: job.id,
+          jobId: outboundJob.id,
           deviceId: worker.deviceId,
           ok: false,
           error: reason,
@@ -683,9 +737,9 @@ export class WorkerHub {
       let abortCleanup: (() => void) | undefined;
 
       const pending: PendingJobEntry = {
-        jobId: job.id,
+        jobId: outboundJob.id,
         deviceId: worker.deviceId,
-        sessionId: job.sessionId,
+        sessionId: outboundJob.sessionId,
         chunks: [],
         onChunk: hooks?.onChunk,
         resolve,
@@ -711,12 +765,12 @@ export class WorkerHub {
         };
       }
 
-      this.pendingJobs.set(job.id, pending);
+      this.pendingJobs.set(outboundJob.id, pending);
 
       if (hooks?.signal) {
         const signal = hooks.signal;
         const onAbort = () => {
-          this.cancelJob(job.id);
+          this.cancelJob(outboundJob.id);
         };
         if (signal.aborted) {
           onAbort();
@@ -730,7 +784,7 @@ export class WorkerHub {
 
       this.sendToSocket(worker.socket, {
         type: 'ws:worker.job',
-        job,
+        job: outboundJob,
       });
     });
   }
@@ -755,6 +809,13 @@ export class WorkerHub {
         resolveProviderForModel(model, snapshot.models);
 
       const effort = readString(payload, 'effort') as ReasoningEffort | undefined;
+      const parsedAtts = Array.isArray(payload.attachments)
+        ? CliTurnAttachmentSchema.array().safeParse(payload.attachments)
+        : null;
+      const attachments =
+        parsedAtts && parsedAtts.success && parsedAtts.data.length > 0
+          ? parsedAtts.data
+          : undefined;
       const chunks: CliStreamChunk[] = [];
       const result = await this.gatewayRegistry.runTurn(
         {
@@ -764,6 +825,7 @@ export class WorkerHub {
           model,
           ...(effort ? { effort } : {}),
           prompt,
+          ...(attachments ? { attachments } : {}),
           cwd,
           sandbox: job.sandbox ?? 'workspace-write',
           systemPrompt: readString(payload, 'systemPrompt'),
@@ -946,6 +1008,7 @@ export class WorkerHub {
           device,
           connectedAt: nowIso,
           lastHeartbeatAt: nowIso,
+          isLoopback: this.socketIsLoopback.get(socket) ?? true,
         });
         this.socketToDeviceId.set(socket, device.id);
 

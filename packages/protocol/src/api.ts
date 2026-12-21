@@ -10,6 +10,7 @@ import {
   DiskVolumeSchema,
   IssuePrioritySchema,
   IssueStatusSchema,
+  MessageAttachmentSchema,
   ProtoNodeSchema,
   ReasoningEffortSchema,
   RoutingStrategySchema,
@@ -52,16 +53,8 @@ export const ApiErrorResponseSchema = z.object({
 export type ApiErrorResponse = z.infer<typeof ApiErrorResponseSchema>;
 
 export const SendChatMessageRequestSchema = z.object({
-  text: z.string().min(1),
-  attachments: z
-    .array(
-      z.object({
-        kind: z.enum(['file', 'image', 'device', 'task']),
-        label: z.string(),
-        ref: z.string(),
-      }),
-    )
-    .optional(),
+  text: z.string(),
+  attachments: z.array(MessageAttachmentSchema).optional(),
 });
 export type SendChatMessageRequest = z.infer<typeof SendChatMessageRequestSchema>;
 
@@ -83,6 +76,7 @@ export type UpdateChannelRequest = z.infer<typeof UpdateChannelRequestSchema>;
 export const CreateProjectRequestSchema = z.object({
   name: z.string().min(1),
   repo: z.string().nullable().optional(),
+  localPath: z.string().nullable().optional(),
   ds: z.string().nullable().optional(),
   frame: z.enum(['phone', 'web', 'desktop']).optional(),
 });
@@ -91,6 +85,7 @@ export type CreateProjectRequest = z.infer<typeof CreateProjectRequestSchema>;
 export const UpdateProjectRequestSchema = z.object({
   name: z.string().min(1).optional(),
   repo: z.string().nullable().optional(),
+  localPath: z.string().nullable().optional(),
   ds: z.string().nullable().optional(),
   frame: z.enum(['phone', 'web', 'desktop']).optional(),
 });
@@ -116,11 +111,13 @@ export type AddBotMemoryRequest = z.infer<typeof AddBotMemoryRequestSchema>;
 
 export const CreateSessionRequestSchema = z.object({
   title: z.string().min(1).optional(),
-  prompt: z.string().min(1),
+  prompt: z.string(),
+  attachments: z.array(MessageAttachmentSchema).optional(),
   model: z.string().min(1),
   device: z.string().min(1),
   project: z.string().optional(),
   thread: z.string().optional(),
+  cwd: z.string().optional(),
   cliProvider: CliProviderKindSchema.optional(),
   sandbox: SandboxModeSchema.optional(),
   effort: ReasoningEffortSchema.optional(),
@@ -137,7 +134,8 @@ export const UpdateSessionRequestSchema = z.object({
 export type UpdateSessionRequest = z.infer<typeof UpdateSessionRequestSchema>;
 
 export const SendSessionInputRequestSchema = z.object({
-  text: z.string().min(1),
+  text: z.string(),
+  attachments: z.array(MessageAttachmentSchema).optional(),
 });
 export type SendSessionInputRequest = z.infer<typeof SendSessionInputRequestSchema>;
 

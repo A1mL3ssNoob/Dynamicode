@@ -3,6 +3,7 @@ import {
   type CliProviderAdapter,
   type CliProviderCapabilities,
   type CliStreamChunk,
+  type CliTurnAttachment,
   type CliTurnRequest,
   type CliTurnResult,
   type ModelPrice,
@@ -16,7 +17,9 @@ import {
   composePromptWithContext,
   createLineSplitter,
   createThinkingDeltaFilter,
+  formatAttachmentFallbackNotes,
   mapModelAliasToCliModel,
+  resolveAttachmentImageBase64,
   spawnCliProcess,
   terminateChildProcess,
   type SpawnedCliHandle,
@@ -553,18 +556,113 @@ export function buildCodexThreadParams(
   return params;
 }
 
+export type CodexTurnInputItem =
+  | { type: 'text'; text: string }
+  | { type: 'localImage'; path: string }
+  | { type: 'image'; url: string };
+
+/**
+ * Build native multimodal `turn/start` params for `codex app-server`.
+ * Uses `{ type: 'localImage', path }` when an image attachment has a local path, or
+ * `{ type: 'image', url: 'data:<mimeType>;base64,<data>' }` when provided inline.
+ */
+export async function buildCodexAppServerTurnParamsAsync(
+  req: CliTurnRequest,
+  threadId: string,
+): Promise<Record<string, unknown>> {
+  const basePrompt = composePromptWithContext(req, { includeSystemPrompt: false });
+  const mappedModel = mapModelAliasToCliModel('codex', req.model);
+  const effort = mapCodexEffort(req.effort);
+
+  const mediaItems: Array<{ type: 'localImage'; path: string } | { type: 'image'; url: string }> =
+    [];
+  const fallbackAttachments: CliTurnAttachment[] = [];
+
+  for (const att of req.attachments ?? []) {
+    const isImage = att.kind === 'image' || /^image\//i.test(att.mimeType);
+    if (isImage) {
+      if (att.path && att.path.trim().length > 0) {
+        mediaItems.push({ type: 'localImage', path: att.path.trim() });
+        continue;
+      }
+      const resolved = await resolveAttachmentImageBase64(att);
+      if (resolved) {
+        mediaItems.push({
+          type: 'image',
+          url: `data:${resolved.mimeType};base64,${resolved.data}`,
+        });
+        continue;
+      }
+    }
+    fallbackAttachments.push(att);
+  }
+
+  const fallbackNotes = formatAttachmentFallbackNotes(fallbackAttachments, { includeImages: true });
+  const trimmed = basePrompt.trim();
+  const baseText =
+    trimmed.length > 0
+      ? trimmed
+      : mediaItems.length > 0 || fallbackNotes.length > 0
+        ? '请查看附带的图片/文件。'
+        : basePrompt;
+  const finalText = fallbackNotes ? `${baseText}\n\n${fallbackNotes}` : baseText;
+
+  const input: CodexTurnInputItem[] = [{ type: 'text', text: finalText }, ...mediaItems];
+
+  const params: Record<string, unknown> = {
+    threadId,
+    input,
+  };
+  if (mappedModel) {
+    params.model = mappedModel;
+  }
+  if (effort) {
+    params.effort = effort;
+  }
+  return params;
+}
+
 export function buildCodexAppServerTurnParams(
   req: CliTurnRequest,
   threadId: string,
 ): Record<string, unknown> {
   // System prompt is passed via `developerInstructions` on thread/start & thread/resume
-  const promptText = composePromptWithContext(req, { includeSystemPrompt: false });
+  const basePrompt = composePromptWithContext(req, { includeSystemPrompt: false });
   const mappedModel = mapModelAliasToCliModel('codex', req.model);
   const effort = mapCodexEffort(req.effort);
 
+  const mediaItems: Array<{ type: 'localImage'; path: string } | { type: 'image'; url: string }> =
+    [];
+  const fallbackAttachments: CliTurnAttachment[] = [];
+
+  for (const att of req.attachments ?? []) {
+    const isImage = att.kind === 'image' || /^image\//i.test(att.mimeType);
+    if (isImage && att.path && att.path.trim().length > 0) {
+      mediaItems.push({ type: 'localImage', path: att.path.trim() });
+    } else if (isImage && att.dataBase64 && att.dataBase64.trim().length > 0) {
+      const raw = att.dataBase64.trim();
+      const url = raw.startsWith('data:')
+        ? raw
+        : `data:${att.mimeType || 'image/png'};base64,${raw}`;
+      mediaItems.push({ type: 'image', url });
+    } else {
+      fallbackAttachments.push(att);
+    }
+  }
+
+  const fallbackNotes = formatAttachmentFallbackNotes(fallbackAttachments, { includeImages: true });
+  const trimmed = basePrompt.trim();
+  const baseText =
+    trimmed.length > 0
+      ? trimmed
+      : mediaItems.length > 0 || fallbackNotes.length > 0
+        ? '请查看附带的图片/文件。'
+        : basePrompt;
+  const finalText = fallbackNotes ? `${baseText}\n\n${fallbackNotes}` : baseText;
+
   const params: Record<string, unknown> = {
     threadId,
-    input: [{ type: 'text', text: promptText }],
+    input: [{ type: 'text', text: finalText }, ...mediaItems],
   };
   if (mappedModel) {
     params.model = mappedModel;
@@ -579,7 +677,7 @@ export function buildCodexCliArgs(
   req: CliTurnRequest,
   useStdinPrompt = false,
 ): { args: string[]; stdinPrompt?: string } {
-  const fullPrompt = composePromptWithContext(req, { includeSystemPrompt: true });
+  const basePrompt = composePromptWithContext(req, { includeSystemPrompt: true });
   const args: string[] = ['exec', '--json', '--cd', req.cwd];
 
   const mappedModel = mapModelAliasToCliModel('codex', req.model);
@@ -593,6 +691,21 @@ export function buildCodexCliArgs(
   if (req.sandbox !== 'none') {
     args.push('--sandbox', req.sandbox);
   }
+
+  const fallbackAttachments: CliTurnAttachment[] = [];
+  for (const att of req.attachments ?? []) {
+    const isImage = att.kind === 'image' || /^image\//i.test(att.mimeType);
+    if (isImage && att.path && att.path.trim().length > 0) {
+      args.push('-i', att.path.trim());
+    } else {
+      fallbackAttachments.push(att);
+    }
+  }
+
+  const fallbackNotes = formatAttachmentFallbackNotes(fallbackAttachments, { includeImages: true });
+  const fullPrompt = fallbackNotes
+    ? `${basePrompt.trim() || '请查看附带的图片/文件。'}\n\n${fallbackNotes}`
+    : basePrompt;
 
   if (useStdinPrompt || fullPrompt.length > 6000) {
     args.push('-');
@@ -1092,10 +1205,8 @@ export class CodexCliDriver implements CliProviderAdapter {
         },
       });
 
-      const turnRes = await runtime.sendRequest(
-        'turn/start',
-        buildCodexAppServerTurnParams(req, threadId),
-      );
+      const turnParams = await buildCodexAppServerTurnParamsAsync(req, threadId);
+      const turnRes = await runtime.sendRequest('turn/start', turnParams);
       const turnObj =
         turnRes.turn && typeof turnRes.turn === 'object'
           ? (turnRes.turn as Record<string, unknown>)

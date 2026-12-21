@@ -38,8 +38,8 @@ export function clampEffort(
 ): ReasoningEffort {
   const levels = supported && supported.length > 0 ? supported : DEFAULT_EFFORT_LEVELS;
   if (effort && levels.includes(effort)) return effort;
-  if (levels.includes('high')) return 'high';
-  return levels[Math.min(2, levels.length - 1)];
+  if (levels.includes('medium')) return 'medium';
+  return levels[Math.min(1, levels.length - 1)];
 }
 
 /* ---------------------------------------------------------- constants */
@@ -77,6 +77,7 @@ export interface SessionUiState {
   newSessionEffort: ReasoningEffort | null;
   newSessionDevice: string;
   newSessionProject: string;
+  newSessionCwd: string;
   /** Bumped on view-mode selection so hand-toggled rounds reset cleanly */
   viewEpoch: number;
 }
@@ -92,6 +93,7 @@ let sessionUiState: SessionUiState = {
   newSessionEffort: null,
   newSessionDevice: '',
   newSessionProject: '',
+  newSessionCwd: '',
   viewEpoch: 0,
 };
 

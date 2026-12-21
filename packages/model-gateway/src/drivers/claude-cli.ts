@@ -2,6 +2,7 @@ import type {
   CliProviderAdapter,
   CliProviderCapabilities,
   CliStreamChunk,
+  CliTurnAttachment,
   CliTurnRequest,
   CliTurnResult,
   ModelPrice,
@@ -13,7 +14,9 @@ import {
   composePromptWithContext,
   createLineSplitter,
   createThinkingDeltaFilter,
+  formatAttachmentFallbackNotes,
   mapModelAliasToCliModel,
+  resolveAttachmentImageBase64,
   spawnCliProcess,
   terminateChildProcess,
   type SpawnedCliHandle,
@@ -307,8 +310,81 @@ function appendClaudeCommonFlags(args: string[], req: CliTurnRequest): void {
   }
 }
 
+export type ClaudeContentBlock =
+  | { type: 'image'; source: { type: 'base64'; media_type: string; data: string } }
+  | { type: 'text'; text: string };
+
+/**
+ * Build NDJSON user message payload for Claude Code `--input-format stream-json`.
+ * Uses native multimodal `[...imageBlocks, { type: 'text', text }]` content array when images are present.
+ */
+export async function buildClaudeUserMessageFrame(
+  promptText: string,
+  attachments?: CliTurnAttachment[],
+): Promise<{
+  type: 'user';
+  message: {
+    role: 'user';
+    content: string | ClaudeContentBlock[];
+  };
+}> {
+  const imageBlocks: Array<{
+    type: 'image';
+    source: { type: 'base64'; media_type: string; data: string };
+  }> = [];
+  const fallbackAttachments: CliTurnAttachment[] = [];
+
+  for (const att of attachments ?? []) {
+    const resolved = await resolveAttachmentImageBase64(att);
+    if (resolved) {
+      imageBlocks.push({
+        type: 'image',
+        source: {
+          type: 'base64',
+          media_type: resolved.mimeType,
+          data: resolved.data,
+        },
+      });
+    } else {
+      fallbackAttachments.push(att);
+    }
+  }
+
+  const fallbackNotes = formatAttachmentFallbackNotes(fallbackAttachments, { includeImages: true });
+  const trimmed = promptText.trim();
+  const baseText =
+    trimmed.length > 0
+      ? trimmed
+      : imageBlocks.length > 0 || fallbackNotes.length > 0
+        ? '请查看附带的图片/文件。'
+        : promptText;
+  const finalText = fallbackNotes ? `${baseText}\n\n${fallbackNotes}` : baseText;
+
+  if (imageBlocks.length > 0) {
+    return {
+      type: 'user',
+      message: {
+        role: 'user',
+        content: [...imageBlocks, { type: 'text', text: finalText }],
+      },
+    };
+  }
+
+  return {
+    type: 'user',
+    message: {
+      role: 'user',
+      content: finalText,
+    },
+  };
+}
+
 export function buildClaudeCliArgs(req: CliTurnRequest): string[] {
-  const prompt = composePromptWithContext(req, { includeSystemPrompt: false });
+  const basePrompt = composePromptWithContext(req, { includeSystemPrompt: false });
+  const attNotes = formatAttachmentFallbackNotes(req.attachments, { includeImages: true });
+  const prompt = attNotes
+    ? `${basePrompt.trim() || '请查看附带的图片/文件。'}\n\n${attNotes}`
+    : basePrompt;
   const args: string[] = [
     '-p',
     prompt,
@@ -393,14 +469,8 @@ class WarmClaudeStreamRuntime implements PoolableRuntime {
     this.activeTurn = turn;
   }
 
-  sendUserMessage(prompt: string): void {
-    const frame = JSON.stringify({
-      type: 'user',
-      message: {
-        role: 'user',
-        content: prompt,
-      },
-    });
+  sendUserFrame(frameObj: Record<string, unknown>): void {
+    const frame = JSON.stringify(frameObj);
     if (this.spawned.child.stdin && !this.spawned.child.stdin.destroyed) {
       this.spawned.child.stdin.write(`${frame}\n`, 'utf8');
     }
@@ -759,7 +829,11 @@ export class ClaudeCliDriver implements CliProviderAdapter {
       });
 
       const prompt = composePromptWithContext(req, { includeSystemPrompt: false });
-      runtime!.sendUserMessage(prompt);
+      void buildClaudeUserMessageFrame(prompt, req.attachments).then((frame) => {
+        if (!finished) {
+          runtime!.sendUserFrame(frame);
+        }
+      });
     });
   }
 

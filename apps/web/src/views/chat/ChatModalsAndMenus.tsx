@@ -15,6 +15,7 @@ import {
   MEM_KIND_LABEL,
   patchChatUiState,
 } from './chatHelpers';
+import { pickLocalDirectory } from './MessageAttachments';
 
 /* ----------------------------------------------------------- modals */
 
@@ -139,11 +140,31 @@ const NewChannelModal: React.FC<{ modal: ModalState; ctx: AppContextValue }> = (
 const NewProjectModal: React.FC<{ modal: ModalState; ctx: AppContextValue }> = ({ modal, ctx }) => {
   const { snapshot, closeModal, dispatchAction, navigate, showToast } = ctx;
   const [name, setName] = useState(String(modal.data?.name ?? ''));
+  const [withLocalPath, setWithLocalPath] = useState(false);
+  const [localPath, setLocalPath] = useState('');
+  const [pickingDir, setPickingDir] = useState(false);
   const [withRepo, setWithRepo] = useState(false);
   const [repo, setRepo] = useState('');
   const [withDs, setWithDs] = useState(false);
   const [dsId, setDsId] = useState(snapshot?.designSystems[0]?.id ?? '');
   const [submitting, setSubmitting] = useState(false);
+
+  const handlePickLocalDir = async () => {
+    if (pickingDir) return;
+    setPickingDir(true);
+    try {
+      const res = await pickLocalDirectory(localPath.trim() || undefined);
+      if (res.ok && res.path) {
+        setLocalPath(res.path);
+      } else if (!res.cancelled && res.error) {
+        showToast(res.error);
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '打开文件夹选择器失败');
+    } finally {
+      setPickingDir(false);
+    }
+  };
 
   const handleCreate = async () => {
     const trimmed = name.trim();
@@ -151,6 +172,7 @@ const NewProjectModal: React.FC<{ modal: ModalState; ctx: AppContextValue }> = (
     setSubmitting(true);
     const res = await dispatchAction<{ id?: string; channelId?: string }>('project.create', {
       name: trimmed,
+      localPath: withLocalPath && localPath.trim() ? localPath.trim() : null,
       repo: withRepo && repo.trim() ? repo.trim() : null,
       ds: withDs && dsId ? dsId : null,
       frame: 'web',
@@ -189,7 +211,7 @@ const NewProjectModal: React.FC<{ modal: ModalState; ctx: AppContextValue }> = (
         </>
       }
     >
-      {/* Zero upfront choices: only name required; repo & design system are optional add-ons */}
+      {/* Zero upfront choices: only name required; localPath, repo & design system are optional add-ons */}
       <div className="field">
         <label htmlFor="proj-name">项目名称</label>
         <input
@@ -207,6 +229,30 @@ const NewProjectModal: React.FC<{ modal: ModalState; ctx: AppContextValue }> = (
           }}
         />
       </div>
+
+      {withLocalPath && (
+        <div className="field">
+          <label htmlFor="proj-local-path">本地目录</label>
+          <div className="row" style={{ gap: 8 }}>
+            <input
+              id="proj-local-path"
+              className="input mono grow"
+              placeholder="例如：D:\Dynamic"
+              value={localPath}
+              onChange={(e) => setLocalPath(e.target.value)}
+            />
+            <button
+              type="button"
+              className="btn"
+              disabled={pickingDir}
+              onClick={() => void handlePickLocalDir()}
+            >
+              <Icon name="folder" size="sm" />
+              {pickingDir ? '选择中…' : '选择文件夹'}
+            </button>
+          </div>
+        </div>
+      )}
 
       {withRepo && (
         <div className="field">
@@ -239,8 +285,18 @@ const NewProjectModal: React.FC<{ modal: ModalState; ctx: AppContextValue }> = (
         </div>
       )}
 
-      {(!withRepo || !withDs) && (
-        <div className="row" style={{ gap: 8 }}>
+      {(!withLocalPath || !withRepo || (!withDs && (snapshot?.designSystems.length ?? 0) > 0)) && (
+        <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+          {!withLocalPath && (
+            <button
+              type="button"
+              className="btn ghost add-opt"
+              onClick={() => setWithLocalPath(true)}
+            >
+              <Icon name="folder" size="sm" />
+              关联本地目录
+            </button>
+          )}
           {!withRepo && (
             <button
               type="button"
@@ -911,23 +967,28 @@ function renderBotPresetMenu(menu: PopoverMenuState, ctx: AppContextValue): Reac
   );
 }
 
-function renderAttachMenu(_menu: PopoverMenuState, ctx: AppContextValue): React.ReactNode {
-  const pick = (msg: string) => {
-    ctx.closeMenu();
-    ctx.showToast(msg);
-  };
-  const onlineDev =
-    ctx.snapshot?.devices.find((d) => d.status === 'online')?.name ?? '本机';
+function renderAttachMenu(menu: PopoverMenuState, ctx: AppContextValue): React.ReactNode {
+  const onPickImages = menu.data?.onPickImages as (() => void) | undefined;
+  const onPickFiles = menu.data?.onPickFiles as (() => void) | undefined;
+
   return (
     <>
-      <PopoverMenuItem icon="clip" label="上传文件" onClick={() => pick('已打开文件选择')} />
-      <PopoverMenuItem icon="image" label="截图" onClick={() => pick('截图已添加')} />
       <PopoverMenuItem
-        icon="folder"
-        label="从设备选文件"
-        onClick={() => pick(`正在读取 ${onlineDev} 的文件列表…`)}
+        icon="image"
+        label="添加图片"
+        onClick={() => {
+          ctx.closeMenu();
+          onPickImages?.();
+        }}
       />
-      <PopoverMenuItem icon="at" label="引用任务" onClick={() => pick('输入 @ 可以引用任务')} />
+      <PopoverMenuItem
+        icon="clip"
+        label="上传文件"
+        onClick={() => {
+          ctx.closeMenu();
+          onPickFiles?.();
+        }}
+      />
     </>
   );
 }

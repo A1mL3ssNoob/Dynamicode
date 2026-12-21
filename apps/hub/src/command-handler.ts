@@ -18,6 +18,7 @@ import {
 } from '@dynamic/model-gateway';
 import {
   DEFAULT_ORCHESTRATION_GUIDE,
+  MessageAttachmentSchema,
   type CanonicalEvent,
   type CliAccountStatus,
   type CliProviderKind,
@@ -25,6 +26,7 @@ import {
   type EventActor,
   type IssuePriority,
   type IssueStatus,
+  type MessageAttachment,
   type ModelDefinition,
   type ProtoNode,
   type ProtoPage,
@@ -152,6 +154,12 @@ function parseCodingAgentProvider(value: unknown): CodingAgentProvider | undefin
 function asStringArray(value: unknown): string[] | undefined {
   if (!Array.isArray(value)) return undefined;
   return value.filter((item): item is string => typeof item === 'string');
+}
+
+function parseAttachments(value: unknown): MessageAttachment[] {
+  if (!Array.isArray(value) || value.length === 0) return [];
+  const parsed = MessageAttachmentSchema.array().safeParse(value);
+  return parsed.success ? parsed.data : [];
 }
 
 function slugId(prefix: string): string {
@@ -792,6 +800,7 @@ export class CommandHandler {
       startedAt?: string;
       systemPromptOverride?: string;
       sandboxOverride?: SandboxMode;
+      attachments?: MessageAttachment[];
     },
   ): void {
     void this.trackInFlight(
@@ -874,8 +883,11 @@ export class CommandHandler {
        * ================================================================== */
       case 'chat.send': {
         const channelId = asString(payload.channelId) ?? 'main';
-        const text = asString(payload.text)?.trim();
-        if (!text) return { ok: false, error: '消息内容不能为空' };
+        const text = asOptionalString(payload.text)?.trim() ?? '';
+        const attachments = parseAttachments(payload.attachments);
+        if (!text && attachments.length === 0) {
+          return { ok: false, error: '消息内容不能为空' };
+        }
 
         await this.kernel.commitEvent(
           {
@@ -888,9 +900,7 @@ export class CommandHandler {
               k: 'user',
               text,
               clearUnread: true,
-              ...(Array.isArray(payload.attachments)
-                ? { attachments: payload.attachments }
-                : {}),
+              ...(attachments.length > 0 ? { attachments } : {}),
             },
           },
           { dispatch: false },
@@ -957,6 +967,7 @@ export class CommandHandler {
                     id: slugId('tr-user'),
                     k: 'user',
                     text,
+                    ...(attachments.length > 0 ? { attachments } : {}),
                   },
                 ],
               },
@@ -977,6 +988,7 @@ export class CommandHandler {
                   id: slugId('tr-user'),
                   k: 'user',
                   text,
+                  ...(attachments.length > 0 ? { attachments } : {}),
                 },
               },
             },
@@ -1035,6 +1047,7 @@ export class CommandHandler {
               startedAt,
               systemPromptOverride: composedSystemPrompt,
               sandboxOverride: 'workspace-write',
+              ...(attachments.length > 0 ? { attachments } : {}),
             },
           );
 
@@ -1212,7 +1225,9 @@ export class CommandHandler {
         const name = asString(payload.name)?.trim();
         if (!name) return { ok: false, error: '项目名称不能为空' };
         const id = asString(payload.id) ?? slugId('proj');
-        const repo = payload.repo === null ? null : (asString(payload.repo) ?? null);
+        const repo = payload.repo === null ? null : (asString(payload.repo)?.trim() ?? null);
+        const localPath =
+          payload.localPath === null ? null : (asString(payload.localPath)?.trim() ?? null);
         const ds = payload.ds === null ? null : (asString(payload.ds) ?? null);
         const frame = asString(payload.frame) ?? 'web';
 
@@ -1222,7 +1237,7 @@ export class CommandHandler {
             actor,
             entityType: 'project',
             entityId: id,
-            payload: { id, name, repo, ds, frame },
+            payload: { id, name, repo, localPath, ds, frame },
           },
           { dispatch: false },
         );
@@ -1330,8 +1345,11 @@ export class CommandHandler {
        * ================================================================== */
       case 'thread.followUp': {
         const threadId = asString(payload.threadId) ?? asString(payload.id);
-        const text = asString(payload.text)?.trim();
-        if (!threadId || !text) return { ok: false, error: '缺少线程 ID 或补充内容' };
+        const text = asOptionalString(payload.text)?.trim() ?? '';
+        const attachments = parseAttachments(payload.attachments);
+        if (!threadId || (!text && attachments.length === 0)) {
+          return { ok: false, error: '缺少线程 ID 或补充内容' };
+        }
 
         const snapshot = this.kernel.getSnapshot();
         const thread = snapshot.threads.find((t) => t.id === threadId);
@@ -1339,6 +1357,11 @@ export class CommandHandler {
 
         const now = shortNow();
         const latestSessionId = thread.sessions[thread.sessions.length - 1];
+        const summaryLabel =
+          text ||
+          (attachments.some((a) => a.kind === 'image')
+            ? '[图片]'
+            : `[附件] ${attachments[0]?.name ?? ''}`);
 
         await this.kernel.commitEvent(
           {
@@ -1352,7 +1375,7 @@ export class CommandHandler {
                 id: slugId('tl'),
                 time: now,
                 icon: 'user',
-                title: `你补充：${text}`,
+                title: `你补充：${summaryLabel}`,
                 ...(latestSessionId ? { session: latestSessionId } : {}),
               },
             },
@@ -1374,6 +1397,7 @@ export class CommandHandler {
                   k: 'user',
                   via: true,
                   text,
+                  ...(attachments.length > 0 ? { attachments } : {}),
                 },
               },
             },
@@ -1411,11 +1435,13 @@ export class CommandHandler {
               await this.runSessionTurn(session.id, text, actor, undefined, true, undefined, {
                 channelId: thread.channel,
                 startedAt,
+                ...(attachments.length > 0 ? { attachments } : {}),
               });
             } else {
               this.scheduleBackgroundTurn(session.id, text, actor, undefined, true, undefined, {
                 channelId: thread.channel,
                 startedAt,
+                ...(attachments.length > 0 ? { attachments } : {}),
               });
             }
           }
@@ -1654,7 +1680,8 @@ export class CommandHandler {
        * ================================================================== */
       case 'session.create': {
         const snapshot = this.kernel.getSnapshot();
-        const prompt = asString(payload.prompt)?.trim() ?? '';
+        const prompt = asOptionalString(payload.prompt)?.trim() ?? '';
+        const attachments = parseAttachments(payload.attachments);
         const fallbackModel = resolveAuthenticatedVisibleModel(snapshot);
         const model = asString(payload.model) ?? fallbackModel?.id ?? '';
         if (!model) {
@@ -1664,8 +1691,16 @@ export class CommandHandler {
         const device = resolveDefaultDeviceId(snapshot, asString(payload.device));
         const project = asString(payload.project);
         const thread = asString(payload.thread);
+        const cwd = asString(payload.cwd)?.trim();
         const sessionId = `S-${snapshot.counters.nextSession}`;
-        const rawTitle = asString(payload.title) ?? (prompt ? prompt.slice(0, 28) : '新会话');
+        const fallbackTitle = prompt
+          ? prompt.slice(0, 28)
+          : attachments.length > 0
+            ? attachments[0].kind === 'image'
+              ? '图片对话'
+              : attachments[0].name
+            : '新会话';
+        const rawTitle = asString(payload.title) ?? fallbackTitle;
         const title = rawTitle.startsWith(sessionId) ? rawTitle : `${sessionId} ${rawTitle}`;
         const cliProvider =
           (asString(payload.cliProvider) as CliProviderKind | undefined) ??
@@ -1675,12 +1710,14 @@ export class CommandHandler {
           parseReasoningEffort(payload.effort) ?? snapshot.settings.mainEffort ?? 'medium';
         const resolvedEffort = resolveModelEffort(requestedEffort, modelDef?.supportedEfforts);
 
-        const initialTranscript: TranscriptItem[] = prompt
+        const hasInitialInput = prompt.length > 0 || attachments.length > 0;
+        const initialTranscript: TranscriptItem[] = hasInitialInput
           ? [
               {
                 id: slugId('tr-user'),
                 k: 'user',
                 text: prompt,
+                ...(attachments.length > 0 ? { attachments } : {}),
               },
             ]
           : [];
@@ -1695,12 +1732,13 @@ export class CommandHandler {
               session: {
                 id: sessionId,
                 ...(thread ? { thread } : {}),
+                ...(cwd ? { cwd } : {}),
                 title,
                 model,
                 device,
                 status: 'run',
                 time: shortNow(),
-                state: prompt ? '执行中' : '就绪',
+                state: hasInitialInput ? '执行中' : '就绪',
                 cliProvider,
                 sandbox: asString(payload.sandbox) ?? 'workspace-write',
                 ...(resolvedEffort ? { effort: resolvedEffort } : {}),
@@ -1712,7 +1750,7 @@ export class CommandHandler {
         );
 
         let turnResult: { ok: boolean; error?: string } | undefined;
-        if (prompt) {
+        if (hasInitialInput) {
           const startedAt = new Date().toISOString();
           this.emitTurnStatus({
             sessionId,
@@ -1722,6 +1760,10 @@ export class CommandHandler {
             effort: resolvedEffort,
             startedAt,
           });
+          const turnCtx = {
+            startedAt,
+            ...(attachments.length > 0 ? { attachments } : {}),
+          };
           if (asBoolean(payload.awaitTurn) === true) {
             turnResult = await this.runSessionTurn(
               sessionId,
@@ -1730,7 +1772,7 @@ export class CommandHandler {
               project,
               false,
               resolvedEffort,
-              { startedAt },
+              turnCtx,
             );
           } else {
             this.scheduleBackgroundTurn(
@@ -1740,7 +1782,7 @@ export class CommandHandler {
               project,
               false,
               resolvedEffort,
-              { startedAt },
+              turnCtx,
             );
           }
         }
@@ -1750,7 +1792,7 @@ export class CommandHandler {
           data: {
             id: sessionId,
             sessionId,
-            ...(turnResult ? { turnResult } : { streaming: Boolean(prompt) }),
+            ...(turnResult ? { turnResult } : { streaming: hasInitialInput }),
           },
           ...(turnResult && !turnResult.ok && turnResult.error
             ? { toast: turnResult.error }
@@ -1760,8 +1802,11 @@ export class CommandHandler {
 
       case 'session.send': {
         const id = asString(payload.id) ?? asString(payload.sessionId);
-        const text = asString(payload.text)?.trim();
-        if (!id || !text) return { ok: false, error: '缺少会话 ID 或输入内容' };
+        const text = asOptionalString(payload.text)?.trim() ?? '';
+        const attachments = parseAttachments(payload.attachments);
+        if (!id || (!text && attachments.length === 0)) {
+          return { ok: false, error: '缺少会话 ID 或输入内容' };
+        }
 
         const snapshot = this.kernel.getSnapshot();
         const session = snapshot.sessions.find((s) => s.id === id);
@@ -1780,6 +1825,7 @@ export class CommandHandler {
                 id: slugId('tr-user'),
                 k: 'user',
                 text,
+                ...(attachments.length > 0 ? { attachments } : {}),
               },
             },
           },
@@ -1817,6 +1863,11 @@ export class CommandHandler {
           startedAt,
         });
 
+        const sendTurnCtx = {
+          startedAt,
+          ...(attachments.length > 0 ? { attachments } : {}),
+        };
+
         if (asBoolean(payload.awaitTurn) === true) {
           const turnResult = await this.runSessionTurn(
             id,
@@ -1825,7 +1876,7 @@ export class CommandHandler {
             undefined,
             false,
             reqEffort,
-            { startedAt },
+            sendTurnCtx,
           );
           return {
             ok: true,
@@ -1836,7 +1887,7 @@ export class CommandHandler {
           };
         }
 
-        this.scheduleBackgroundTurn(id, text, actor, undefined, false, reqEffort, { startedAt });
+        this.scheduleBackgroundTurn(id, text, actor, undefined, false, reqEffort, sendTurnCtx);
         return {
           ok: true,
           data: { id, sessionId: id, streaming: true },
@@ -4641,6 +4692,7 @@ export class CommandHandler {
       startedAt?: string;
       systemPromptOverride?: string;
       sandboxOverride?: SandboxMode;
+      attachments?: MessageAttachment[];
     },
   ): Promise<{ ok: boolean; text?: string; error?: string; aborted?: boolean }> {
     return this.trackInFlight(
@@ -4668,6 +4720,7 @@ export class CommandHandler {
       startedAt?: string;
       systemPromptOverride?: string;
       sandboxOverride?: SandboxMode;
+      attachments?: MessageAttachment[];
     },
   ): Promise<{ ok: boolean; text?: string; error?: string; aborted?: boolean }> {
     const snapshot = this.kernel.getSnapshot();
@@ -4725,19 +4778,24 @@ export class CommandHandler {
     const initialSystemPrompt = !resumeSessionId
       ? (turnContext?.systemPromptOverride ?? channelContext.systemPrompt)
       : undefined;
+    // CRITICAL: NEVER pass a GitHub `owner/repo` slug as a local filesystem `repoPath`!
+    const resolvedLocalDir = session.cwd || channelContext.localPath || undefined;
 
     const job: WorkerJob = {
       id: slugId(`job-${sessionId}`),
       kind: 'cli.turn',
       sessionId,
       ...(thread ? { threadId: thread.id } : {}),
-      ...(channelContext.repo ? { repoPath: channelContext.repo } : {}),
+      ...(resolvedLocalDir ? { repoPath: resolvedLocalDir } : {}),
       sandbox: turnContext?.sandboxOverride ?? session.sandbox ?? 'workspace-write',
       payload: {
         model: session.model,
         provider: cliProvider,
         ...(resolvedEffort ? { effort: resolvedEffort } : {}),
         prompt,
+        ...(turnContext?.attachments && turnContext.attachments.length > 0
+          ? { attachments: turnContext.attachments }
+          : {}),
         ...(initialSystemPrompt ? { systemPrompt: initialSystemPrompt } : {}),
         ...(resumeSessionId ? { resumeSessionId } : {}),
       },

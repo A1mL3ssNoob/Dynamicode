@@ -509,7 +509,7 @@ const RouteCategoryDetail: React.FC<RouteCategoryDetailProps> = ({ snapshot, rul
                 onClick={(e) => openPickMenu(e.currentTarget)}
               />
               <EffortPicker
-                value={rule.effort ?? 'high'}
+                value={rule.effort ?? 'medium'}
                 supported={activeRuleModelDef?.supportedEfforts}
                 onChange={(effort) => void updateRule({ effort })}
                 compact
@@ -1163,7 +1163,7 @@ export const RouteView: React.FC<RouteViewProps> = ({ snapshot, subSegment }) =>
                     onClick={(e) => openMainModelMenu(e.currentTarget)}
                   />
                   <EffortPicker
-                    value={snapshot.settings.mainEffort ?? 'high'}
+                    value={snapshot.settings.mainEffort ?? 'medium'}
                     supported={mainModelDef?.supportedEfforts}
                     onChange={(mainEffort) =>
                       void dispatchAction('settings.update', { mainEffort })
@@ -1215,7 +1215,7 @@ export const RouteView: React.FC<RouteViewProps> = ({ snapshot, subSegment }) =>
                         onClick={(e) => openRuleModelMenu(e, rule)}
                       />
                       <EffortPicker
-                        value={rule.effort ?? 'high'}
+                        value={rule.effort ?? 'medium'}
                         supported={ruleModelDef?.supportedEfforts}
                         onChange={(effort) =>
                           void dispatchAction('route.update', { id: rule.id, effort })

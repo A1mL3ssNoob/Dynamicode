@@ -14,6 +14,7 @@ import {
   ToggleSwitch,
   VendorModelPicker,
 } from '../../components/Primitives';
+import { apiClient } from '../../api/client';
 import { useApp } from '../../store/AppContext';
 import { formatElapsed, useElapsedSeconds } from './useElapsedSeconds';
 
@@ -34,6 +35,59 @@ export const ProjectsView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
     setMobileListOpen,
     mobileListOpen,
   } = useApp();
+
+  const [editingPathId, setEditingPathId] = useState<string | null>(null);
+  const [pathDraft, setPathDraft] = useState('');
+  const [savingPathId, setSavingPathId] = useState<string | null>(null);
+  const [pickingPathId, setPickingPathId] = useState<string | null>(null);
+
+  const saveLocalPath = async (projectId: string, rawPath: string) => {
+    const nextPath = rawPath.trim() || null;
+    setSavingPathId(projectId);
+    const res = await dispatchAction('project.update', {
+      id: projectId,
+      localPath: nextPath,
+    });
+    setSavingPathId(null);
+    if (res.ok) {
+      setEditingPathId((cur) => (cur === projectId ? null : cur));
+      if (!res.toast) {
+        showToast(nextPath ? `已绑定本地目录：${nextPath}` : '已解除本地目录绑定');
+      }
+    } else {
+      showToast(res.error || '更新本地目录失败');
+    }
+  };
+
+  const pickLocalDir = async (projectId: string, currentPath?: string | null) => {
+    if (pickingPathId) return;
+    setPickingPathId(projectId);
+    try {
+      const res = await apiClient.post<{
+        ok: boolean;
+        path?: string | null;
+        cancelled?: boolean;
+        error?: string;
+      }>(
+        '/api/fs/pick-dir',
+        currentPath ? { initialDir: currentPath } : {},
+      );
+      if (!res.ok) {
+        showToast(res.error || '无法打开文件夹选择器，请点击「编辑」手动输入路径');
+        return;
+      }
+      if (res.cancelled || !res.path) return;
+      await saveLocalPath(projectId, res.path);
+    } catch (err) {
+      showToast(
+        err instanceof Error
+          ? err.message
+          : '无法打开文件夹选择器，请点击「编辑」手动输入路径',
+      );
+    } finally {
+      setPickingPathId(null);
+    }
+  };
 
   const openDsMenu = (
     el: HTMLElement,
@@ -157,6 +211,107 @@ export const ProjectsView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
                       <span className={`muted ${p.repo ? 'mono' : ''}`}>
                         {p.repo || '未关联'}
                       </span>
+                    </div>
+                    <div className="r" style={{ gap: 12, alignItems: 'center' }}>
+                      <span className="lbl" style={{ flexShrink: 0 }}>
+                        本地目录
+                      </span>
+                      {editingPathId === p.id ? (
+                        <div className="row grow" style={{ gap: 8, minWidth: 0 }}>
+                          <input
+                            className="input mono grow"
+                            autoFocus
+                            disabled={savingPathId === p.id}
+                            value={pathDraft}
+                            onChange={(e) => setPathDraft(e.target.value)}
+                            placeholder="例如：D:\Dynamic"
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                                e.preventDefault();
+                                void saveLocalPath(p.id, pathDraft);
+                              } else if (e.key === 'Escape') {
+                                e.preventDefault();
+                                setEditingPathId(null);
+                              }
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="btn primary"
+                            disabled={savingPathId === p.id}
+                            onClick={() => void saveLocalPath(p.id, pathDraft)}
+                          >
+                            保存
+                          </button>
+                          <button
+                            type="button"
+                            className="btn ghost"
+                            disabled={savingPathId === p.id}
+                            onClick={() => setEditingPathId(null)}
+                          >
+                            取消
+                          </button>
+                        </div>
+                      ) : (
+                        <>
+                          <span
+                            className={`grow ${p.localPath ? 'mono' : 'muted'}`}
+                            style={{
+                              minWidth: 0,
+                              fontSize: 13,
+                              overflowWrap: 'anywhere',
+                            }}
+                          >
+                            {p.localPath || '未绑定本地目录'}
+                          </span>
+                          <div
+                            className="row"
+                            style={{ gap: 6, flexShrink: 0, flexWrap: 'nowrap' }}
+                          >
+                            <button
+                              type="button"
+                              className="btn"
+                              disabled={
+                                pickingPathId === p.id || savingPathId === p.id
+                              }
+                              onClick={() => void pickLocalDir(p.id, p.localPath)}
+                            >
+                              {pickingPathId === p.id ? (
+                                <>
+                                  <span className="spinner" />
+                                  选择中…
+                                </>
+                              ) : (
+                                <>
+                                  <Icon name="folder" size="xs" />
+                                  选择文件夹
+                                </>
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn ghost"
+                              disabled={savingPathId === p.id}
+                              onClick={() => {
+                                setEditingPathId(p.id);
+                                setPathDraft(p.localPath ?? '');
+                              }}
+                            >
+                              编辑
+                            </button>
+                            {p.localPath && (
+                              <button
+                                type="button"
+                                className="btn ghost"
+                                disabled={savingPathId === p.id}
+                                onClick={() => void saveLocalPath(p.id, '')}
+                              >
+                                清除
+                              </button>
+                            )}
+                          </div>
+                        </>
+                      )}
                     </div>
                     <div className="r">
                       <span className="lbl">未完成任务</span>

@@ -1115,12 +1115,12 @@ describe('@dynamic/hub integration', () => {
 
     await hub.syncLiveCatalog(true);
 
-    // Health reports bumped version 0.1.5 + runtime identity
+    // Health reports bumped version 0.1.6 + runtime identity
     const health = await getJson<{ version: string; pid: number; channel: string }>(
       hub.url,
       '/api/health',
     );
-    expect(health.data.version).toBe('0.1.5');
+    expect(health.data.version).toBe('0.1.6');
     expect(health.data.pid).toBe(process.pid);
     expect(health.data.channel).toBeTruthy();
 
@@ -1570,7 +1570,7 @@ describe('@dynamic/hub integration', () => {
     });
 
     const reconciledSnap = hub.kernel.getSnapshot();
-    expect(reconciledSnap.release.currentVersion).toBe('0.1.5');
+    expect(reconciledSnap.release.currentVersion).toBe('0.1.6');
     expect(reconciledSnap.release.availableVersion).toBeNull();
     expect(reconciledSnap.release.phase).toBeNull();
     expect(reconciledSnap.release.downloadedPath).toBeUndefined();
@@ -2303,6 +2303,273 @@ describe('@dynamic/hub integration', () => {
     const snapAfterDel = hub.kernel.getSnapshot();
     expect(snapAfterDel.sessions.some((s) => s.id === delSid)).toBe(false);
     expect(snapAfterDel.transcripts[delSid]).toBeUndefined();
+
+    workerWs.close();
+  });
+
+  it('v0.1.6: supports /api/attachments upload/serve, image-only chat/session turns, project.localPath/session.cwd routing (never GitHub slug), and syncLiveCatalog(false) 30s dedup', async () => {
+    const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dynamicode-hub-v016-'));
+    tempDirs.push(tempHome);
+
+    let openRouterFetchCount = 0;
+    const baseFetch = createMockLiveFetch();
+    const countingFetch = (async (input: string | URL, init?: RequestInit) => {
+      if (String(input).includes('openrouter.ai')) {
+        openRouterFetchCount += 1;
+      }
+      return baseFetch(input, init);
+    }) as typeof fetch;
+
+    const hub = await startTestHub({
+      config: { homeDir: tempHome },
+      autoDispatchJobs: true,
+      fetchImpl: countingFetch,
+    });
+
+    // 1. syncLiveCatalog(false) 30s deduplication
+    const s1 = await hub.syncLiveCatalog(false);
+    expect(s1.modelsCount).toBe(2);
+    expect(openRouterFetchCount).toBe(1);
+    const s2 = await hub.syncLiveCatalog(false);
+    expect(s2.modelsCount).toBe(2);
+    expect(openRouterFetchCount).toBe(1); // deduplicated!
+    await hub.syncLiveCatalog(true);
+    expect(openRouterFetchCount).toBe(2); // forceRefresh bypasses dedup
+
+    // 2. POST /api/attachments + GET /api/attachments/:id + traversal protection
+    const tinyPngBytes = Buffer.from(
+      '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082',
+      'hex',
+    );
+    const uploadRes = await postJson<{
+      ok: boolean;
+      attachment: {
+        id: string;
+        kind: 'image' | 'file';
+        name: string;
+        mimeType: string;
+        size: number;
+        url: string;
+        path: string;
+      };
+    }>(hub.url, '/api/attachments', {
+      name: 'screenshot.png',
+      mimeType: 'image/png',
+      dataBase64: `data:image/png;base64,${tinyPngBytes.toString('base64')}`,
+    });
+    expect(uploadRes.status).toBe(200);
+    expect(uploadRes.data.ok).toBe(true);
+    const att = uploadRes.data.attachment;
+    expect(att.kind).toBe('image');
+    expect(att.mimeType).toBe('image/png');
+    expect(att.size).toBe(tinyPngBytes.length);
+    expect(att.url).toBe(`/api/attachments/${att.id}`);
+    expect(fs.existsSync(att.path)).toBe(true);
+
+    const fetchedAtt = await fetch(`${hub.url}${att.url}`);
+    expect(fetchedAtt.status).toBe(200);
+    expect(fetchedAtt.headers.get('content-type')).toBe('image/png');
+    expect(fetchedAtt.headers.get('cache-control')).toContain('immutable');
+    const fetchedBuf = Buffer.from(await fetchedAtt.arrayBuffer());
+    expect(fetchedBuf.equals(tinyPngBytes)).toBe(true);
+
+    // Path traversal / invalid IDs rejected cleanly
+    const badAtt = await fetch(`${hub.url}/api/attachments/..%2Fsecret.txt`);
+    expect(badAtt.status).toBe(400);
+    const missingAtt = await fetch(`${hub.url}/api/attachments/att-doesnotexist.png`);
+    expect(missingAtt.status).toBe(404);
+
+    // Connect Worker to capture dispatched WorkerJobs (repoPath + attachments)
+    const workerDevice: DeviceNode = {
+      id: 'worker-v016',
+      name: 'V016 Worker',
+      role: 'Worker',
+      icon: 'monitor',
+      os: 'windows',
+      osVersion: 'Windows 11',
+      arch: 'x64',
+      status: 'online',
+      cpu: 10,
+      mem: [8, 32],
+      disk: [100, 512],
+      uptime: '1h',
+      latency: '2ms',
+      capabilities: ['Git'],
+      tools: ['powershell', 'git', 'claude'],
+      cliProviders: ['claude'],
+      cliAccounts: CLAUDE_AUTH_ACCOUNTS,
+      repos: [],
+      tailscaleIp: '100.64.0.91',
+    };
+
+    const capturedJobs: Array<{
+      repoPath?: string;
+      sessionId?: string;
+      payload: Record<string, unknown>;
+    }> = [];
+
+    const workerWs = new WebSocket(hub.workerWsUrl);
+    await waitForWsOpen(workerWs);
+    workerWs.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+      if (msg.type !== 'ws:worker.job') return;
+      const job = msg.job as {
+        id: string;
+        kind: string;
+        sessionId?: string;
+        repoPath?: string;
+        payload: Record<string, unknown>;
+      };
+      if (job.kind !== 'cli.turn') return;
+      capturedJobs.push({
+        repoPath: job.repoPath,
+        sessionId: job.sessionId,
+        payload: job.payload,
+      });
+      workerWs.send(
+        JSON.stringify({
+          type: 'ws:worker.chunk',
+          jobId: job.id,
+          sessionId: job.sessionId,
+          chunk: { kind: 'text', text: '收到图片与工作目录上下文' },
+        }),
+      );
+      workerWs.send(
+        JSON.stringify({
+          type: 'ws:worker.result',
+          result: {
+            jobId: job.id,
+            deviceId: workerDevice.id,
+            ok: true,
+            data: { text: '收到图片与工作目录上下文' },
+            durationMs: 10,
+          },
+        }),
+      );
+    });
+    workerWs.send(JSON.stringify({ type: 'ws:worker.register', device: workerDevice }));
+    await new Promise<void>((resolve, reject) => {
+      const deadline = Date.now() + 3000;
+      const check = () => {
+        if (hub.getConnectedWorkers().some((w) => w.deviceId === workerDevice.id)) {
+          resolve();
+          return;
+        }
+        if (Date.now() > deadline) {
+          reject(new Error('Worker did not register in time'));
+          return;
+        }
+        setTimeout(check, 20);
+      };
+      check();
+    });
+
+    // 3. Image-only chat.send (empty text + image attachment)
+    const imgChatRes = await postJson<{ ok: boolean; snapshot: WorkspaceSnapshot }>(
+      hub.url,
+      '/api/commands',
+      {
+        type: 'chat.send',
+        payload: { channelId: 'main', text: '', attachments: [att], awaitTurn: true },
+      },
+    );
+    expect(imgChatRes.data.ok).toBe(true);
+    const userChatMsg = imgChatRes.data.snapshot.chatMessages.main?.find((m) => m.k === 'user');
+    expect(userChatMsg?.k === 'user' && userChatMsg.attachments?.[0]?.id).toBe(att.id);
+    expect(capturedJobs[capturedJobs.length - 1]?.payload.attachments).toHaveLength(1);
+
+    // 4. Project with ONLY GitHub slug (`repo: 'A1mL3ssNoob/Dynamicode'`, no `localPath`)
+    // MUST NEVER pass GitHub slug as `WorkerJob.repoPath`!
+    const slugProjRes = await postJson<{
+      ok: boolean;
+      data: { id: string; channelId: string };
+    }>(hub.url, '/api/commands', {
+      type: 'project.create',
+      payload: { name: 'Remote Only', repo: 'A1mL3ssNoob/Dynamicode' },
+    });
+    expect(slugProjRes.data.ok).toBe(true);
+    const slugSess = await postJson<{ ok: boolean; data: { sessionId: string } }>(
+      hub.url,
+      '/api/commands',
+      {
+        type: 'session.create',
+        payload: {
+          prompt: '',
+          attachments: [att],
+          project: slugProjRes.data.data.id,
+          model: 'anthropic/claude-opus-4.6',
+          awaitTurn: true,
+        },
+      },
+    );
+    expect(slugSess.data.ok).toBe(true);
+    const slugJob = capturedJobs[capturedJobs.length - 1];
+    expect(slugJob?.repoPath).toBeUndefined();
+    expect(slugJob?.payload.attachments).toHaveLength(1);
+    const createdSlugSess = hub.kernel
+      .getSnapshot()
+      .sessions.find((s) => s.id === slugSess.data.data.sessionId);
+    expect(createdSlugSess?.title).toContain('图片对话');
+
+    // 5. Image-only session.send preserves attachment & forwards to Worker
+    const imgSendRes = await postJson<{ ok: boolean; snapshot: WorkspaceSnapshot }>(
+      hub.url,
+      '/api/commands',
+      {
+        type: 'session.send',
+        payload: {
+          id: slugSess.data.data.sessionId,
+          text: '',
+          attachments: [att],
+          awaitTurn: true,
+        },
+      },
+    );
+    expect(imgSendRes.data.ok).toBe(true);
+    expect(capturedJobs[capturedJobs.length - 1]?.payload.attachments).toHaveLength(1);
+
+    // 6. Project with explicit `localPath` passes `localPath` as `WorkerJob.repoPath`,
+    // and explicit `session.cwd` overrides project `localPath`!
+    const localProjRes = await postJson<{
+      ok: boolean;
+      snapshot: WorkspaceSnapshot;
+      data: { id: string; channelId: string };
+    }>(hub.url, '/api/commands', {
+      type: 'project.create',
+      payload: {
+        name: 'Dynamicode Local',
+        repo: 'A1mL3ssNoob/Dynamicode',
+        localPath: 'D:\\Dynamic',
+      },
+    });
+    expect(localProjRes.data.ok).toBe(true);
+    expect(
+      localProjRes.data.snapshot.projects.find((p) => p.id === localProjRes.data.data.id)
+        ?.localPath,
+    ).toBe('D:\\Dynamic');
+
+    await postJson(hub.url, '/api/commands', {
+      type: 'session.create',
+      payload: {
+        prompt: '检查项目目录',
+        project: localProjRes.data.data.id,
+        model: 'anthropic/claude-opus-4.6',
+        awaitTurn: true,
+      },
+    });
+    expect(capturedJobs[capturedJobs.length - 1]?.repoPath).toBe('D:\\Dynamic');
+
+    await postJson(hub.url, '/api/commands', {
+      type: 'session.create',
+      payload: {
+        prompt: '使用自定义会话目录',
+        project: localProjRes.data.data.id,
+        cwd: 'D:\\CustomWorkspace',
+        model: 'anthropic/claude-opus-4.6',
+        awaitTurn: true,
+      },
+    });
+    expect(capturedJobs[capturedJobs.length - 1]?.repoPath).toBe('D:\\CustomWorkspace');
 
     workerWs.close();
   });

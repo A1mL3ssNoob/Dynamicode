@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import type { ReasoningEffort, WorkspaceSnapshot } from '@dynamic/protocol';
+import type { MessageAttachment, ReasoningEffort, WorkspaceSnapshot } from '@dynamic/protocol';
 import { DynamicLogo, Icon } from '../../components/Icons';
 import {
   EffortPicker,
@@ -14,6 +14,7 @@ import { useApp } from '../../store/AppContext';
 import type { AppContextValue, ModalState } from '../../types/view-context';
 import { ChatComposer } from '../chat/ChatComposer';
 import { getProjectById } from '../chat/chatHelpers';
+import { basenameOfPath, pickLocalDirectory } from '../chat/MessageAttachments';
 import {
   clampEffort,
   getVisibleModels,
@@ -59,11 +60,15 @@ export const NewSessionView: React.FC<NewSessionViewProps> = ({ snapshot }) => {
   const [submitStartedAt, setSubmitStartedAt] = useState<number | undefined>(undefined);
   const [createError, setCreateError] = useState<string | null>(null);
   const [lastPrompt, setLastPrompt] = useState<string>('');
+  const [lastAttachments, setLastAttachments] = useState<MessageAttachment[] | undefined>(
+    undefined,
+  );
   const submitElapsedMs = useElapsedMs(submitting, submitStartedAt);
 
   const selectedProj = ui.newSessionProject
     ? getProjectById(ui.newSessionProject, snapshot)
     : snapshot.projects[0];
+  const effectiveCwd = ui.newSessionCwd || selectedProj?.localPath || '';
   const onlineDevices = snapshot.devices.filter((d) => d.status !== 'offline');
   const selectedDev =
     onlineDevices.find((d) => d.id === ui.newSessionDevice) ??
@@ -82,14 +87,15 @@ export const NewSessionView: React.FC<NewSessionViewProps> = ({ snapshot }) => {
       : fallbackModelId;
   const selectedModel = availableModels.find((m) => m.id === selectedModelId);
   const activeEffort = clampEffort(
-    ui.newSessionEffort ?? snapshot.settings.mainEffort ?? 'high',
+    ui.newSessionEffort ?? snapshot.settings.mainEffort ?? 'medium',
     selectedModel?.supportedEfforts,
   );
 
-  const handleLaunch = async (prompt: string) => {
+  const handleLaunch = async (prompt: string, attachments?: MessageAttachment[]) => {
     if (submitting || !hasModels || !selectedModelId) return;
     setCreateError(null);
     setLastPrompt(prompt);
+    setLastAttachments(attachments);
     setSubmitStartedAt(Date.now());
     setSubmitting(true);
     try {
@@ -99,6 +105,8 @@ export const NewSessionView: React.FC<NewSessionViewProps> = ({ snapshot }) => {
         effort: activeEffort,
         device: selectedDev?.id ?? 'local',
         project: selectedProj?.id,
+        ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
+        ...(attachments && attachments.length > 0 ? { attachments } : {}),
       });
       if (res.ok) {
         const sid = res.data?.id ?? res.data?.sessionId;
@@ -111,6 +119,47 @@ export const NewSessionView: React.FC<NewSessionViewProps> = ({ snapshot }) => {
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const openCwdPicker = (el: HTMLElement) => {
+    openMenu('nsCwd', el, undefined, (close) => (
+      <>
+        {effectiveCwd && (
+          <>
+            <div className="menu-label mono ellipsis" title={effectiveCwd}>
+              {effectiveCwd}
+            </div>
+            <div className="menu-sep" />
+          </>
+        )}
+        <PopoverMenuItem
+          icon="folder"
+          label="选择本地文件夹…"
+          onClick={async () => {
+            close();
+            try {
+              const res = await pickLocalDirectory(effectiveCwd || undefined);
+              if (res.ok && res.path) {
+                patchSessionUiState({ newSessionCwd: res.path });
+              } else if (!res.cancelled && res.error) {
+                showToast(res.error);
+              }
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : '打开文件夹选择器失败');
+            }
+          }}
+        />
+        <PopoverMenuItem
+          icon="minus"
+          label="使用默认目录"
+          checked={!ui.newSessionCwd}
+          onClick={() => {
+            patchSessionUiState({ newSessionCwd: '' });
+            close();
+          }}
+        />
+      </>
+    ));
   };
 
   const openProjectPicker = (el: HTMLElement) => {
@@ -285,12 +334,12 @@ export const NewSessionView: React.FC<NewSessionViewProps> = ({ snapshot }) => {
               <span className="turn-pill-dot err" />
               <span className="turn-pill-stage">启动会话失败</span>
               <div className="grow" />
-              {lastPrompt && (
+              {(lastPrompt || (lastAttachments && lastAttachments.length > 0)) && (
                 <button
                   type="button"
                   className="btn"
                   style={{ height: 26, padding: '0 10px', fontSize: 12.5 }}
-                  onClick={() => void handleLaunch(lastPrompt)}
+                  onClick={() => void handleLaunch(lastPrompt, lastAttachments)}
                 >
                   <Icon name="refresh" size="xs" />
                   重试
@@ -321,14 +370,19 @@ export const NewSessionView: React.FC<NewSessionViewProps> = ({ snapshot }) => {
               : '请先前往「设置 → Coding Agent」登录'
           }
           onSend={handleLaunch}
-          barLeft={
+          renderBarLeft={({ openImagePicker, openFilePicker }) => (
             <>
               <button
                 type="button"
                 className="tool"
-                data-tip="添加"
+                data-tip="添加图片或文件"
                 aria-label="添加附件"
-                onClick={(e) => openMenu('attach', e.currentTarget)}
+                onClick={(e) =>
+                  openMenu('attach', e.currentTarget, {
+                    onPickImages: openImagePicker,
+                    onPickFiles: openFilePicker,
+                  })
+                }
               >
                 <Icon name="plus" size="sm" />
               </button>
@@ -336,8 +390,14 @@ export const NewSessionView: React.FC<NewSessionViewProps> = ({ snapshot }) => {
                 label={selectedProj?.name ?? '不绑定项目'}
                 onClick={(e) => openProjectPicker(e.currentTarget)}
               />
+              <SelectButton
+                leadingIcon="folder"
+                label={effectiveCwd ? basenameOfPath(effectiveCwd) : '默认目录'}
+                data-tip={effectiveCwd ? `工作目录：${effectiveCwd}` : '工作目录：默认目录'}
+                onClick={(e) => openCwdPicker(e.currentTarget)}
+              />
             </>
-          }
+          )}
           barRight={
             <>
               <SelectButton
@@ -427,7 +487,7 @@ export const NewSessionModal: React.FC<{ modal: ModalState; ctx: AppContextValue
     (modal.data?.effort as ReasoningEffort | undefined) ??
       ui.newSessionEffort ??
       snapshot?.settings.mainEffort ??
-      'high',
+      'medium',
   );
   const [submitting, setSubmitting] = useState(false);
   const [submitStartedAt, setSubmitStartedAt] = useState<number | undefined>(undefined);

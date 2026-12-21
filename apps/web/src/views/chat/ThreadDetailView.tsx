@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from 'react';
-import type { Thread, WorkspaceSnapshot } from '@dynamic/protocol';
+import type { MessageAttachment, Thread, WorkspaceSnapshot } from '@dynamic/protocol';
 import { Icon, type IconName } from '../../components/Icons';
 import {
   MainHeader,
@@ -149,11 +149,12 @@ export const ThreadDetailMain: React.FC<ThreadDetailProps> = ({ threadId, snapsh
   const badgeStatus = thread.status === 'pause' ? 'pause' : wait ? 'wait' : thread.status;
   const badgeLabel = thread.status === 'pause' ? '已暂停' : wait || undefined;
 
-  const handleFollowUp = async (text: string) => {
+  const handleFollowUp = async (text: string, attachments?: MessageAttachment[]) => {
     const activeSess = getActiveSession(thread.id, snapshot);
     const res = await dispatchAction('thread.followUp', {
       threadId: thread.id,
       text,
+      ...(attachments && attachments.length > 0 ? { attachments } : {}),
     });
     if (!res.ok) {
       if (!res.toast) {
@@ -412,17 +413,22 @@ export const ThreadDetailMain: React.FC<ThreadDetailProps> = ({ threadId, snapsh
             : '补充或修改要求，主 Bot 会转给这个线程'
         }
         onSend={handleFollowUp}
-        barLeft={
+        renderBarLeft={({ openImagePicker, openFilePicker }) => (
           <button
             type="button"
             className="tool"
-            data-tip="添加"
+            data-tip="添加图片或文件"
             aria-label="添加附件"
-            onClick={(e) => openMenu('attach', e.currentTarget)}
+            onClick={(e) =>
+              openMenu('attach', e.currentTarget, {
+                onPickImages: openImagePicker,
+                onPickFiles: openFilePicker,
+              })
+            }
           >
             <Icon name="plus" size="sm" />
           </button>
-        }
+        )}
       />
     </>
   );

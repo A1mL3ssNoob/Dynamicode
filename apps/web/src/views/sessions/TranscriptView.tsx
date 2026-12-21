@@ -14,6 +14,7 @@ import type { ClientTurnState } from '../../types/view-context';
 import { AskCardView } from '../chat/AskCardView';
 import { getAskById, useChatUiState } from '../chat/chatHelpers';
 import { LiveThinkingBlock, LiveToolsList } from '../chat/LiveStreamBlocks';
+import { MessageAttachments } from '../chat/MessageAttachments';
 import { formatToolDisplay } from '../../utils/toolFormat';
 import {
   groupTranscriptIntoBlocks,
@@ -438,6 +439,7 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
                   data-u={round.userOrdinal ?? 0}
                   id={`u-${session.id}-${round.userOrdinal ?? 0}`}
                 >
+                  <MessageAttachments attachments={round.userEntry.item.attachments} />
                   {round.userEntry.item.text}
                 </div>
               </>

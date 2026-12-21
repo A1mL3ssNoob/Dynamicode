@@ -34,6 +34,7 @@ import {
   type IssuePriority,
   type IssueStatus,
   type IssueSubtask,
+  type MessageAttachment,
   type ModelBenchmark,
   type ModelDefinition,
   type ModelPrice,
@@ -175,7 +176,15 @@ function defaultBotForChannel(id: string, name: string): BotConfig {
 
 function deriveChatPreview(msg: ChatMessage): string {
   switch (msg.k) {
-    case 'user':
+    case 'user': {
+      if (msg.text.trim() === '' && Array.isArray(msg.attachments) && msg.attachments.length > 0) {
+        if (msg.attachments.some((a) => a.kind === 'image')) {
+          return '[图片]';
+        }
+        return `[附件] ${msg.attachments[0].name}`;
+      }
+      return msg.text;
+    }
     case 'bot':
     case 'day':
     case 'fork':
@@ -196,11 +205,24 @@ function deriveChatPreview(msg: ChatMessage): string {
 function normalizeChatMessage(event: CanonicalEvent): ChatMessage {
   const payload = asRecord(event.payload);
   if (payload.message && typeof payload.message === 'object') {
-    const raw = asRecord(payload.message);
-    return {
+    const raw = structuredClone(asRecord(payload.message));
+    const msg = {
       ...raw,
       id: asString(raw.id) ?? `m-${event.seq}-${event.id}`,
-    } as ChatMessage;
+    } as Record<string, unknown>;
+    if (msg.k === 'user') {
+      const rawAtts = Array.isArray(raw.attachments)
+        ? raw.attachments
+        : Array.isArray(payload.attachments)
+          ? payload.attachments
+          : undefined;
+      if (rawAtts && rawAtts.length > 0) {
+        msg.attachments = structuredClone(rawAtts as MessageAttachment[]);
+      } else {
+        delete msg.attachments;
+      }
+    }
+    return msg as ChatMessage;
   }
 
   const k = asString(payload.k) ?? (event.actor.kind === 'user' ? 'user' : 'bot');
@@ -210,8 +232,19 @@ function normalizeChatMessage(event: CanonicalEvent): ChatMessage {
   switch (k) {
     case 'day':
       return { id, k: 'day', text: asString(payload.text) ?? '今天' };
-    case 'user':
-      return { id, k: 'user', time, text: asString(payload.text) ?? '' };
+    case 'user': {
+      const attachments =
+        Array.isArray(payload.attachments) && payload.attachments.length > 0
+          ? structuredClone(payload.attachments as MessageAttachment[])
+          : undefined;
+      return {
+        id,
+        k: 'user',
+        time,
+        text: asString(payload.text) ?? '',
+        ...(attachments ? { attachments } : {}),
+      };
+    }
     case 'bot':
       return { id, k: 'bot', time, text: asString(payload.text) ?? '' };
     case 'dispatch':
@@ -617,6 +650,12 @@ function applyEventInPlace(
         id,
         name: asString(payload.name) ?? id,
         repo: payload.repo === null ? null : (asString(payload.repo) ?? null),
+        ...('localPath' in payload
+          ? {
+              localPath:
+                payload.localPath === null ? null : (asString(payload.localPath) ?? null),
+            }
+          : {}),
         ds: payload.ds === null ? null : (asString(payload.ds) ?? null),
         frame: (asString(payload.frame) as ProjectFrame | undefined) ?? 'web',
         features: Array.isArray(payload.features)
@@ -639,6 +678,10 @@ function applyEventInPlace(
         if (name !== undefined) project.name = name;
         if ('repo' in payload) {
           project.repo = payload.repo === null ? null : (asString(payload.repo) ?? null);
+        }
+        if ('localPath' in payload) {
+          project.localPath =
+            payload.localPath === null ? null : (asString(payload.localPath) ?? null);
         }
         if ('ds' in payload) {
           project.ds = payload.ds === null ? null : (asString(payload.ds) ?? null);
@@ -882,6 +925,7 @@ function applyEventInPlace(
         viewMode: asString(raw.viewMode) as SessionViewMode | undefined,
         effort: sanitizeReasoningEffort(raw.effort),
         providerSessionId: asString(raw.providerSessionId),
+        cwd: asString(raw.cwd),
       };
 
       const idx = state.sessions.findIndex((s) => s.id === id);
@@ -948,6 +992,14 @@ function applyEventInPlace(
             session.providerSessionId = providerSessionId;
           } else {
             delete session.providerSessionId;
+          }
+        }
+        if ('cwd' in payload) {
+          const cwd = asString(payload.cwd);
+          if (cwd && cwd.trim() !== '') {
+            session.cwd = cwd;
+          } else {
+            delete session.cwd;
           }
         }
       }
@@ -1076,6 +1128,18 @@ function applyEventInPlace(
       delete clonedItem.sessionId;
       if (clonedItem.k === 'tool' && typeof raw.ok === 'boolean') {
         clonedItem.ok = raw.ok;
+      }
+      if (clonedItem.k === 'user') {
+        const rawAtts = Array.isArray(raw.attachments)
+          ? raw.attachments
+          : Array.isArray(payload.attachments)
+            ? payload.attachments
+            : undefined;
+        if (rawAtts && rawAtts.length > 0) {
+          clonedItem.attachments = structuredClone(rawAtts as MessageAttachment[]);
+        } else {
+          delete clonedItem.attachments;
+        }
       }
       const item = {
         ...clonedItem,

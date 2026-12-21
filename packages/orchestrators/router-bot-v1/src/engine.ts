@@ -437,6 +437,7 @@ export class RouterBotV1Engine implements OrchestratorEngine {
           ...(modelPick.cliProvider ? { cliProvider: modelPick.cliProvider } : {}),
           sandbox: 'workspace-write',
           ...(modelPick.effort ? { effort: modelPick.effort } : {}),
+          ...(channelContext.localPath ? { cwd: channelContext.localPath } : {}),
         },
         transcript: [
           {
@@ -530,7 +531,7 @@ export class RouterBotV1Engine implements OrchestratorEngine {
       kind: 'cli.turn',
       sessionId: params.sessionId,
       threadId: params.threadId,
-      repoPath: channelContext.repo ?? undefined,
+      repoPath: channelContext.localPath ?? undefined,
       sandbox: 'workspace-write',
       payload: {
         model: params.modelId,

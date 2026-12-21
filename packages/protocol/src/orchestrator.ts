@@ -7,6 +7,7 @@ import {
   DiskVolumeSchema,
   HandoffPacketSchema,
   IntegrationItemSchema,
+  MessageAttachmentSchema,
   PlanStepSchema,
   ReasoningEffortSchema,
   type ApprovalLevel,
@@ -43,6 +44,11 @@ export const CliProviderCapabilitiesSchema = z.object({
 });
 export type CliProviderCapabilities = z.infer<typeof CliProviderCapabilitiesSchema>;
 
+export const CliTurnAttachmentSchema = MessageAttachmentSchema.extend({
+  dataBase64: z.string().optional(),
+});
+export type CliTurnAttachment = z.infer<typeof CliTurnAttachmentSchema>;
+
 export const CliTurnRequestSchema = z.object({
   sessionId: z.string().min(1),
   threadId: z.string().optional(),
@@ -50,6 +56,7 @@ export const CliTurnRequestSchema = z.object({
   model: z.string().min(1),
   effort: ReasoningEffortSchema.optional(),
   prompt: z.string(),
+  attachments: z.array(CliTurnAttachmentSchema).optional(),
   cwd: z.string().min(1),
   sandbox: SandboxModeSchema,
   systemPrompt: z.string().optional(),

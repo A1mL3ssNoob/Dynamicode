@@ -1,7 +1,9 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import type {
   CliProviderKind,
+  CliTurnAttachment,
   CliTurnRequest,
   CliTurnResult,
   ModelPrice,
@@ -81,6 +83,137 @@ export function mapModelAliasToCliModel(provider: CliProviderKind, model: string
   // ACP accepts full IDs; still strip trailing ":variant" if present
   const fullColonIdx = trimmed.indexOf(':');
   return fullColonIdx >= 0 ? trimmed.slice(0, fullColonIdx).trim() : trimmed;
+}
+
+export const MAX_IMAGE_ATTACHMENT_BYTES = 10 * 1024 * 1024; // 10 MiB
+
+const SUPPORTED_IMAGE_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/bmp',
+  'image/gif',
+]);
+
+function normalizeImageMime(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const lowered = raw.trim().toLowerCase().split(';')[0]?.trim() ?? '';
+  if (lowered === 'image/jpg') return 'image/jpeg';
+  return SUPPORTED_IMAGE_MIMES.has(lowered) ? lowered : undefined;
+}
+
+export function sniffImageMime(buf: Buffer): string | undefined {
+  if (buf.length >= 8) {
+    // PNG: 89 50 4E 47 0D 0A 1A 0A
+    if (
+      buf[0] === 0x89 &&
+      buf[1] === 0x50 &&
+      buf[2] === 0x4e &&
+      buf[3] === 0x47 &&
+      buf[4] === 0x0d &&
+      buf[5] === 0x0a &&
+      buf[6] === 0x1a &&
+      buf[7] === 0x0a
+    ) {
+      return 'image/png';
+    }
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (
+    buf.length >= 4 &&
+    buf[0] === 0x47 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x38
+  ) {
+    return 'image/gif';
+  }
+  if (buf.length >= 2 && buf[0] === 0x42 && buf[1] === 0x4d) {
+    return 'image/bmp';
+  }
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'image/webp';
+  }
+  return undefined;
+}
+
+/**
+ * Resolve an image attachment to raw base64 + validated MIME type (`image/png|jpeg|webp|bmp|gif`),
+ * reading from `att.dataBase64` if present or `att.path` via `fs.promises.readFile` (up to 10 MiB).
+ * Returns `undefined` safely for non-images, oversized files, or unreadable paths.
+ */
+export async function resolveAttachmentImageBase64(
+  att: CliTurnAttachment,
+): Promise<{ data: string; mimeType: string } | undefined> {
+  const declaredMime = normalizeImageMime(att.mimeType);
+  if (att.kind !== 'image' && !declaredMime) {
+    return undefined;
+  }
+
+  if (typeof att.dataBase64 === 'string' && att.dataBase64.trim().length > 0) {
+    let raw = att.dataBase64.trim();
+    let dataUriMime: string | undefined;
+    const dataUriMatch = raw.match(/^data:([^;]+);base64,(.+)$/is);
+    if (dataUriMatch) {
+      dataUriMime = normalizeImageMime(dataUriMatch[1]);
+      raw = dataUriMatch[2].trim();
+    }
+    const buf = Buffer.from(raw, 'base64');
+    if (buf.length === 0 || buf.length > MAX_IMAGE_ATTACHMENT_BYTES) {
+      return undefined;
+    }
+    const mimeType = sniffImageMime(buf) ?? dataUriMime ?? declaredMime;
+    if (!mimeType) return undefined;
+    return { data: raw, mimeType };
+  }
+
+  if (att.path && att.path.trim().length > 0) {
+    try {
+      const stat = await fs.promises.stat(att.path);
+      if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_IMAGE_ATTACHMENT_BYTES) {
+        return undefined;
+      }
+      const buf = await fs.promises.readFile(att.path);
+      if (buf.length === 0 || buf.length > MAX_IMAGE_ATTACHMENT_BYTES) {
+        return undefined;
+      }
+      const mimeType = sniffImageMime(buf) ?? declaredMime;
+      if (!mimeType) return undefined;
+      return { data: buf.toString('base64'), mimeType };
+    } catch {
+      return undefined;
+    }
+  }
+
+  return undefined;
+}
+
+/**
+ * Format concise fallback attachment reference lines for non-image files or text-only CLI fallbacks.
+ */
+export function formatAttachmentFallbackNotes(
+  attachments?: CliTurnAttachment[],
+  options: { includeImages?: boolean } = {},
+): string {
+  if (!attachments || attachments.length === 0) return '';
+  const includeImages = options.includeImages === true;
+  const lines: string[] = [];
+
+  for (const att of attachments) {
+    const isImage = att.kind === 'image' || Boolean(normalizeImageMime(att.mimeType));
+    if (isImage && !includeImages) continue;
+    const loc = att.path?.trim() || att.url?.trim() || att.name;
+    const label = isImage ? 'Attached image' : 'Attached file';
+    lines.push(`[${label}: "${att.name}" (${loc})]`);
+  }
+
+  return lines.join('\n');
 }
 
 export function composePromptWithContext(

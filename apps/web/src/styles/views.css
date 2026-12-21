@@ -690,6 +690,59 @@
   box-shadow: inset 0 0 0 0.5px var(--border);
   color: var(--text-0);
 }
+.md-file-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  vertical-align: baseline;
+  font-family: var(--font-mono);
+  font-size: 0.86em;
+  line-height: 1.4;
+  padding: 1px 6px;
+  margin: 0 1px;
+  border-radius: 5px;
+  background: var(--code-bg);
+  box-shadow: inset 0 0 0 0.5px var(--border-strong);
+  color: var(--text-0);
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background .12s, color .12s, box-shadow .12s;
+}
+.md-file-link svg {
+  color: var(--text-300);
+  flex: none;
+}
+.md-file-link:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.md-file-link:hover svg {
+  color: var(--accent);
+}
+.md-file-link:focus {
+  outline: none;
+}
+.md-file-link:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--accent) 65%, transparent);
+}
+.md-file-link.copied {
+  background: var(--ok-soft);
+  color: var(--ok);
+  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--ok) 45%, transparent);
+}
+.md-file-link.copied svg {
+  color: var(--ok);
+}
+.md-file-copied {
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 500;
+  margin-left: 2px;
+}
 .md-body ul,
 .md-body ol {
   margin: 0 0 10px;
@@ -1101,4 +1154,163 @@
 }
 .scroll-bottom-btn:active {
   transform: translateX(-50%) scale(0.96);
+}
+
+/* ---------- composer attachments & drag-drop (.composer-atts, .composer.drop-active) ---------- */
+.composer.drop-active {
+  border-style: dashed;
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent-soft) 55%, var(--bg-0));
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.composer-atts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px 0;
+  margin: -4px -4px 6px -8px;
+}
+.composer-att {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 10px;
+  background: var(--bg-200);
+  box-shadow: inset 0 0 0 0.5px var(--border-strong);
+  color: var(--text-100);
+  font-size: 12.5px;
+  flex: none;
+  transition: opacity .15s, box-shadow .12s;
+}
+.composer-att.img,
+.composer-att:has(> img) {
+  width: 56px;
+  height: 56px;
+  padding: 0;
+  overflow: visible;
+}
+.composer-att > img {
+  width: 56px;
+  height: 56px;
+  border-radius: 10px;
+  object-fit: cover;
+  display: block;
+}
+.composer-att.file,
+.composer-att:not(:has(> img)) {
+  height: 36px;
+  padding: 0 28px 0 10px;
+  max-width: 220px;
+}
+.composer-att.uploading {
+  opacity: 0.6;
+}
+.composer-att-rm {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--text-0);
+  color: var(--bg-0);
+  display: grid;
+  place-items: center;
+  opacity: 0;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, .2);
+  transition: opacity .12s, background .12s, transform .1s;
+}
+.composer-att:hover .composer-att-rm,
+.composer-att:focus-within .composer-att-rm {
+  opacity: 1;
+}
+.composer-att-rm:hover {
+  background: var(--danger);
+  color: #fff;
+}
+.composer-att-rm svg {
+  width: 11px;
+  height: 11px;
+  stroke-width: 2.2;
+}
+
+/* ---------- message attachments & image lightbox (.msg-atts, .img-lightbox) ---------- */
+.msg-atts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.msg-atts:last-child {
+  margin-bottom: 0;
+}
+.msg-att-img {
+  display: block;
+  max-width: 220px;
+  max-height: 160px;
+  border-radius: 10px;
+  object-fit: cover;
+  cursor: zoom-in;
+  box-shadow: 0 0 0 0.5px var(--border-strong);
+  transition: opacity .12s, transform .12s;
+}
+.msg-att-img:hover {
+  opacity: 0.94;
+}
+.msg-att-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--r-md);
+  background: var(--bg-0);
+  box-shadow: inset 0 0 0 0.5px var(--border-strong);
+  color: var(--text-100);
+  font-size: 13px;
+  max-width: 240px;
+  white-space: nowrap;
+}
+.msg-att-file svg {
+  color: var(--text-300);
+  flex: none;
+}
+.img-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 98;
+  background: rgba(0, 0, 0, 0.78);
+  backdrop-filter: blur(12px);
+  display: grid;
+  place-items: center;
+  padding: 28px;
+  cursor: zoom-out;
+  animation: fade .14s ease-out;
+}
+.img-lightbox img {
+  max-width: min(92vw, 1280px);
+  max-height: 88vh;
+  border-radius: 12px;
+  object-fit: contain;
+  box-shadow: var(--shadow-modal);
+  cursor: default;
+}
+.img-lightbox-close {
+  position: fixed;
+  top: 18px;
+  right: 18px;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+  display: grid;
+  place-items: center;
+  transition: background .12s;
+}
+.img-lightbox-close:hover {
+  background: rgba(255, 255, 255, 0.26);
 }

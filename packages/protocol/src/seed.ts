@@ -11,7 +11,7 @@ import type {
 } from './domain.js';
 
 export const PROTOCOL_SCHEMA_VERSION = 1;
-export const DYNAMICODE_VERSION = '0.1.5';
+export const DYNAMICODE_VERSION = '0.1.6';
 
 export const DEFAULT_ORCHESTRATION_GUIDE = `一、分工
 · 权重由主 Bot 写：每类工作看哪几项评测、各占多少。

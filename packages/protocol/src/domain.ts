@@ -71,6 +71,7 @@ export const ProjectSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
   repo: z.string().nullable(),
+  localPath: z.string().nullable().optional(),
   ds: z.string().nullable(),
   frame: ProjectFrameSchema,
   features: z.array(ProjectFeatureSchema),
@@ -148,8 +149,19 @@ export const BotConfigSchema = z.object({
 export type BotConfig = z.infer<typeof BotConfigSchema>;
 
 /* ==========================================================================
- * 3. Chat Messages
+ * 3. Chat Messages & Attachments
  * ========================================================================== */
+
+export const MessageAttachmentSchema = z.object({
+  id: z.string().min(1),
+  kind: z.enum(['image', 'file']),
+  name: z.string().min(1),
+  mimeType: z.string().min(1),
+  size: z.number().int().nonnegative(),
+  url: z.string().min(1),
+  path: z.string().optional(),
+});
+export type MessageAttachment = z.infer<typeof MessageAttachmentSchema>;
 
 export const ChatTaskStepStatusSchema = z.enum(['done', 'run', 'wait', 'todo']);
 export type ChatTaskStepStatus = z.infer<typeof ChatTaskStepStatusSchema>;
@@ -171,6 +183,7 @@ export const ChatMessageSchema = z.discriminatedUnion('k', [
     k: z.literal('user'),
     time: z.string(),
     text: z.string(),
+    attachments: z.array(MessageAttachmentSchema).optional(),
   }),
   z.object({
     id: z.string().min(1),
@@ -305,6 +318,7 @@ export const SessionSchema = z.object({
   viewMode: SessionViewModeSchema.optional(),
   effort: ReasoningEffortSchema.optional(),
   providerSessionId: z.string().optional(),
+  cwd: z.string().optional(),
 });
 export type Session = z.infer<typeof SessionSchema>;
 
@@ -333,6 +347,7 @@ export const TranscriptItemSchema = z.discriminatedUnion('k', [
     k: z.literal('user'),
     text: z.string(),
     via: z.boolean().optional(),
+    attachments: z.array(MessageAttachmentSchema).optional(),
     ts: z.string().optional(),
   }),
   z.object({
