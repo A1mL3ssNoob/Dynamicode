@@ -4,6 +4,7 @@ import type {
   CliAccountStatus,
   WorkspaceSnapshot,
 } from '@dynamic/protocol';
+import { GitHubRepoPicker } from '../../components/GitHubRepoPicker';
 import { Icon } from '../../components/Icons';
 import {
   MainHeader,
@@ -40,26 +41,62 @@ export const ProjectsView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
   const [pathDraft, setPathDraft] = useState('');
   const [savingPathId, setSavingPathId] = useState<string | null>(null);
   const [pickingPathId, setPickingPathId] = useState<string | null>(null);
+  const [editingRepoId, setEditingRepoId] = useState<string | null>(null);
+  const [savingRepoId, setSavingRepoId] = useState<string | null>(null);
 
-  const saveLocalPath = async (projectId: string, rawPath: string) => {
-    const nextPath = rawPath.trim() || null;
-    setSavingPathId(projectId);
+  const saveProjectRepo = async (projectId: string, rawRepo: string) => {
+    const nextRepo = rawRepo.trim() || null;
+    setSavingRepoId(projectId);
     const res = await dispatchAction('project.update', {
       id: projectId,
-      localPath: nextPath,
+      repo: nextRepo,
     });
+    setSavingRepoId(null);
+    if (res.ok) {
+      setEditingRepoId((cur) => (cur === projectId ? null : cur));
+      if (!res.toast) {
+        showToast(nextRepo ? `已关联仓库：${nextRepo}` : '已解除仓库关联');
+      }
+    } else {
+      showToast(res.error || '更新关联仓库失败');
+    }
+  };
+
+  const saveLocalPath = async (
+    projectId: string,
+    rawPath: string,
+    autoDetectedRepo?: string,
+  ) => {
+    const nextPath = rawPath.trim() || null;
+    setSavingPathId(projectId);
+    const payload: Record<string, unknown> = {
+      id: projectId,
+      localPath: nextPath,
+    };
+    if (autoDetectedRepo) {
+      payload.repo = autoDetectedRepo;
+    }
+    const res = await dispatchAction('project.update', payload);
     setSavingPathId(null);
     if (res.ok) {
       setEditingPathId((cur) => (cur === projectId ? null : cur));
       if (!res.toast) {
-        showToast(nextPath ? `已绑定本地目录：${nextPath}` : '已解除本地目录绑定');
+        if (nextPath && autoDetectedRepo) {
+          showToast(`已绑定本地目录并自动关联仓库：${autoDetectedRepo}`);
+        } else {
+          showToast(nextPath ? `已绑定本地目录：${nextPath}` : '已解除本地目录绑定');
+        }
       }
     } else {
       showToast(res.error || '更新本地目录失败');
     }
   };
 
-  const pickLocalDir = async (projectId: string, currentPath?: string | null) => {
+  const pickLocalDir = async (
+    projectId: string,
+    currentPath?: string | null,
+    currentRepo?: string | null,
+  ) => {
     if (pickingPathId) return;
     setPickingPathId(projectId);
     try {
@@ -67,6 +104,7 @@ export const ProjectsView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
         ok: boolean;
         path?: string | null;
         cancelled?: boolean;
+        detectedRepo?: string;
         error?: string;
       }>(
         '/api/fs/pick-dir',
@@ -77,7 +115,11 @@ export const ProjectsView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
         return;
       }
       if (res.cancelled || !res.path) return;
-      await saveLocalPath(projectId, res.path);
+      const autoRepo =
+        !currentRepo && res.detectedRepo?.trim()
+          ? res.detectedRepo.trim()
+          : undefined;
+      await saveLocalPath(projectId, res.path, autoRepo);
     } catch (err) {
       showToast(
         err instanceof Error
@@ -206,12 +248,47 @@ export const ProjectsView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
                         onClick={(e) => openDsMenu(e.currentTarget, p.id, p.ds)}
                       />
                     </div>
-                    <div className="r">
-                      <span className="lbl">仓库</span>
-                      <span className={`muted ${p.repo ? 'mono' : ''}`}>
+                    <div className="r" style={{ gap: 12, alignItems: 'center' }}>
+                      <span className="lbl" style={{ flexShrink: 0 }}>
+                        仓库
+                      </span>
+                      <span
+                        className={`grow ${p.repo ? 'mono' : 'muted'}`}
+                        style={{
+                          minWidth: 0,
+                          fontSize: 13,
+                          overflowWrap: 'anywhere',
+                        }}
+                      >
                         {p.repo || '未关联'}
                       </span>
+                      <button
+                        type="button"
+                        className="btn ghost"
+                        style={{ flexShrink: 0 }}
+                        disabled={savingRepoId === p.id}
+                        onClick={() =>
+                          setEditingRepoId((cur) => (cur === p.id ? null : p.id))
+                        }
+                      >
+                        {editingRepoId === p.id
+                          ? '收起'
+                          : p.repo
+                            ? '更换仓库'
+                            : '绑定仓库'}
+                      </button>
                     </div>
+                    {editingRepoId === p.id && (
+                      <div className="r" style={{ paddingTop: 10, paddingBottom: 12 }}>
+                        <div className="grow" style={{ minWidth: 0 }}>
+                          <GitHubRepoPicker
+                            autoFocus
+                            value={p.repo ?? ''}
+                            onChange={(next) => void saveProjectRepo(p.id, next)}
+                          />
+                        </div>
+                      </div>
+                    )}
                     <div className="r" style={{ gap: 12, alignItems: 'center' }}>
                       <span className="lbl" style={{ flexShrink: 0 }}>
                         本地目录
@@ -274,7 +351,9 @@ export const ProjectsView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
                               disabled={
                                 pickingPathId === p.id || savingPathId === p.id
                               }
-                              onClick={() => void pickLocalDir(p.id, p.localPath)}
+                              onClick={() =>
+                                void pickLocalDir(p.id, p.localPath, p.repo)
+                              }
                             >
                               {pickingPathId === p.id ? (
                                 <>

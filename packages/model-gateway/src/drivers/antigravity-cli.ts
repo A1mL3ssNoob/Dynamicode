@@ -259,8 +259,129 @@ function applyConfigOptionsUpdate(
   };
 }
 
+const EFFORT_ORDER: ReasoningEffort[] = ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+function stripEffortSuffixFromName(name: string): { base: string; effort?: ReasoningEffort } {
+  const trimmed = name.trim();
+  const parenMatch = trimmed.match(/^(.*?)\s*\(([^()]+)\)\s*$/);
+  if (parenMatch) {
+    const inner = parenMatch[2].trim().replace(/^(?:thinking|effort|reasoning)\s*[-:]\s*/i, '');
+    const effort = normalizeEffortToken(inner);
+    if (effort && parenMatch[1].trim().length > 0) {
+      return { base: parenMatch[1].trim(), effort };
+    }
+  }
+  return { base: trimmed };
+}
+
+function stripEffortSuffixFromId(id: string): { base: string; effort?: ReasoningEffort } {
+  const trimmed = id.trim();
+  const m = trimmed.match(/^(.*?)[-_:/\s]+(extra[-_]?high|xhigh|high|medium|med|low|minimal|none|max)$/i);
+  if (m && m[1].trim().length > 0) {
+    const effort = normalizeEffortToken(m[2]);
+    if (effort) {
+      return { base: m[1].trim(), effort };
+    }
+  }
+  return { base: trimmed };
+}
+
+interface RawAcpModelEntry {
+  id: string;
+  name: string;
+  description?: string;
+}
+
+function deduplicateAcpModelEntries(
+  rawEntries: RawAcpModelEntry[],
+  defaultEfforts: ReasoningEffort[],
+  hasExplicitEffortConfig: boolean,
+  currentModelId?: string,
+): AntigravityDiscoveredModel[] {
+  interface Group {
+    baseName: string;
+    baseEntry?: RawAcpModelEntry;
+    variants: Array<{ entry: RawAcpModelEntry; effort: ReasoningEffort }>;
+  }
+
+  const groups = new Map<string, Group>();
+  const seenIds = new Set<string>();
+
+  for (const entry of rawEntries) {
+    if (!entry.id || seenIds.has(entry.id)) continue;
+    seenIds.add(entry.id);
+
+    const fromName = stripEffortSuffixFromName(entry.name);
+    const fromId = !fromName.effort ? stripEffortSuffixFromId(entry.id) : { base: entry.id };
+    const effort = fromName.effort ?? fromId.effort;
+    const baseName = fromName.base || entry.name;
+    const groupKey =
+      baseName
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, ' ')
+        .trim() || fromId.base.toLowerCase();
+
+    let group = groups.get(groupKey);
+    if (!group) {
+      group = { baseName, variants: [] };
+      groups.set(groupKey, group);
+    }
+
+    if (!effort) {
+      if (!group.baseEntry) {
+        group.baseEntry = entry;
+        group.baseName = baseName;
+      }
+    } else {
+      group.variants.push({ entry, effort });
+    }
+  }
+
+  const out: AntigravityDiscoveredModel[] = [];
+  for (const group of groups.values()) {
+    const variantEffortSet = new Set<ReasoningEffort>(group.variants.map((v) => v.effort));
+    const orderedVariantEfforts = EFFORT_ORDER.filter((e) => variantEffortSet.has(e));
+
+    if (group.baseEntry) {
+      const mergedEfforts =
+        !hasExplicitEffortConfig && orderedVariantEfforts.length > 0
+          ? orderedVariantEfforts
+          : defaultEfforts;
+      out.push({
+        id: group.baseEntry.id,
+        name: group.baseEntry.name,
+        description: group.baseEntry.description,
+        supportedEfforts: mergedEfforts,
+      });
+    } else if (group.variants.length > 0) {
+      const picked =
+        group.variants.find((v) => currentModelId && v.entry.id === currentModelId) ??
+        group.variants.find((v) => v.effort === 'medium') ??
+        group.variants.find((v) => v.effort === 'high') ??
+        group.variants[0];
+      const mergedEfforts =
+        hasExplicitEffortConfig
+          ? defaultEfforts
+          : orderedVariantEfforts.length > 0
+            ? orderedVariantEfforts
+            : defaultEfforts;
+      out.push({
+        id: picked.entry.id,
+        name: group.baseName,
+        description: picked.entry.description,
+        supportedEfforts: mergedEfforts,
+      });
+    }
+  }
+
+  return out;
+}
+
 /**
  * Pure parser extracting real models & configOptions from ACP `session/new` (or `session/load`) result.
+ * Matches T3 Code `AntigravityProvider`: uses `configOptions[category="model"]` EXCLUSIVELY when
+ * present and non-empty (NEVER merging legacy effort-suffixed `models.availableModels` on top of it),
+ * and collapses any effort-suffixed `(Low)/(Medium)/(High)/(XHigh)` variants into clean base entries.
  */
 export function extractModelsFromAcpSessionNew(
   sessionResult: Record<string, unknown>,
@@ -281,17 +402,31 @@ export function extractModelsFromAcpSessionNew(
         ),
       )
     : [];
-  const supportedEfforts = parsedEfforts.length > 0 ? parsedEfforts : ALL_ANTIGRAVITY_EFFORTS;
-
-  const modelsById = new Map<string, AntigravityDiscoveredModel>();
-  let currentModelId: string | undefined;
+  const hasExplicitEffortConfig = parsedEfforts.length > 0;
+  const supportedEfforts = hasExplicitEffortConfig ? parsedEfforts : ALL_ANTIGRAVITY_EFFORTS;
 
   const modelsField =
     sessionResult.models && typeof sessionResult.models === 'object'
       ? (sessionResult.models as Record<string, unknown>)
       : undefined;
 
-  if (modelsField) {
+  let currentModelId: string | undefined;
+  const rawEntries: RawAcpModelEntry[] = [];
+
+  if (modelConfigOption && modelConfigOption.options.length > 0) {
+    currentModelId =
+      modelConfigOption.currentValue ||
+      (typeof modelsField?.currentModelId === 'string' && modelsField.currentModelId
+        ? modelsField.currentModelId
+        : undefined);
+    for (const opt of modelConfigOption.options) {
+      rawEntries.push({
+        id: opt.value,
+        name: opt.name?.trim() || opt.value,
+        description: opt.description,
+      });
+    }
+  } else if (modelsField) {
     if (typeof modelsField.currentModelId === 'string' && modelsField.currentModelId) {
       currentModelId = modelsField.currentModelId;
     }
@@ -312,28 +447,19 @@ export function extractModelsFromAcpSessionNew(
       if (!id) continue;
       const name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : id;
       const description = typeof obj.description === 'string' ? obj.description : undefined;
-      modelsById.set(id, { id, name, description, supportedEfforts });
+      rawEntries.push({ id, name, description });
     }
   }
 
-  if (modelConfigOption) {
-    if (!currentModelId && modelConfigOption.currentValue) {
-      currentModelId = modelConfigOption.currentValue;
-    }
-    for (const opt of modelConfigOption.options) {
-      if (!modelsById.has(opt.value)) {
-        modelsById.set(opt.value, {
-          id: opt.value,
-          name: opt.name?.trim() || opt.value,
-          description: opt.description,
-          supportedEfforts,
-        });
-      }
-    }
-  }
+  const models = deduplicateAcpModelEntries(
+    rawEntries,
+    supportedEfforts,
+    hasExplicitEffortConfig,
+    currentModelId,
+  );
 
   return {
-    models: Array.from(modelsById.values()),
+    models,
     currentModelId,
     modelConfigOption,
     effortConfigOption,
@@ -342,7 +468,8 @@ export function extractModelsFromAcpSessionNew(
 }
 
 /**
- * Flexibly match a requested model ID/alias/name against live ACP `availableModels` / `configOptions`.
+ * Flexibly match a requested model ID/alias/name (including legacy effort-suffixed IDs/names)
+ * against live ACP `configOptions[model]` / `availableModels`.
  */
 export function matchAcpModelId(
   requestedModel: string,
@@ -351,13 +478,18 @@ export function matchAcpModelId(
   const raw = requestedModel.trim();
   if (!raw) return undefined;
 
-  const candidates =
-    meta.models.length > 0
-      ? meta.models
-      : (meta.modelConfigOption?.options ?? []).map((o) => ({
-          id: o.value,
-          name: o.name ?? o.value,
-        }));
+  const optionCandidates = (meta.modelConfigOption?.options ?? []).map((o) => ({
+    id: o.value,
+    name: o.name ?? o.value,
+  }));
+  const seenCandidateIds = new Set<string>();
+  const candidates: Array<{ id: string; name: string }> = [];
+  for (const c of [...meta.models, ...optionCandidates]) {
+    if (!seenCandidateIds.has(c.id)) {
+      seenCandidateIds.add(c.id);
+      candidates.push({ id: c.id, name: c.name });
+    }
+  }
   if (candidates.length === 0) return undefined;
 
   const stripped = (s: string): string => {
@@ -371,28 +503,47 @@ export function matchAcpModelId(
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/^-+|-+$/g, '');
 
-  const reqLower = raw.toLowerCase();
-  const reqStripped = stripped(raw);
-  const reqNorm = norm(raw);
+  const tryMatch = (query: string): string | undefined => {
+    const reqLower = query.toLowerCase();
+    const reqStripped = stripped(query);
+    const reqNorm = norm(query);
 
-  const exact = candidates.find((c) => c.id.toLowerCase() === reqLower);
-  if (exact) return exact.id;
+    const exact = candidates.find((c) => c.id.toLowerCase() === reqLower);
+    if (exact) return exact.id;
 
-  const byStripped = candidates.find(
-    (c) => stripped(c.id) === reqStripped || c.name.toLowerCase() === reqLower,
-  );
-  if (byStripped) return byStripped.id;
+    const byStripped = candidates.find(
+      (c) => stripped(c.id) === reqStripped || c.name.toLowerCase() === reqLower,
+    );
+    if (byStripped) return byStripped.id;
 
-  const byNorm = candidates.find((c) => norm(c.id) === reqNorm || norm(c.name) === reqNorm);
-  if (byNorm) return byNorm.id;
+    const byNorm = candidates.find((c) => norm(c.id) === reqNorm || norm(c.name) === reqNorm);
+    if (byNorm) return byNorm.id;
 
-  const reqTokens = reqNorm.split('-').filter((t) => t.length >= 3);
-  if (reqTokens.length > 0) {
-    const tokenHit = candidates.find((c) => {
-      const hay = `${norm(c.id)}-${norm(c.name)}`;
-      return reqTokens.every((tok) => hay.includes(tok));
-    });
-    if (tokenHit) return tokenHit.id;
+    const reqTokens = reqNorm.split('-').filter((t) => t.length >= 3);
+    if (reqTokens.length > 0) {
+      const tokenHit = candidates.find((c) => {
+        const hay = `${norm(c.id)}-${norm(c.name)}`;
+        return reqTokens.every((tok) => hay.includes(tok));
+      });
+      if (tokenHit) return tokenHit.id;
+    }
+
+    return undefined;
+  };
+
+  const directHit = tryMatch(raw);
+  if (directHit) return directHit;
+
+  // Retry after stripping legacy effort suffixes like "Gemini Neon (High)" or "gemini-neon-xhigh"
+  const nameStripped = stripEffortSuffixFromName(raw);
+  if (nameStripped.effort) {
+    const hit = tryMatch(nameStripped.base);
+    if (hit) return hit;
+  }
+  const idStripped = stripEffortSuffixFromId(stripped(raw));
+  if (idStripped.effort) {
+    const hit = tryMatch(idStripped.base);
+    if (hit) return hit;
   }
 
   return undefined;
@@ -1422,20 +1573,26 @@ export class AntigravityCliDriver implements CliProviderAdapter {
     req: CliTurnRequest,
     turnHooks: ActiveTurnHooks,
   ): Promise<MultiplexedAcpSession> {
-    const newSessionParams = (): Record<string, unknown> => {
-      const p: Record<string, unknown> = { cwd: req.cwd, mcpServers: [] };
-      if (req.systemPrompt?.trim()) {
-        p._meta = {
-          antigravity: {
-            systemPrompt: { append: req.systemPrompt.trim() },
-          },
-        };
-      }
-      return p;
+    const buildSessionMeta = (): Record<string, unknown> | undefined => {
+      const prompt = req.systemPrompt?.trim();
+      if (!prompt) return undefined;
+      return {
+        antigravity: {
+          systemPrompt: { append: prompt },
+        },
+      };
     };
 
+    const meta = buildSessionMeta();
+    const withMeta = (base: Record<string, unknown>): Record<string, unknown> =>
+      meta ? { ...base, _meta: meta } : base;
+
     const openNewSession = async (): Promise<Record<string, unknown>> => {
-      return server.sendRequest('session/new', newSessionParams(), 30_000);
+      return server.sendRequest(
+        'session/new',
+        withMeta({ cwd: req.cwd, mcpServers: [] }),
+        30_000,
+      );
     };
 
     let sessionRes: Record<string, unknown>;
@@ -1443,7 +1600,7 @@ export class AntigravityCliDriver implements CliProviderAdapter {
       try {
         sessionRes = await server.sendRequest(
           'session/resume',
-          { sessionId: req.resumeSessionId, cwd: req.cwd, mcpServers: [] },
+          withMeta({ sessionId: req.resumeSessionId, cwd: req.cwd, mcpServers: [] }),
           30_000,
         );
       } catch (resumeErr) {
@@ -1452,7 +1609,7 @@ export class AntigravityCliDriver implements CliProviderAdapter {
         try {
           sessionRes = await server.sendRequest(
             'session/load',
-            { sessionId: req.resumeSessionId, cwd: req.cwd, mcpServers: [] },
+            withMeta({ sessionId: req.resumeSessionId, cwd: req.cwd, mcpServers: [] }),
             30_000,
           );
         } catch (loadErr) {

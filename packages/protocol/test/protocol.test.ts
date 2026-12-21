@@ -110,7 +110,7 @@ describe('@dynamic/protocol', () => {
       expect(Object.keys(rule.weights)).toHaveLength(0);
     }
 
-    expect(DYNAMICODE_VERSION).toBe('0.1.8');
+    expect(DYNAMICODE_VERSION).toBe('0.1.9');
     expect(parsed.settings.mainModel).toBe('');
     expect(parsed.settings.mainEffort).toBe('medium');
     expect(parsed.settings.release.downloadMirror).toBe('auto');
@@ -126,9 +126,9 @@ describe('@dynamic/protocol', () => {
     });
     expect('sandbox' in parsed.settings).toBe(false);
     expect(parsed.release.repo).toBe('A1mL3ssNoob/Dynamicode');
-    expect(parsed.release.currentVersion).toBe('0.1.8');
-    expect(parsed.release.releases[0].notes).toContain('Dynamicode v0.1.8');
-    expect(parsed.release.devBuild.ver).toBe('0.1.8-dev');
+    expect(parsed.release.currentVersion).toBe('0.1.9');
+    expect(parsed.release.releases[0].notes).toContain('Dynamicode v0.1.9');
+    expect(parsed.release.devBuild.ver).toBe('0.1.9-dev');
 
     const liveRelease = ReleaseStateSchema.parse({
       ...parsed.release,
@@ -142,12 +142,25 @@ describe('@dynamic/protocol', () => {
       availableDownloadUrl:
         'https://github.com/A1mL3ssNoob/Dynamicode/releases/download/v0.2.0/Dynamicode_0.2.0_x64-setup.exe',
       availableSha256: 'a'.repeat(64),
+      availableHotAssetName: 'dynamicode-hot-0.2.0-win32-x64.tar.gz',
+      availableHotAssetSize: 12_000_000,
+      availableHotDownloadUrl:
+        'https://github.com/A1mL3ssNoob/Dynamicode/releases/download/v0.2.0/dynamicode-hot-0.2.0-win32-x64.tar.gz',
+      availableHotSha256: 'b'.repeat(64),
+      updateKind: 'hot',
       downloadedPath: 'C:/Users/dev/.dynamic/updates/Dynamicode_0.2.0_x64-setup.exe',
       downloadProgress: 1,
+      downloadSpeedBps: 5_242_880,
+      downloadedBytes: 12_000_000,
+      downloadTotalBytes: 12_000_000,
+      activeDownloadSource: 'direct',
       error: null,
     });
     expect(liveRelease.phase).toBe('ready');
     expect(liveRelease.downloadProgress).toBe(1);
+    expect(liveRelease.updateKind).toBe('hot');
+    expect(liveRelease.downloadSpeedBps).toBe(5_242_880);
+    expect(liveRelease.activeDownloadSource).toBe('direct');
   });
 
   it('returns isolated deep copies from createEmptySeedState()', () => {

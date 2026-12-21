@@ -2463,4 +2463,190 @@ rl.on('line', (line) => {
       fs.rmSync(tmpTxt, { force: true });
     }
   });
+
+  it('deduplicates agy 1.6.1 models (prefers configOptions[model] exclusively, collapses effort suffixes, and omits noisy ACP fallback note)', async () => {
+    // Exact agy 1.6.1 payload: BOTH legacy effort-suffixed models.availableModels AND clean configOptions[category="model"]
+    const agy161Payload = {
+      models: {
+        currentModelId: 'gemini-neon-high',
+        availableModels: [
+          { modelId: 'gemini-neon-low', name: 'Gemini Neon (Low)' },
+          { modelId: 'gemini-neon-medium', name: 'Gemini Neon (Medium)' },
+          { modelId: 'gemini-neon-high', name: 'Gemini Neon (High)' },
+          { modelId: 'gemini-neon-xhigh', name: 'Gemini Neon (XHigh)' },
+          { modelId: 'gemini-carbon-low', name: 'Gemini Carbon (Low)' },
+          { modelId: 'gemini-carbon-high', name: 'Gemini Carbon (High)' },
+          { modelId: 'claude-opus-5-5-high', name: 'Claude Opus 5.5 (High)' },
+          { modelId: 'orchestrator-neon', name: 'Orchestrator (Neon)' },
+        ],
+      },
+      configOptions: [
+        {
+          id: 'model',
+          category: 'model',
+          currentValue: 'gemini-neon',
+          options: [
+            { value: 'gemini-neon', name: 'Gemini Neon' },
+            { value: 'gemini-carbon', name: 'Gemini Carbon' },
+            { value: 'claude-opus-5-5', name: 'Claude Opus 5.5' },
+            { value: 'orchestrator-neon', name: 'Orchestrator (Neon)' },
+          ],
+        },
+        {
+          id: 'thought_level',
+          category: 'thought_level',
+          currentValue: 'medium',
+          options: [
+            { value: 'low', name: 'Low' },
+            { value: 'medium', name: 'Medium' },
+            { value: 'high', name: 'High' },
+            { value: 'xhigh', name: 'XHigh' },
+          ],
+        },
+      ],
+    };
+
+    const meta = extractModelsFromAcpSessionNew(agy161Payload);
+    expect(meta.currentModelId).toBe('gemini-neon');
+    expect(meta.models.map((m) => ({ id: m.id, name: m.name }))).toEqual([
+      { id: 'gemini-neon', name: 'Gemini Neon' },
+      { id: 'gemini-carbon', name: 'Gemini Carbon' },
+      { id: 'claude-opus-5-5', name: 'Claude Opus 5.5' },
+      { id: 'orchestrator-neon', name: 'Orchestrator (Neon)' },
+    ]);
+    expect(meta.models[0].supportedEfforts).toEqual(['low', 'medium', 'high', 'xhigh']);
+
+    // matchAcpModelId resolves clean IDs AND legacy effort-suffixed IDs/names seamlessly
+    expect(matchAcpModelId('antigravity/gemini-neon', meta)).toBe('gemini-neon');
+    expect(matchAcpModelId('antigravity/gemini-neon-high', meta)).toBe('gemini-neon');
+    expect(matchAcpModelId('Gemini Neon (XHigh)', meta)).toBe('gemini-neon');
+    expect(matchAcpModelId('Orchestrator (Neon)', meta)).toBe('orchestrator-neon');
+
+    // Fallback when configOptions[model] is absent: collapses legacy (Low)/(Medium)/(High)/(XHigh) into single clean base models
+    const legacyOnlyMeta = extractModelsFromAcpSessionNew({
+      models: agy161Payload.models,
+      configOptions: [],
+    });
+    expect(legacyOnlyMeta.models.map((m) => m.name)).toEqual([
+      'Gemini Neon',
+      'Gemini Carbon',
+      'Claude Opus 5.5',
+      'Orchestrator (Neon)',
+    ]);
+    // Current model ID wins when collapsing a pure-variant group, and efforts are unioned cleanly
+    expect(legacyOnlyMeta.models[0]).toMatchObject({
+      id: 'gemini-neon-high',
+      name: 'Gemini Neon',
+      supportedEfforts: ['low', 'medium', 'high', 'xhigh'],
+    });
+    expect(legacyOnlyMeta.models[1]).toMatchObject({
+      name: 'Gemini Carbon',
+      supportedEfforts: ['low', 'high'],
+    });
+
+    // Live catalog for antigravity-acp leaves `note` empty when neither description nor contextWindow exists (NO noisy fallback!)
+    const mockEmptyOpenRouterFetch: typeof fetch = async () =>
+      new Response(JSON.stringify({ data: [] }), { status: 200 });
+    const catalog = await fetchLiveModelsForProviders(['antigravity'], {
+      fetchImpl: mockEmptyOpenRouterFetch,
+      discoverAntigravityModels: async () => ({
+        authenticated: true,
+        models: meta.models,
+        rawConfigOptions: meta.rawConfigOptions,
+      }),
+    });
+    expect(catalog.models).toHaveLength(4);
+    for (const m of catalog.models) {
+      expect(m.note).toBe('');
+      expect(m.note).not.toContain('Antigravity ACP 实装模型');
+    }
+  });
+
+  it(
+    'passes _meta.antigravity.systemPrompt.append on session/resume, session/load, and session/new',
+    async () => {
+      const idSuffix = `${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
+      const mockScript = path.join(os.tmpdir(), `dynamic-agy-resume-meta-${idSuffix}.mjs`);
+      const logFile = path.join(os.tmpdir(), `dynamic-agy-resume-meta-${idSuffix}.jsonl`);
+
+      fs.writeFileSync(
+        mockScript,
+        `
+import fs from 'node:fs';
+import readline from 'node:readline';
+const logPath = process.argv[2];
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\\n');
+  } else if (msg.method === 'session/resume') {
+    fs.appendFileSync(logPath, JSON.stringify({ method: msg.method, meta: msg.params?._meta }) + '\\n');
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'resume unsupported' } }) + '\\n');
+  } else if (msg.method === 'session/load') {
+    fs.appendFileSync(logPath, JSON.stringify({ method: msg.method, meta: msg.params?._meta }) + '\\n');
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'load unsupported' } }) + '\\n');
+  } else if (msg.method === 'session/new') {
+    fs.appendFileSync(logPath, JSON.stringify({ method: msg.method, meta: msg.params?._meta }) + '\\n');
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'fresh-meta-sess' } }) + '\\n');
+  } else if (msg.method === 'session/prompt') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { sessionId: msg.params?.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { text: 'OK' } } },
+    }) + '\\n');
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\\n');
+  }
+});
+`,
+        'utf8',
+      );
+
+      const driver = new AntigravityCliDriver({
+        binaryName: process.execPath,
+        args: [mockScript, logFile],
+        enablePool: false,
+      });
+
+      try {
+        const res = await driver.runTurn(
+          {
+            ...sampleReq,
+            sessionId: 'S-resume-meta',
+            provider: 'antigravity',
+            model: 'gemini-neon',
+            resumeSessionId: 'stale-sess-1',
+            systemPrompt: '你是 Dynamicode ADE 的主 Bot',
+            prompt: '你好',
+          },
+          () => {},
+        );
+        expect(res.ok).toBe(true);
+        const logged = fs
+          .readFileSync(logFile, 'utf8')
+          .trim()
+          .split(/\r?\n/)
+          .map((l) => JSON.parse(l) as { method: string; meta?: unknown });
+        expect(logged).toEqual([
+          {
+            method: 'session/resume',
+            meta: { antigravity: { systemPrompt: { append: '你是 Dynamicode ADE 的主 Bot' } } },
+          },
+          {
+            method: 'session/load',
+            meta: { antigravity: { systemPrompt: { append: '你是 Dynamicode ADE 的主 Bot' } } },
+          },
+          {
+            method: 'session/new',
+            meta: { antigravity: { systemPrompt: { append: '你是 Dynamicode ADE 的主 Bot' } } },
+          },
+        ]);
+      } finally {
+        driver.dispose();
+        fs.rmSync(mockScript, { force: true });
+        fs.rmSync(logFile, { force: true });
+      }
+    },
+    15_000,
+  );
 });

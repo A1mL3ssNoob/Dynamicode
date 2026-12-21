@@ -23,6 +23,7 @@ import {
   DiffReviewAgent,
   isNoisyChunk,
   looksLikeLocalPath,
+  MAIN_BOT_PROMPT_VERSION,
   MAIN_BOT_SYSTEM_PROMPT,
   parseDispatchThreadDirective,
   parseNaturalSchedule,
@@ -1068,6 +1069,23 @@ describe('2. Context & Handoff Manager (docs/00 §2.3 & docs/03 §3.2)', () => {
     const legacyLocalCtx = resolveChannelContext({ snapshot, channelId: 'ade' });
     expect(legacyLocalCtx.localPath).toBe('/Users/dev/Dynamicode');
     expect(legacyLocalCtx.systemPrompt).toContain('本地工作目录：/Users/dev/Dynamicode');
+
+    // 5. Main Bot channel receives concise live workspace awareness (projects, online devices, active threads)
+    const mainCtx = resolveChannelContext({ snapshot, channelId: 'main' });
+    expect(mainCtx.systemPrompt).toContain('工作区已配置项目');
+    expect(mainCtx.systemPrompt).toContain('id=shop');
+    expect(mainCtx.systemPrompt).toContain('本地目录: D:\\Work\\shop-app');
+    expect(mainCtx.systemPrompt).toContain('在线执行设备');
+    expect(mainCtx.systemPrompt).toContain('mac-mini');
+    expect(mainCtx.systemPrompt).toContain('win-desk');
+    expect(mainCtx.systemPrompt).not.toContain('linux-server');
+    expect(mainCtx.systemPrompt).toContain('当前活跃/近期线程');
+    expect(mainCtx.systemPrompt).toContain('T-140');
+    expect(mainCtx.systemPrompt).toContain('T-139');
+
+    // Project-isolated channel MUST NOT leak another project's threads (T-136 is in infra)
+    expect(boundCtx.systemPrompt).toContain('T-140');
+    expect(boundCtx.systemPrompt).not.toContain('T-136');
   });
 });
 
@@ -1746,7 +1764,10 @@ describe('7. Schedule Runner (Natural-Language Parser & Stop-When-Achieved)', ()
 
 describe('8. Model-Driven Main Bot Directive & RouterBotV1Engine Orchestration', () => {
   it('parses <dispatch_thread> directives cleanly and returns undefined for normal chat replies', () => {
+    expect(MAIN_BOT_PROMPT_VERSION).toBe('v2');
+    expect(MAIN_BOT_SYSTEM_PROMPT).toContain('Dynamicode ADE 的主 Bot');
     expect(MAIN_BOT_SYSTEM_PROMPT).toContain('<dispatch_thread>');
+    expect(MAIN_BOT_SYSTEM_PROMPT).toContain('projectId');
 
     // 1. Normal chat reply -> dispatch is undefined
     const normal = parseDispatchThreadDirective('  你好！有什么我可以帮你的？  ');

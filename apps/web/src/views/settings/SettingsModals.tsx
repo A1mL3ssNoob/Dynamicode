@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { DEFAULT_ORCHESTRATION_GUIDE } from '@dynamic/protocol';
 import { apiClient } from '../../api/client';
+import { GitHubRepoPicker } from '../../components/GitHubRepoPicker';
 import { Icon } from '../../components/Icons';
 import { ModalShell, StatusBadge } from '../../components/Primitives';
 import { registerModal } from '../registry';
@@ -371,6 +372,7 @@ const SettingsNewProjectModalBody: React.FC<{ ctx: AppContextValue }> = ({ ctx }
         ok: boolean;
         path?: string | null;
         cancelled?: boolean;
+        detectedRepo?: string;
         error?: string;
       }>(
         '/api/fs/pick-dir',
@@ -382,6 +384,17 @@ const SettingsNewProjectModalBody: React.FC<{ ctx: AppContextValue }> = ({ ctx }
       }
       if (!res.cancelled && res.path) {
         setLocalPath(res.path);
+        const detected = res.detectedRepo?.trim();
+        if (detected && !repo.trim()) {
+          setRepo(detected);
+          if (!name.trim() && detected.includes('/')) {
+            const seg = detected.split('/')[1];
+            if (seg) setName(seg);
+          }
+        } else if (!name.trim()) {
+          const base = res.path.replace(/[\\/]+$/, '').split(/[\\/]/).pop();
+          if (base) setName(base);
+        }
       }
     } catch (err) {
       ctx.showToast(
@@ -444,13 +457,16 @@ const SettingsNewProjectModalBody: React.FC<{ ctx: AppContextValue }> = ({ ctx }
           />
         </div>
         <div className="field">
-          <label htmlFor="np-repo">代码仓库（可选）</label>
-          <input
-            id="np-repo"
-            className="input mono"
+          <label>代码仓库（可选）</label>
+          <GitHubRepoPicker
             value={repo}
-            onChange={(e) => setRepo(e.target.value)}
-            placeholder="例如：you/my-app（非代码项目留空即可）"
+            onChange={(next) => {
+              setRepo(next);
+              if (!name.trim() && next.includes('/')) {
+                const seg = next.split('/')[1];
+                if (seg) setName(seg);
+              }
+            }}
           />
         </div>
         <div className="field">

@@ -1,4 +1,6 @@
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import type { DefaultIntegrationsGateway } from '@dynamic/integrations';
 import { DEFAULT_RELEASE_REPO, evaluateMergeGate } from '@dynamic/integrations';
@@ -95,6 +97,8 @@ export interface CommandHandlerOptions {
   updateAgentCli?: (provider: CodingAgentProvider) => Promise<CodingAgentUpdateResult>;
   /** Broadcast callback to push live WS frames (`ws:turn.status`, etc.) to connected Web clients */
   broadcast?: (message: WsServerMessage) => void;
+  /** Optional environment variable map (defaults to `process.env`) */
+  env?: Record<string, string | undefined>;
 }
 
 const DEFAULT_USER_ACTOR: EventActor = {
@@ -160,6 +164,41 @@ function parseAttachments(value: unknown): MessageAttachment[] {
   if (!Array.isArray(value) || value.length === 0) return [];
   const parsed = MessageAttachmentSchema.array().safeParse(value);
   return parsed.success ? parsed.data : [];
+}
+
+function compareSemverCore(a: string, b: string): number {
+  const parse = (raw: string): [number, number, number] => {
+    const cleaned = raw.trim().replace(/^v/i, '').split('-')[0] ?? '';
+    const parts = cleaned.split('.').map((p) => Number.parseInt(p, 10));
+    return [
+      Number.isFinite(parts[0]) ? parts[0] : 0,
+      Number.isFinite(parts[1]) ? parts[1] : 0,
+      Number.isFinite(parts[2]) ? parts[2] : 0,
+    ];
+  };
+  const [aMaj, aMin, aPat] = parse(a);
+  const [bMaj, bMin, bPat] = parse(b);
+  if (aMaj !== bMaj) return aMaj > bMaj ? 1 : -1;
+  if (aMin !== bMin) return aMin > bMin ? 1 : -1;
+  if (aPat !== bPat) return aPat > bPat ? 1 : -1;
+  return 0;
+}
+
+function extractTarGz(archivePath: string, destDir: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      'tar',
+      ['-xzf', archivePath, '-C', destDir],
+      { timeout: 60_000, windowsHide: true },
+      (err, _stdout, stderr) => {
+        if (err) {
+          reject(new Error(stderr?.trim() || err.message || 'tar 解压失败'));
+          return;
+        }
+        resolve();
+      },
+    );
+  });
 }
 
 function slugId(prefix: string): string {
@@ -417,8 +456,10 @@ export class CommandHandler {
     provider: CodingAgentProvider,
   ) => Promise<CodingAgentUpdateResult>;
   private readonly broadcastFn?: (message: WsServerMessage) => void;
+  private readonly env: Record<string, string | undefined>;
   private readonly activeTurns = new Map<string, ActiveTurnState>();
   private readonly inFlightTurns = new Set<Promise<unknown>>();
+  private readonly mainBotPromptAppliedSessions = new Set<string>();
 
   constructor(options: CommandHandlerOptions) {
     this.kernel = options.kernel;
@@ -431,6 +472,7 @@ export class CommandHandler {
     this.syncLiveCatalogFn = options.syncLiveCatalog;
     this.updateAgentCliFn = options.updateAgentCli ?? updateCodingAgentCli;
     this.broadcastFn = options.broadcast;
+    this.env = options.env ?? process.env;
   }
 
   private trackInFlight<T>(promise: Promise<T>): Promise<T> {
@@ -474,6 +516,9 @@ export class CommandHandler {
       }
     }
     this.activeTurns.clear();
+    if (options.clearProviderSessions) {
+      this.mainBotPromptAppliedSessions.clear();
+    }
   }
 
   async dispose(): Promise<void> {
@@ -940,6 +985,13 @@ export class CommandHandler {
         const targetDevice = resolveDefaultDeviceId(snapshot);
         const now = shortNow();
 
+        const channelContext = resolveChannelContext({
+          snapshot,
+          channelId,
+          overrideProjectId: channel?.project,
+        });
+        const desiredCwd = channelContext.localPath ?? undefined;
+
         const existingMainSess = snapshot.sessions.find((s) => s.id === mainSessionId);
         if (!existingMainSess) {
           await this.kernel.commitEvent(
@@ -960,6 +1012,7 @@ export class CommandHandler {
                   pinned: channelId === 'main',
                   cliProvider: targetProvider,
                   sandbox: 'workspace-write',
+                  ...(desiredCwd ? { cwd: desiredCwd } : {}),
                   ...(targetEffort ? { effort: targetEffort } : {}),
                 },
                 transcript: [
@@ -975,6 +1028,14 @@ export class CommandHandler {
             { dispatch: false },
           );
         } else {
+          const prevProvider =
+            existingMainSess.cliProvider ??
+            resolveProviderForModel(existingMainSess.model, snapshot.models);
+          const shouldResetProviderSession =
+            prevProvider !== targetProvider ||
+            (existingMainSess.cwd ?? undefined) !== desiredCwd ||
+            !this.mainBotPromptAppliedSessions.has(mainSessionId);
+
           await this.kernel.commitEvent(
             {
               type: 'transcript.entry.appended',
@@ -1007,6 +1068,8 @@ export class CommandHandler {
                 status: 'run',
                 state: '思考中',
                 time: now,
+                cwd: desiredCwd ?? null,
+                ...(shouldResetProviderSession ? { providerSessionId: null } : {}),
                 ...(targetEffort ? { effort: targetEffort } : {}),
               },
             },
@@ -1025,14 +1088,16 @@ export class CommandHandler {
           startedAt,
         });
 
-        const channelContext = resolveChannelContext({
+        const freshChannelContext = resolveChannelContext({
           snapshot: this.kernel.getSnapshot(),
           channelId,
           overrideProjectId: channel?.project,
         });
-        const composedSystemPrompt = [MAIN_BOT_SYSTEM_PROMPT, '', channelContext.systemPrompt].join(
-          '\n',
-        );
+        const composedSystemPrompt = [
+          MAIN_BOT_SYSTEM_PROMPT,
+          '',
+          freshChannelContext.systemPrompt,
+        ].join('\n');
 
         const runMainBotTurn = async (): Promise<void> => {
           const turnRes = await this.runSessionTurn(
@@ -4412,6 +4477,18 @@ export class CommandHandler {
                 ? (check.availableDownloadUrl ?? null)
                 : null,
               availableSha256: check.updateAvailable ? (check.availableSha256 ?? null) : null,
+              availableHotAssetName: check.updateAvailable
+                ? (check.availableHotAssetName ?? null)
+                : null,
+              availableHotAssetSize: check.updateAvailable
+                ? (check.availableHotAssetSize ?? null)
+                : null,
+              availableHotDownloadUrl: check.updateAvailable
+                ? (check.availableHotDownloadUrl ?? null)
+                : null,
+              availableHotSha256: check.updateAvailable
+                ? (check.availableHotSha256 ?? null)
+                : null,
               ...(check.releases.length > 0 ? { releases: check.releases } : {}),
               phase: check.online ? null : 'error',
               error: check.error ?? null,
@@ -4440,6 +4517,12 @@ export class CommandHandler {
       case 'release.update': {
         let snapshot = this.kernel.getSnapshot();
         const force = asBoolean(payload.force) === true;
+        const mode: 'auto' | 'hot' | 'full' =
+          asString(payload.mode) === 'full'
+            ? 'full'
+            : asString(payload.mode) === 'hot'
+              ? 'hot'
+              : 'auto';
 
         const runningSessions = snapshot.sessions.filter(
           (s) => !s.archived && s.status === 'run',
@@ -4464,18 +4547,21 @@ export class CommandHandler {
         }
 
         // Ensure we have live download URL & asset metadata; check GitHub Releases if missing
-        if (!snapshot.release.availableDownloadUrl || !snapshot.release.availableAssetName) {
+        if (
+          !snapshot.release.availableDownloadUrl &&
+          !snapshot.release.availableHotDownloadUrl
+        ) {
           const repo =
             asString(payload.repo) ??
             snapshot.release.repo ??
-            process.env.DYNAMIC_RELEASE_REPO ??
+            this.env.DYNAMIC_RELEASE_REPO ??
             DEFAULT_RELEASE_REPO;
           const check = await this.integrationsGateway.releaseManager.checkForUpdates(
             snapshot.settings,
             {
               repo,
               token: asString(payload.token),
-              currentBuildTag: asString(payload.buildTag) ?? process.env.DYNAMIC_BUILD_TAG,
+              currentBuildTag: asString(payload.buildTag) ?? this.env.DYNAMIC_BUILD_TAG,
             },
           );
           await this.kernel.commitEvent(
@@ -4500,6 +4586,18 @@ export class CommandHandler {
                   ? (check.availableDownloadUrl ?? null)
                   : null,
                 availableSha256: check.updateAvailable ? (check.availableSha256 ?? null) : null,
+                availableHotAssetName: check.updateAvailable
+                  ? (check.availableHotAssetName ?? null)
+                  : null,
+                availableHotAssetSize: check.updateAvailable
+                  ? (check.availableHotAssetSize ?? null)
+                  : null,
+                availableHotDownloadUrl: check.updateAvailable
+                  ? (check.availableHotDownloadUrl ?? null)
+                  : null,
+                availableHotSha256: check.updateAvailable
+                  ? (check.availableHotSha256 ?? null)
+                  : null,
                 ...(check.releases.length > 0 ? { releases: check.releases } : {}),
                 phase: check.online ? null : 'error',
                 error: check.error ?? null,
@@ -4514,13 +4612,274 @@ export class CommandHandler {
           snapshot = this.kernel.getSnapshot();
         }
 
-        const downloadUrl = snapshot.release.availableDownloadUrl;
-        const assetName = snapshot.release.availableAssetName;
         const tag =
           snapshot.release.availableTag ??
           asString(payload.targetVersion) ??
           snapshot.release.availableVersion ??
           undefined;
+        const downloadMirror =
+          asString(payload.downloadMirror) ?? snapshot.settings.release.downloadMirror;
+        const token = asString(payload.token);
+        const updatesDir = path.join(this.kernel.config.homeDir, 'updates');
+        const shellVersion = (
+          this.env.DYNAMIC_SHELL_VERSION ??
+          process.env.DYNAMIC_SHELL_VERSION ??
+          ''
+        ).trim();
+
+        const canApplyHotUpdate =
+          mode !== 'full' &&
+          Boolean(snapshot.release.availableHotDownloadUrl) &&
+          Boolean(shellVersion) &&
+          compareSemverCore(shellVersion, '0.1.9') >= 0;
+
+        const createThrottledProgress = (kind: 'hot' | 'full') => {
+          let lastProgressValue = -1;
+          let lastProgressAt = 0;
+          return (
+            progress: number,
+            receivedBytes: number,
+            totalBytes: number | null,
+            meta?: { speedBytesPerSec: number; sourceLabel: string },
+          ) => {
+            const nowMs = Date.now();
+            if (
+              lastProgressValue < 0 ||
+              progress - lastProgressValue >= 0.08 ||
+              nowMs - lastProgressAt >= 350 ||
+              progress >= 1
+            ) {
+              lastProgressValue = progress;
+              lastProgressAt = nowMs;
+              void this.kernel
+                .commitEvent(
+                  {
+                    type: 'release.updated',
+                    actor: SYSTEM_ACTOR,
+                    entityType: 'release',
+                    entityId: 'release',
+                    payload: {
+                      phase: 'downloading',
+                      updateKind: kind,
+                      downloadProgress: Math.max(0, Math.min(1, progress)),
+                      downloadSpeedBps: meta?.speedBytesPerSec ?? null,
+                      downloadedBytes: Math.max(0, Math.floor(receivedBytes)),
+                      downloadTotalBytes:
+                        totalBytes !== null && Number.isFinite(totalBytes)
+                          ? Math.max(0, Math.floor(totalBytes))
+                          : null,
+                      activeDownloadSource: meta?.sourceLabel ?? null,
+                    },
+                  },
+                  { dispatch: false },
+                )
+                .catch(() => {
+                  // Ignore transient progress commit errors during shutdown
+                });
+            }
+          };
+        };
+
+        // ---- 1. Incremental Hot-Update Path (~0.4-1.5 MB .tar.gz) ----
+        if (canApplyHotUpdate && snapshot.release.availableHotDownloadUrl) {
+          const hotUrl = snapshot.release.availableHotDownloadUrl;
+          const hotAssetName =
+            snapshot.release.availableHotAssetName ??
+            `dynamicode-${tag ?? 'latest'}-hot.tar.gz`;
+          const sanitizedTag = (tag ?? 'latest').replace(/[^a-zA-Z0-9._-]/g, '_');
+          const hotRoot = path.join(this.kernel.config.homeDir, 'hot-updates');
+          const tmpExtractDir = path.join(hotRoot, `${sanitizedTag}.tmp-${Date.now()}`);
+
+          await this.kernel.commitEvent(
+            {
+              type: 'release.updated',
+              actor,
+              entityType: 'release',
+              entityId: 'release',
+              payload: {
+                phase: 'downloading',
+                updateKind: 'hot',
+                downloadProgress: 0,
+                downloadedPath: null,
+                downloadSpeedBps: null,
+                downloadedBytes: 0,
+                downloadTotalBytes: snapshot.release.availableHotAssetSize ?? null,
+                activeDownloadSource: null,
+                error: null,
+              },
+            },
+            { dispatch: false },
+          );
+
+          let shouldFallbackToFull = false;
+          try {
+            const dl = await this.integrationsGateway.releaseManager.downloadUpdate({
+              downloadUrl: hotUrl,
+              assetName: hotAssetName,
+              tag,
+              updatesDir,
+              expectedSha256: snapshot.release.availableHotSha256,
+              expectedSize: snapshot.release.availableHotAssetSize,
+              token,
+              downloadMirror,
+              onProgress: createThrottledProgress('hot'),
+            });
+
+            await fs.promises.mkdir(tmpExtractDir, { recursive: true });
+            await extractTarGz(dl.downloadedPath, tmpExtractDir);
+
+            const manifestPath = path.join(tmpExtractDir, 'manifest.json');
+            const manifestRaw = await fs.promises.readFile(manifestPath, 'utf8');
+            const manifest = JSON.parse(manifestRaw) as {
+              version?: string;
+              minShellVersion?: string;
+              runtimeEntry?: string;
+              webDir?: string;
+            };
+            const manifestVersion =
+              typeof manifest.version === 'string' && manifest.version.trim()
+                ? manifest.version.trim()
+                : '';
+            const minShellVersion =
+              typeof manifest.minShellVersion === 'string' && manifest.minShellVersion.trim()
+                ? manifest.minShellVersion.trim()
+                : '0.1.9';
+            const runtimeEntry =
+              typeof manifest.runtimeEntry === 'string' && manifest.runtimeEntry.trim()
+                ? manifest.runtimeEntry.trim()
+                : 'hot-runtime.mjs';
+            const webDir =
+              typeof manifest.webDir === 'string' && manifest.webDir.trim()
+                ? manifest.webDir.trim()
+                : 'web-dist';
+
+            if (!manifestVersion) {
+              throw new Error('热更新包缺少有效的 manifest.version');
+            }
+
+            const resolvedTmpRoot = path.resolve(tmpExtractDir);
+            const runtimeFile = path.resolve(resolvedTmpRoot, runtimeEntry);
+            const webIndexFile = path.resolve(resolvedTmpRoot, webDir, 'index.html');
+            if (
+              !runtimeFile.startsWith(resolvedTmpRoot + path.sep) ||
+              !webIndexFile.startsWith(resolvedTmpRoot + path.sep) ||
+              !fs.existsSync(runtimeFile) ||
+              !fs.existsSync(webIndexFile)
+            ) {
+              throw new Error('热更新包缺少必要文件（hot-runtime.mjs 或 web-dist/index.html）');
+            }
+
+            // If this hot bundle requires a newer native Tauri shell, fall back cleanly to full installer!
+            if (compareSemverCore(shellVersion, minShellVersion) < 0) {
+              await fs.promises.rm(tmpExtractDir, { recursive: true, force: true }).catch(() => {});
+              shouldFallbackToFull = true;
+            } else {
+              const targetDir = path.join(hotRoot, sanitizedTag);
+              const backupDir = `${targetDir}.old-${Date.now()}`;
+              let swappedOld = false;
+              if (fs.existsSync(targetDir)) {
+                await fs.promises.rename(targetDir, backupDir);
+                swappedOld = true;
+              }
+              try {
+                await fs.promises.rename(tmpExtractDir, targetDir);
+              } catch (swapErr) {
+                if (swappedOld && fs.existsSync(backupDir) && !fs.existsSync(targetDir)) {
+                  await fs.promises.rename(backupDir, targetDir).catch(() => {});
+                }
+                throw swapErr;
+              }
+              if (swappedOld) {
+                await fs.promises.rm(backupDir, { recursive: true, force: true }).catch(() => {});
+              }
+
+              const activePayload = {
+                version: manifestVersion,
+                dir: targetDir,
+                minShellVersion,
+                runtimeEntry,
+                webDir,
+                activatedAt: new Date().toISOString(),
+              };
+              const activePath = path.join(hotRoot, 'active.json');
+              const activeTmp = `${activePath}.tmp-${process.pid}-${Date.now()}`;
+              await fs.promises.writeFile(
+                activeTmp,
+                JSON.stringify(activePayload, null, 2),
+                'utf8',
+              );
+              await fs.promises.rename(activeTmp, activePath);
+
+              await this.kernel.commitEvent(
+                {
+                  type: 'release.updated',
+                  actor,
+                  entityType: 'release',
+                  entityId: 'release',
+                  payload: {
+                    phase: 'ready',
+                    updateKind: 'hot',
+                    downloadProgress: 1,
+                    downloadedPath: targetDir,
+                    downloadSpeedBps: null,
+                    downloadedBytes: dl.bytes,
+                    downloadTotalBytes: dl.bytes,
+                    activeDownloadSource: null,
+                    error: null,
+                  },
+                },
+                { dispatch: false },
+              );
+
+              const toast = '增量热更新已就绪，正在重启生效';
+              return {
+                ok: true,
+                toast,
+                message: toast,
+                data: {
+                  ...dl,
+                  updateKind: 'hot' as const,
+                  version: manifestVersion,
+                  hotDir: targetDir,
+                },
+              };
+            }
+          } catch (err) {
+            await fs.promises.rm(tmpExtractDir, { recursive: true, force: true }).catch(() => {});
+            if (mode === 'hot' || !snapshot.release.availableDownloadUrl) {
+              const msg = err instanceof Error ? err.message : String(err);
+              await this.kernel.commitEvent(
+                {
+                  type: 'release.updated',
+                  actor,
+                  entityType: 'release',
+                  entityId: 'release',
+                  payload: {
+                    phase: 'error',
+                    updateKind: null,
+                    downloadProgress: 0,
+                    downloadedPath: null,
+                    downloadSpeedBps: null,
+                    activeDownloadSource: null,
+                    error: msg,
+                  },
+                },
+                { dispatch: false },
+              );
+              return { ok: false, error: msg, toast: msg };
+            }
+            shouldFallbackToFull = true;
+          }
+
+          if (!shouldFallbackToFull) {
+            // Unreachable safeguard; handled above
+            return { ok: false, error: '热更新未完成' };
+          }
+        }
+
+        // ---- 2. Full Installer Path (6-way parallel HTTP Range + multi-mirror racing) ----
+        const downloadUrl = snapshot.release.availableDownloadUrl;
+        const assetName = snapshot.release.availableAssetName;
 
         if (!downloadUrl || !assetName) {
           const msg = '当前平台暂无可下载的安装包资源，请前往 GitHub Releases 查看';
@@ -4535,17 +4894,18 @@ export class CommandHandler {
             entityId: 'release',
             payload: {
               phase: 'downloading',
+              updateKind: 'full',
               downloadProgress: 0,
               downloadedPath: null,
+              downloadSpeedBps: null,
+              downloadedBytes: 0,
+              downloadTotalBytes: snapshot.release.availableAssetSize ?? null,
+              activeDownloadSource: null,
               error: null,
             },
           },
           { dispatch: false },
         );
-
-        let lastProgressValue = 0;
-        let lastProgressAt = Date.now();
-        const updatesDir = path.join(this.kernel.config.homeDir, 'updates');
 
         try {
           const dl = await this.integrationsGateway.releaseManager.downloadUpdate({
@@ -4555,36 +4915,9 @@ export class CommandHandler {
             updatesDir,
             expectedSha256: snapshot.release.availableSha256,
             expectedSize: snapshot.release.availableAssetSize,
-            token: asString(payload.token),
-            downloadMirror:
-              asString(payload.downloadMirror) ?? snapshot.settings.release.downloadMirror,
-            onProgress: (progress) => {
-              const nowMs = Date.now();
-              if (
-                progress - lastProgressValue >= 0.1 ||
-                nowMs - lastProgressAt >= 400
-              ) {
-                lastProgressValue = progress;
-                lastProgressAt = nowMs;
-                void this.kernel
-                  .commitEvent(
-                    {
-                      type: 'release.updated',
-                      actor: SYSTEM_ACTOR,
-                      entityType: 'release',
-                      entityId: 'release',
-                      payload: {
-                        phase: 'downloading',
-                        downloadProgress: Math.max(0, Math.min(1, progress)),
-                      },
-                    },
-                    { dispatch: false },
-                  )
-                  .catch(() => {
-                    // Ignore transient progress commit errors during shutdown
-                  });
-              }
-            },
+            token,
+            downloadMirror,
+            onProgress: createThrottledProgress('full'),
           });
 
           await this.kernel.commitEvent(
@@ -4595,8 +4928,13 @@ export class CommandHandler {
               entityId: 'release',
               payload: {
                 phase: 'ready',
+                updateKind: 'full',
                 downloadProgress: 1,
                 downloadedPath: dl.downloadedPath,
+                downloadSpeedBps: null,
+                downloadedBytes: dl.bytes,
+                downloadTotalBytes: dl.bytes,
+                activeDownloadSource: null,
                 error: null,
               },
             },
@@ -4608,7 +4946,10 @@ export class CommandHandler {
             ok: true,
             toast,
             message: toast,
-            data: dl,
+            data: {
+              ...dl,
+              updateKind: 'full' as const,
+            },
           };
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
@@ -4620,8 +4961,11 @@ export class CommandHandler {
               entityId: 'release',
               payload: {
                 phase: 'error',
+                updateKind: null,
                 downloadProgress: 0,
                 downloadedPath: null,
+                downloadSpeedBps: null,
+                activeDownloadSource: null,
                 error: msg,
               },
             },
@@ -4775,13 +5119,21 @@ export class CommandHandler {
       turnState,
     );
 
-    // Read persistent providerSessionId from Session; only send systemPrompt on initial turn!
-    const resumeSessionId = session.providerSessionId;
-    const initialSystemPrompt = !resumeSessionId
-      ? (turnContext?.systemPromptOverride ?? channelContext.systemPrompt)
-      : undefined;
+    // ALWAYS pass effective systemPrompt so resumed or fallback `session/new` turns never lose identity/context!
+    const isMainBotSession = sessionId === 'main' || sessionId.startsWith('main-');
+    const providerMatches = !session.cliProvider || session.cliProvider === cliProvider;
+    const canResumeProviderSession =
+      Boolean(session.providerSessionId?.trim()) &&
+      providerMatches &&
+      (!isMainBotSession || this.mainBotPromptAppliedSessions.has(sessionId));
+    const resumeSessionId = canResumeProviderSession ? session.providerSessionId : undefined;
+    const effectiveSystemPrompt = turnContext?.systemPromptOverride ?? channelContext.systemPrompt;
     // CRITICAL: NEVER pass a GitHub `owner/repo` slug as a local filesystem `repoPath`!
     const resolvedLocalDir = session.cwd || channelContext.localPath || undefined;
+
+    if (isMainBotSession) {
+      this.mainBotPromptAppliedSessions.add(sessionId);
+    }
 
     const job: WorkerJob = {
       id: slugId(`job-${sessionId}`),
@@ -4798,7 +5150,7 @@ export class CommandHandler {
         ...(turnContext?.attachments && turnContext.attachments.length > 0
           ? { attachments: turnContext.attachments }
           : {}),
-        ...(initialSystemPrompt ? { systemPrompt: initialSystemPrompt } : {}),
+        ...(effectiveSystemPrompt ? { systemPrompt: effectiveSystemPrompt } : {}),
         ...(resumeSessionId ? { resumeSessionId } : {}),
       },
     };

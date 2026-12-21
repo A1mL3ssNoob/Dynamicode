@@ -15,7 +15,7 @@ on:
           - stable
           - beta
       tag:
-        description: Version tag (e.g. v0.1.8)
+        description: Version tag (e.g. v0.1.9)
         required: false
         type: string
 
@@ -68,6 +68,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
+      - name: Setup Bun (for incremental hot-update bundle)
+        if: matrix.target == 'linux-x64'
+        uses: oven-sh/setup-bun@v2
       - uses: actions/cache@v4
         with:
           path: .pnpm-store
@@ -104,6 +107,11 @@ jobs:
             tar -czf "release-artifacts/$ARCHIVE_NAME" -C release-staging "dynamicode-${{ matrix.target }}"
           fi
           (cd release-artifacts && sha256sum "$ARCHIVE_NAME" > "${ARCHIVE_NAME}.sha256")
+          if [ "${{ matrix.target }}" = "linux-x64" ]; then
+            VERSION="$(jq -r .version package.json)"
+            node apps/desktop/scripts/build-hot-bundle.mjs --out-dir release-artifacts --version "$VERSION"
+            (cd release-artifacts && sha256sum "dynamicode-v${VERSION}-hot.tar.gz" > "dynamicode-v${VERSION}-hot.tar.gz.sha256")
+          fi
 
       - name: Upload service artifacts
         uses: actions/upload-artifact@v4

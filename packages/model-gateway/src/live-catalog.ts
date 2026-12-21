@@ -588,7 +588,7 @@ export async function fetchLiveModelsForProviders(
           id: modelId,
           vendor: vendor.id,
           name: acpModel.name,
-          note: acpModel.description?.trim() || (contextWindow ? formatContextNote(contextWindow) : 'Antigravity ACP 实装模型'),
+          note: acpModel.description?.trim() || (contextWindow ? formatContextNote(contextWindow) : ''),
           cliModelId: acpModel.id,
           contextWindow,
           source: 'antigravity-acp',

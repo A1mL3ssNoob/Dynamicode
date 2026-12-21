@@ -827,7 +827,7 @@ describe('Projection Determinism & Full Domain Coverage', () => {
       });
       expect(host.getSnapshot().release.phase).toBe('checking');
 
-      // 2. Check completed with real GitHub Release asset + SHA-256
+      // 2. Check completed with real GitHub Release asset + hot-update bundle + SHA-256
       await host.commitEvent({
         type: 'release.updated',
         actor: SYSTEM_ACTOR,
@@ -845,6 +845,12 @@ describe('Projection Determinism & Full Domain Coverage', () => {
           availableDownloadUrl:
             'https://github.com/A1mL3ssNoob/Dynamicode/releases/download/v0.2.0/Dynamicode_0.2.0_x64-setup.exe',
           availableSha256: 'a'.repeat(64),
+          availableHotAssetName: 'dynamicode-v0.2.0-hot.tar.gz',
+          availableHotAssetSize: 1_550_000,
+          availableHotDownloadUrl:
+            'https://github.com/A1mL3ssNoob/Dynamicode/releases/download/v0.2.0/dynamicode-v0.2.0-hot.tar.gz',
+          availableHotSha256: 'c'.repeat(64),
+          updateKind: 'hot',
           error: null,
         },
       });
@@ -858,19 +864,38 @@ describe('Projection Determinism & Full Domain Coverage', () => {
         availableAssetName: 'Dynamicode_0.2.0_x64-setup.exe',
         availableAssetSize: 42_100_000,
         availableSha256: 'a'.repeat(64),
+        availableHotAssetName: 'dynamicode-v0.2.0-hot.tar.gz',
+        availableHotAssetSize: 1_550_000,
+        availableHotDownloadUrl:
+          'https://github.com/A1mL3ssNoob/Dynamicode/releases/download/v0.2.0/dynamicode-v0.2.0-hot.tar.gz',
+        availableHotSha256: 'c'.repeat(64),
+        updateKind: 'hot',
         phase: null,
         error: null,
       });
 
-      // 3. Downloading with progress -> Ready with downloadedPath
+      // 3. Downloading with live speed/bytes/source telemetry -> Ready with downloadedPath
       await host.commitEvent({
         type: 'release.updated',
         actor: SYSTEM_ACTOR,
         entityType: 'release',
         entityId: 'release',
-        payload: { phase: 'downloading', downloadProgress: 0.45 },
+        payload: {
+          phase: 'downloading',
+          downloadProgress: 0.45,
+          downloadSpeedBps: 5_242_880,
+          downloadedBytes: 697_500,
+          downloadTotalBytes: 1_550_000,
+          activeDownloadSource: 'hk.gh-proxy.com',
+        },
       });
-      expect(host.getSnapshot().release.downloadProgress).toBe(0.45);
+      expect(host.getSnapshot().release).toMatchObject({
+        downloadProgress: 0.45,
+        downloadSpeedBps: 5_242_880,
+        downloadedBytes: 697_500,
+        downloadTotalBytes: 1_550_000,
+        activeDownloadSource: 'hk.gh-proxy.com',
+      });
 
       await host.commitEvent({
         type: 'release.updated',
@@ -880,16 +905,19 @@ describe('Projection Determinism & Full Domain Coverage', () => {
         payload: {
           phase: 'ready',
           downloadProgress: 1,
-          downloadedPath: 'C:\\Users\\test\\.dynamic\\updates\\v0.2.0\\Dynamicode_0.2.0_x64-setup.exe',
+          downloadedBytes: 1_550_000,
+          downloadSpeedBps: null,
+          downloadedPath: 'C:\\Users\\test\\.dynamic\\updates\\v0.2.0\\dynamicode-v0.2.0-hot.tar.gz',
         },
       });
       snap = host.getSnapshot();
       expect(snap.release.phase).toBe('ready');
       expect(snap.release.downloadProgress).toBe(1);
-      expect(snap.release.downloadedPath).toContain('Dynamicode_0.2.0_x64-setup.exe');
+      expect(snap.release.downloadSpeedBps).toBeNull();
+      expect(snap.release.downloadedPath).toContain('dynamicode-v0.2.0-hot.tar.gz');
       expect(() => WorkspaceSnapshotSchema.parse(snap)).not.toThrow();
 
-      // 4. Error phase records error cleanly, then update promotes version & clears stale download metadata
+      // 4. Error phase records error cleanly, then update promotes version & clears stale download/hot metadata
       await host.commitEvent({
         type: 'release.updated',
         actor: SYSTEM_ACTOR,
@@ -911,8 +939,17 @@ describe('Projection Determinism & Full Domain Coverage', () => {
       expect(snap.release.currentVersion).toBe('0.2.0');
       expect(snap.release.availableVersion).toBeNull();
       expect(snap.release.availableTag).toBeUndefined();
+      expect(snap.release.availableHotAssetName).toBeUndefined();
+      expect(snap.release.availableHotAssetSize).toBeUndefined();
+      expect(snap.release.availableHotDownloadUrl).toBeUndefined();
+      expect(snap.release.availableHotSha256).toBeUndefined();
+      expect(snap.release.updateKind).toBeNull();
       expect(snap.release.downloadedPath).toBeUndefined();
       expect(snap.release.downloadProgress).toBeUndefined();
+      expect(snap.release.downloadSpeedBps).toBeNull();
+      expect(snap.release.downloadedBytes).toBeNull();
+      expect(snap.release.downloadTotalBytes).toBeNull();
+      expect(snap.release.activeDownloadSource).toBeNull();
       expect(snap.release.phase).toBeNull();
       expect(snap.release.error).toBeNull();
       expect(() => WorkspaceSnapshotSchema.parse(snap)).not.toThrow();

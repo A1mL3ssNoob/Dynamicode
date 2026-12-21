@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -7,7 +8,11 @@ import WebSocket from 'ws';
 import { EventStore, KernelHost } from '@dynamic/kernel';
 import type { CliDetectionResult } from '@dynamic/model-gateway';
 import type { CliAccountStatus, DeviceNode, WorkspaceSnapshot } from '@dynamic/protocol';
-import { createHubServer, type HubServerInstance } from '../src/server.js';
+import {
+  createHubServer,
+  parseGitHubSlugFromRemoteUrl,
+  type HubServerInstance,
+} from '../src/server.js';
 
 const MOCK_CLIS: CliDetectionResult[] = [
   {
@@ -1126,12 +1131,12 @@ describe('@dynamic/hub integration', () => {
 
     await hub.syncLiveCatalog(true);
 
-    // Health reports bumped version 0.1.8 + runtime identity
+    // Health reports bumped version 0.1.9 + runtime identity
     const health = await getJson<{ version: string; pid: number; channel: string }>(
       hub.url,
       '/api/health',
     );
-    expect(health.data.version).toBe('0.1.8');
+    expect(health.data.version).toBe('0.1.9');
     expect(health.data.pid).toBe(process.pid);
     expect(health.data.channel).toBeTruthy();
 
@@ -1460,8 +1465,8 @@ describe('@dynamic/hub integration', () => {
       }
       if (url.endsWith(`/${assetName}`)) {
         fetchedDownloadUrls.push(url);
-        // Simulate first mirror returning 502 so Hub/ReleaseManager automatically falls back to next mirror!
-        if (url.startsWith('https://gh-proxy.org/')) {
+        // Simulate hk.gh-proxy.com returning 502 so mirror racing / failover picks another healthy mirror!
+        if (url.startsWith('https://hk.gh-proxy.com/')) {
           return {
             ok: false,
             status: 502,
@@ -1546,7 +1551,7 @@ describe('@dynamic/hub integration', () => {
     expect(gatedRes.data.error).toContain('当前有会话正在运行');
     expect(gatedRes.data.data?.waiting).toBe(true);
 
-    // 3. Force update uses default `downloadMirror: 'auto'`, falls back past 502 mirror to second mirror, verifies SHA-256, sets phase='ready'
+    // 3. Force update uses default `downloadMirror: 'auto'` (mirror racing + failover past 502 hk.gh-proxy.com), verifies SHA-256, sets phase='ready' & updateKind='full'
     const dlRes = await postJson<{
       ok: boolean;
       snapshot: WorkspaceSnapshot;
@@ -1556,6 +1561,7 @@ describe('@dynamic/hub integration', () => {
         verified: boolean;
         usedMirror?: boolean;
         usedUrl?: string;
+        updateKind?: 'hot' | 'full';
       };
     }>(hub.url, '/api/commands', {
       type: 'release.update',
@@ -1566,12 +1572,11 @@ describe('@dynamic/hub integration', () => {
     expect(dlRes.data.data?.verified).toBe(true);
     expect(dlRes.data.data?.sha256).toBe(expectedSha);
     expect(dlRes.data.data?.usedMirror).toBe(true);
-    expect(dlRes.data.data?.usedUrl).toBe(`https://gh-proxy.com/${directAssetUrl}`);
-    expect(fetchedDownloadUrls).toEqual([
-      `https://gh-proxy.org/${directAssetUrl}`,
-      `https://gh-proxy.com/${directAssetUrl}`,
-    ]);
+    expect(dlRes.data.data?.usedUrl).not.toContain('hk.gh-proxy.com');
+    expect(dlRes.data.data?.updateKind).toBe('full');
+    expect(fetchedDownloadUrls.some((u) => u.startsWith('https://hk.gh-proxy.com/'))).toBe(true);
     expect(dlRes.data.snapshot.release.phase).toBe('ready');
+    expect(dlRes.data.snapshot.release.updateKind).toBe('full');
     expect(dlRes.data.snapshot.release.downloadProgress).toBe(1);
     const downloadedPath = dlRes.data.snapshot.release.downloadedPath!;
     expect(downloadedPath).toContain(path.join(tempHome, 'updates'));
@@ -1607,7 +1612,7 @@ describe('@dynamic/hub integration', () => {
     });
 
     const reconciledSnap = hub.kernel.getSnapshot();
-    expect(reconciledSnap.release.currentVersion).toBe('0.1.8');
+    expect(reconciledSnap.release.currentVersion).toBe('0.1.9');
     expect(reconciledSnap.release.availableVersion).toBeNull();
     expect(reconciledSnap.release.phase).toBeNull();
     expect(reconciledSnap.release.downloadedPath).toBeUndefined();
@@ -2609,5 +2614,422 @@ describe('@dynamic/hub integration', () => {
     expect(capturedJobs[capturedJobs.length - 1]?.repoPath).toBe('D:\\CustomWorkspace');
 
     workerWs.close();
+  });
+
+  it('v0.1.9: supports incremental hot-update extraction + active.json activation, minShellVersion fallback to full installer, download telemetry, and runningVersionOverride', async () => {
+    const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dynamicode-hub-hot-'));
+    const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dynamicode-hot-stage-'));
+    const stageIncompatibleDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dynamicode-hot-incompat-'));
+    tempDirs.push(tempHome, stageDir, stageIncompatibleDir);
+
+    const buildHotTarGz = (dir: string, version: string, minShellVersion: string): Buffer => {
+      fs.mkdirSync(path.join(dir, 'web-dist'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'manifest.json'),
+        JSON.stringify({
+          version,
+          minShellVersion,
+          runtimeEntry: 'hot-runtime.mjs',
+          webDir: 'web-dist',
+          createdAt: '2026-12-22T03:30:00.000Z',
+        }),
+      );
+      fs.writeFileSync(
+        path.join(dir, 'hot-runtime.mjs'),
+        `export const HOT_VERSION = '${version}';\n`,
+      );
+      fs.writeFileSync(
+        path.join(dir, 'web-dist', 'index.html'),
+        `<!doctype html><html><body>Dynamicode Hot ${version}</body></html>`,
+      );
+      const outTar = path.join(dir, `dynamicode-v${version}-hot.tar.gz`);
+      execFileSync(
+        'tar',
+        ['-czf', outTar, '-C', dir, 'manifest.json', 'hot-runtime.mjs', 'web-dist'],
+        { windowsHide: true },
+      );
+      return fs.readFileSync(outTar);
+    };
+
+    const hotTarBytes = buildHotTarGz(stageDir, '0.2.0', '0.1.9');
+    const hotSha = crypto.createHash('sha256').update(hotTarBytes).digest('hex');
+
+    const incompatTarBytes = buildHotTarGz(stageIncompatibleDir, '0.3.0', '0.3.0');
+    const incompatSha = crypto.createHash('sha256').update(incompatTarBytes).digest('hex');
+
+    const fullAssetName =
+      process.platform === 'win32'
+        ? 'Dynamicode_0.2.0_x64-setup.exe'
+        : process.platform === 'darwin'
+          ? `Dynamicode_0.2.0_${process.arch === 'arm64' ? 'aarch64' : 'x64'}.dmg`
+          : 'Dynamicode_0.2.0_amd64.AppImage';
+    const fullBytes = Buffer.from('DYNAMICODE-FULL-INSTALLER-0.2.0', 'utf8');
+    const fullSha = crypto.createHash('sha256').update(fullBytes).digest('hex');
+
+    let serveIncompatibleHot = false;
+
+    const hotFetch = (async (input: string | URL) => {
+      const url = String(input);
+      const activeHotName = serveIncompatibleHot
+        ? 'dynamicode-v0.3.0-hot.tar.gz'
+        : 'dynamicode-v0.2.0-hot.tar.gz';
+      const activeHotBytes = serveIncompatibleHot ? incompatTarBytes : hotTarBytes;
+      const activeHotSha = serveIncompatibleHot ? incompatSha : hotSha;
+      const activeTag = serveIncompatibleHot ? 'v0.3.0' : 'v0.2.0';
+
+      if (url.includes('api.github.com/repos/A1mL3ssNoob/Dynamicode/releases')) {
+        return {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          json: async () => [
+            {
+              tag_name: activeTag,
+              name: `Dynamicode ${activeTag}`,
+              html_url: `https://github.com/A1mL3ssNoob/Dynamicode/releases/tag/${activeTag}`,
+              draft: false,
+              prerelease: false,
+              published_at: '2026-12-22T03:30:00Z',
+              body: '- Incremental hot-update bundle',
+              assets: [
+                {
+                  name: fullAssetName,
+                  size: fullBytes.length,
+                  browser_download_url: `https://github.com/A1mL3ssNoob/Dynamicode/releases/download/${activeTag}/${fullAssetName}`,
+                },
+                {
+                  name: activeHotName,
+                  size: activeHotBytes.length,
+                  browser_download_url: `https://github.com/A1mL3ssNoob/Dynamicode/releases/download/${activeTag}/${activeHotName}`,
+                },
+                {
+                  name: 'SHA256SUMS.txt',
+                  size: 256,
+                  browser_download_url: `https://github.com/A1mL3ssNoob/Dynamicode/releases/download/${activeTag}/SHA256SUMS.txt`,
+                },
+              ],
+            },
+          ],
+        } as unknown as Response;
+      }
+      if (url.endsWith('/SHA256SUMS.txt')) {
+        return {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          text: async () => `${fullSha}  ${fullAssetName}\n${activeHotSha}  ${activeHotName}\n`,
+          json: async () => ({}),
+        } as unknown as Response;
+      }
+      if (url.endsWith(`/${activeHotName}`)) {
+        return {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          headers: new Headers({ 'content-length': String(activeHotBytes.length) }),
+          arrayBuffer: async () =>
+            activeHotBytes.buffer.slice(
+              activeHotBytes.byteOffset,
+              activeHotBytes.byteOffset + activeHotBytes.byteLength,
+            ),
+          json: async () => ({}),
+        } as unknown as Response;
+      }
+      if (url.endsWith(`/${fullAssetName}`)) {
+        return {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          headers: new Headers({ 'content-length': String(fullBytes.length) }),
+          arrayBuffer: async () =>
+            fullBytes.buffer.slice(
+              fullBytes.byteOffset,
+              fullBytes.byteOffset + fullBytes.byteLength,
+            ),
+          json: async () => ({}),
+        } as unknown as Response;
+      }
+      return {
+        ok: false,
+        status: 404,
+        statusText: 'Not Found',
+        json: async () => ({}),
+      } as unknown as Response;
+    }) as typeof fetch;
+
+    const hub = await startTestHub({
+      config: { homeDir: tempHome },
+      env: { DYNAMIC_SHELL_VERSION: '0.1.9' },
+      fetchImpl: hotFetch,
+    });
+
+    // 1. release.check persists hot-update bundle metadata alongside full installer metadata
+    const checkRes = await postJson<{ ok: boolean; snapshot: WorkspaceSnapshot }>(
+      hub.url,
+      '/api/commands',
+      { type: 'release.check', payload: {} },
+    );
+    expect(checkRes.data.ok).toBe(true);
+    expect(checkRes.data.snapshot.release.availableHotAssetName).toBe(
+      'dynamicode-v0.2.0-hot.tar.gz',
+    );
+    expect(checkRes.data.snapshot.release.availableHotAssetSize).toBe(hotTarBytes.length);
+    expect(checkRes.data.snapshot.release.availableHotSha256).toBe(hotSha);
+
+    // 2. release.update (default mode: 'auto') downloads hot bundle, extracts & writes active.json,
+    //    and records downloadSpeedBps / activeDownloadSource telemetry during download!
+    const hotUpdateRes = await postJson<{
+      ok: boolean;
+      snapshot: WorkspaceSnapshot;
+      events: Array<{ type: string; payload?: Record<string, unknown> }>;
+      data?: { updateKind?: string; version?: string; hotDir?: string; verified?: boolean };
+    }>(hub.url, '/api/commands', {
+      type: 'release.update',
+      payload: { force: true },
+    });
+    expect(hotUpdateRes.data.ok).toBe(true);
+    expect(hotUpdateRes.data.data?.updateKind).toBe('hot');
+    expect(hotUpdateRes.data.data?.version).toBe('0.2.0');
+    expect(hotUpdateRes.data.data?.verified).toBe(true);
+    expect(hotUpdateRes.data.snapshot.release.phase).toBe('ready');
+    expect(hotUpdateRes.data.snapshot.release.updateKind).toBe('hot');
+
+    // Verify downloading progress event emitted speed + source label telemetry
+    const telemetryEvent = hotUpdateRes.data.events.find(
+      (ev) =>
+        ev.type === 'release.updated' &&
+        ev.payload?.phase === 'downloading' &&
+        typeof ev.payload?.activeDownloadSource === 'string',
+    );
+    expect(telemetryEvent).toBeTruthy();
+    expect(typeof telemetryEvent?.payload?.downloadSpeedBps).toBe('number');
+
+    const activeJsonPath = path.join(tempHome, 'hot-updates', 'active.json');
+    expect(fs.existsSync(activeJsonPath)).toBe(true);
+    const activeJson = JSON.parse(fs.readFileSync(activeJsonPath, 'utf8')) as {
+      version: string;
+      dir: string;
+      minShellVersion: string;
+      runtimeEntry: string;
+      webDir: string;
+    };
+    expect(activeJson.version).toBe('0.2.0');
+    expect(activeJson.minShellVersion).toBe('0.1.9');
+    expect(fs.existsSync(path.join(activeJson.dir, activeJson.runtimeEntry))).toBe(true);
+    expect(fs.existsSync(path.join(activeJson.dir, activeJson.webDir, 'index.html'))).toBe(true);
+
+    // 3. Explicit mode: 'full' downloads the full installer instead of hot bundle
+    const fullUpdateRes = await postJson<{
+      ok: boolean;
+      data?: { updateKind?: string; downloadedPath?: string };
+    }>(hub.url, '/api/commands', {
+      type: 'release.update',
+      payload: { force: true, mode: 'full' },
+    });
+    expect(fullUpdateRes.data.ok).toBe(true);
+    expect(fullUpdateRes.data.data?.updateKind).toBe('full');
+    expect(fs.readFileSync(fullUpdateRes.data.data!.downloadedPath!)).toEqual(fullBytes);
+
+    // 4. Incompatible hot bundle (`minShellVersion: '0.3.0'` > `shellVersion: '0.1.9'`) automatically falls through to full installer!
+    serveIncompatibleHot = true;
+    await postJson(hub.url, '/api/commands', { type: 'release.check', payload: {} });
+    const fallbackRes = await postJson<{
+      ok: boolean;
+      data?: { updateKind?: string; downloadedPath?: string };
+    }>(hub.url, '/api/commands', {
+      type: 'release.update',
+      payload: { force: true, mode: 'auto' },
+    });
+    expect(fallbackRes.data.ok).toBe(true);
+    expect(fallbackRes.data.data?.updateKind).toBe('full');
+    expect(fs.readFileSync(fallbackRes.data.data!.downloadedPath!)).toEqual(fullBytes);
+
+    // 5. runningVersionOverride accurately reports hot-updated version in /api/health & ReleaseState
+    const hotBootHub = await startTestHub({
+      runningVersionOverride: '0.2.0',
+    });
+    const hotHealth = await getJson<{ version: string }>(hotBootHub.url, '/api/health');
+    expect(hotHealth.data.version).toBe('0.2.0');
+    expect(hotBootHub.kernel.getSnapshot().release.currentVersion).toBe('0.2.0');
+
+    // 6. GET /api/github/repos caches 60s, supports ?refresh=1, and parseGitHubSlugFromRemoteUrl parses HTTPS/SSH
+    expect(parseGitHubSlugFromRemoteUrl('https://github.com/A1mL3ssNoob/Dynamicode.git')).toBe(
+      'A1mL3ssNoob/Dynamicode',
+    );
+    expect(parseGitHubSlugFromRemoteUrl('git@github.com:A1mL3ssNoob/Dynamicode.git')).toBe(
+      'A1mL3ssNoob/Dynamicode',
+    );
+    expect(parseGitHubSlugFromRemoteUrl('ssh://git@github.com/owner/my-repo')).toBe(
+      'owner/my-repo',
+    );
+    expect(parseGitHubSlugFromRemoteUrl('https://gitlab.com/owner/other.git')).toBeUndefined();
+
+    let repoListCalls = 0;
+    const reposHub = await startTestHub({
+      listGitHubReposOverride: async () => {
+        repoListCalls += 1;
+        return {
+          ok: true,
+          repos: [
+            {
+              fullName: 'A1mL3ssNoob/Dynamicode',
+              description: 'Dynamicode ADE',
+              isPrivate: false,
+              updatedAt: '2026-12-22T03:00:00Z',
+            },
+          ],
+        };
+      },
+    });
+    const r1 = await getJson<{
+      ok: boolean;
+      repos: Array<{ fullName: string; isPrivate: boolean }>;
+    }>(reposHub.url, '/api/github/repos');
+    expect(r1.status).toBe(200);
+    expect(r1.data.ok).toBe(true);
+    expect(r1.data.repos[0]?.fullName).toBe('A1mL3ssNoob/Dynamicode');
+    expect(repoListCalls).toBe(1);
+
+    await getJson(reposHub.url, '/api/github/repos');
+    expect(repoListCalls).toBe(1); // served from 60s cache
+
+    await getJson(reposHub.url, '/api/github/repos?refresh=1');
+    expect(repoListCalls).toBe(2); // bypassed cache
+
+    // 7. chat.send ALWAYS sends MAIN_BOT_SYSTEM_PROMPT + workspace context and invalidates stale pre-startup providerSessionId
+    const promptHub = await startTestHub({ autoDispatchJobs: true });
+    await promptHub.syncLiveCatalog(true);
+
+    // Pre-seed a project + an existing 'main' session carrying a stale persisted providerSessionId
+    await promptHub.kernel.commitEvent(
+      {
+        type: 'project.created',
+        actor: { kind: 'user', id: 'u1' },
+        entityType: 'project',
+        entityId: 'proj-dyn',
+        payload: {
+          id: 'proj-dyn',
+          name: 'Dynamicode',
+          repo: 'A1mL3ssNoob/Dynamicode',
+          localPath: 'D:\\Dynamic',
+          frame: 'desktop',
+        },
+      },
+      { dispatch: false },
+    );
+    await promptHub.kernel.commitEvent(
+      {
+        type: 'session.created',
+        actor: { kind: 'bot', id: 'main' },
+        entityType: 'session',
+        entityId: 'main',
+        payload: {
+          session: {
+            id: 'main',
+            title: '主 Bot',
+            model: 'anthropic/claude-opus-4.6',
+            device: 'worker-prompt-test',
+            status: 'done',
+            time: '03:00',
+            state: '已完成',
+            cliProvider: 'claude',
+            providerSessionId: 'stale-pre-v019-session',
+          },
+          transcript: [],
+        },
+      },
+      { dispatch: false },
+    );
+
+    const promptWorkerDevice: DeviceNode = {
+      id: 'worker-prompt-test',
+      name: 'Prompt Test Worker',
+      role: 'Worker',
+      icon: 'monitor',
+      os: 'windows',
+      osVersion: 'Windows 11',
+      arch: 'x64',
+      status: 'online',
+      cpu: 10,
+      mem: [8, 32],
+      disk: [100, 512],
+      uptime: '1h',
+      latency: '2ms',
+      capabilities: ['Git'],
+      tools: ['powershell', 'git', 'claude'],
+      cliProviders: ['claude'],
+      cliAccounts: CLAUDE_AUTH_ACCOUNTS,
+      repos: [],
+      tailscaleIp: '100.64.0.95',
+    };
+    const promptCaptured: Array<{ systemPrompt?: string; resumeSessionId?: string }> = [];
+    const promptWorkerWs = new WebSocket(promptHub.workerWsUrl);
+    await waitForWsOpen(promptWorkerWs);
+    promptWorkerWs.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+      if (msg.type !== 'ws:worker.job') return;
+      const job = msg.job as {
+        id: string;
+        kind: string;
+        sessionId?: string;
+        payload: { systemPrompt?: string; resumeSessionId?: string };
+      };
+      if (job.kind !== 'cli.turn') return;
+      promptCaptured.push({
+        systemPrompt: job.payload.systemPrompt,
+        resumeSessionId: job.payload.resumeSessionId,
+      });
+      promptWorkerWs.send(
+        JSON.stringify({
+          type: 'ws:worker.result',
+          result: {
+            jobId: job.id,
+            deviceId: promptWorkerDevice.id,
+            ok: true,
+            data: { text: '收到，我是 Dynamicode 主 Bot。', providerSessionId: 'fresh-v019-sid' },
+            durationMs: 8,
+          },
+        }),
+      );
+    });
+    promptWorkerWs.send(JSON.stringify({ type: 'ws:worker.register', device: promptWorkerDevice }));
+    await new Promise<void>((resolve, reject) => {
+      const deadline = Date.now() + 3000;
+      const check = () => {
+        if (promptHub.getConnectedWorkers().some((w) => w.deviceId === promptWorkerDevice.id)) {
+          resolve();
+          return;
+        }
+        if (Date.now() > deadline) {
+          reject(new Error('Prompt worker did not register in time'));
+          return;
+        }
+        setTimeout(check, 20);
+      };
+      check();
+    });
+
+    // Turn 1: stale pre-startup providerSessionId is invalidated; full MAIN_BOT_SYSTEM_PROMPT + workspace context sent!
+    const t1 = await postJson<{ ok: boolean }>(promptHub.url, '/api/commands', {
+      type: 'chat.send',
+      payload: { channelId: 'main', text: '你是谁？有哪些项目？', awaitTurn: true },
+    });
+    expect(t1.data.ok).toBe(true);
+    expect(promptCaptured).toHaveLength(1);
+    expect(promptCaptured[0]?.resumeSessionId).toBeUndefined();
+    expect(promptCaptured[0]?.systemPrompt).toContain('<dispatch_thread>');
+    expect(promptCaptured[0]?.systemPrompt).toContain('Dynamicode');
+
+    // Turn 2: reuses fresh providerSessionId AND STILL passes systemPrompt (never dropped!)
+    const t2 = await postJson<{ ok: boolean }>(promptHub.url, '/api/commands', {
+      type: 'chat.send',
+      payload: { channelId: 'main', text: '继续', awaitTurn: true },
+    });
+    expect(t2.data.ok).toBe(true);
+    expect(promptCaptured).toHaveLength(2);
+    expect(promptCaptured[1]?.resumeSessionId).toBe('fresh-v019-sid');
+    expect(promptCaptured[1]?.systemPrompt).toContain('<dispatch_thread>');
+
+    promptWorkerWs.close();
   });
 });

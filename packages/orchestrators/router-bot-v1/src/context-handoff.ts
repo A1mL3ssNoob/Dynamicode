@@ -250,6 +250,57 @@ export function resolveChannelContext(input: ResolveChannelContextInput): Resolv
     }
   }
 
+  // Live workspace awareness (respecting channel project isolation boundary)
+  const canSeeGlobalWorkspace = channelId === 'main' || !isolateOtherProjects;
+
+  if (canSeeGlobalWorkspace && snapshot.projects.length > 0) {
+    const listedProjects = snapshot.projects.slice(0, 10);
+    promptLines.push(`工作区已配置项目（${listedProjects.length}/${snapshot.projects.length}）：`);
+    for (const p of listedProjects) {
+      const pLocal =
+        p.localPath?.trim() || (looksLikeLocalPath(p.repo) ? p.repo?.trim() : '') || '';
+      const details: string[] = [`id=${p.id}`];
+      if (pLocal) details.push(`本地目录: ${pLocal}`);
+      if (p.repo && p.repo.trim() !== pLocal) details.push(`仓库: ${p.repo.trim()}`);
+      promptLines.push(`- ${p.name}（${details.join('，')}）`);
+    }
+  }
+
+  const onlineDevices = snapshot.devices.filter((d) => d.status === 'online');
+  if (onlineDevices.length > 0) {
+    promptLines.push('在线执行设备：');
+    for (const dev of onlineDevices) {
+      const loggedInProviders =
+        Array.isArray(dev.cliAccounts) && dev.cliAccounts.length > 0
+          ? dev.cliAccounts
+              .filter((acc) => acc.authenticated)
+              .map((acc) => acc.provider)
+          : dev.cliProviders;
+      const providersText =
+        loggedInProviders.length > 0 ? loggedInProviders.join(', ') : '未登录 Agent';
+      promptLines.push(`- ${dev.name}（${dev.os}，已登录: ${providersText}）`);
+    }
+  }
+
+  const threadPool = canSeeGlobalWorkspace
+    ? snapshot.threads.filter((t) => !t.archived)
+    : relatedThreads;
+  if (threadPool.length > 0) {
+    const statusWeight = (s: Thread['status']): number =>
+      s === 'run' ? 0 : s === 'wait' ? 1 : s === 'pause' ? 2 : 3;
+    const recentThreads = [...threadPool]
+      .sort((a, b) => statusWeight(a.status) - statusWeight(b.status))
+      .slice(0, 6);
+    promptLines.push(
+      canSeeGlobalWorkspace ? '当前活跃/近期线程：' : '当前项目活跃/近期线程：',
+    );
+    for (const t of recentThreads) {
+      promptLines.push(
+        `- ${t.id}「${t.title}」[状态: ${t.status}，模型: ${t.model || '未分配'}]`,
+      );
+    }
+  }
+
   return {
     channelId,
     channelName: channel?.name ?? channelId,

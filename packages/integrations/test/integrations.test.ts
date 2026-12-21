@@ -28,10 +28,13 @@ import {
   evaluateApprovalAction,
   evaluateMergeGate,
   extractSemverFromAssetName,
+  extractSourceLabel,
   isReleaseNewer,
   mapGhChecksToCiRun,
   parseSha256Sums,
   parseUnifiedDiff,
+  rankDownloadCandidates,
+  selectHotUpdateAsset,
   selectPlatformReleaseAsset,
   verifyFileSha256,
   verifySha256,
@@ -1036,6 +1039,7 @@ describe('ReleaseManager (idle gating, rollback, GitHub check, SHA-256)', () => 
         assetName: 'Dynamicode_0.1.7_x64-setup.exe',
         expectedSha256: goodSha256,
         downloadMirror: 'auto',
+        enableMirrorRacing: false,
         token: 'ghp_secret_token_must_not_leak',
       });
 
@@ -1045,8 +1049,8 @@ describe('ReleaseManager (idle gating, rollback, GitHub check, SHA-256)', () => 
       expect(mirrorCalls).toHaveLength(1);
       expect(mirrorCalls[0].auth).toBeUndefined();
 
-      // 2) Mirror #1 returns HTTP 502, Mirror #2 returns tampered bytes (SHA-256 mismatch),
-      //    Mirror #3 throws network error -> falls back cleanly to official GitHub direct (with token)
+      // 2) Mirrors return HTTP 502, tampered bytes (SHA-256 mismatch), or network errors
+      //    -> falls back cleanly to official GitHub direct (with token)
       const fallbackCalls: Array<{ url: string; auth?: string }> = [];
       const fallbackFetch: FetchLike = async (input, init) => {
         const url = String(input);
@@ -1069,7 +1073,7 @@ describe('ReleaseManager (idle gating, rollback, GitHub check, SHA-256)', () => 
             json: async () => ({}),
           };
         }
-        if (url === `${DEFAULT_GITHUB_DOWNLOAD_MIRRORS[2]}${ghUrl}`) {
+        if (url !== ghUrl) {
           throw new Error('ECONNRESET');
         }
         // Official GitHub direct
@@ -1099,6 +1103,7 @@ describe('ReleaseManager (idle gating, rollback, GitHub check, SHA-256)', () => 
         assetName: 'Dynamicode_0.1.7_x64-setup.exe',
         expectedSha256: goodSha256,
         downloadMirror: 'auto',
+        enableMirrorRacing: false,
         token: 'ghp_secret_direct_only',
       });
 
@@ -1108,13 +1113,14 @@ describe('ReleaseManager (idle gating, rollback, GitHub check, SHA-256)', () => 
       expect(res2.sha256).toBe(goodSha256);
       expect(readFileSync(res2.downloadedPath).equals(goodBytes)).toBe(true);
 
-      // Verify all 3 mirrors had NO Authorization header, while official direct DID receive it
-      expect(fallbackCalls).toHaveLength(4);
-      expect(fallbackCalls[0].auth).toBeUndefined();
-      expect(fallbackCalls[1].auth).toBeUndefined();
-      expect(fallbackCalls[2].auth).toBeUndefined();
-      expect(fallbackCalls[3].url).toBe(ghUrl);
-      expect(fallbackCalls[3].auth).toBe('Bearer ghp_secret_direct_only');
+      // Verify all mirrors had NO Authorization header, while official direct DID receive it
+      expect(fallbackCalls).toHaveLength(DEFAULT_GITHUB_DOWNLOAD_MIRRORS.length + 1);
+      for (let i = 0; i < DEFAULT_GITHUB_DOWNLOAD_MIRRORS.length; i += 1) {
+        expect(fallbackCalls[i].auth).toBeUndefined();
+      }
+      const directCall = fallbackCalls[fallbackCalls.length - 1];
+      expect(directCall.url).toBe(ghUrl);
+      expect(directCall.auth).toBe('Bearer ghp_secret_direct_only');
 
       // 3) SHA256SUMS.txt mirror fallback when direct fetch fails and asset.digest is absent
       const sumsUrl =
@@ -1192,6 +1198,304 @@ describe('ReleaseManager (idle gating, rollback, GitHub check, SHA-256)', () => 
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('races mirrors in parallel and selects the fastest mirror over slower ones', async () => {
+    const ghUrl =
+      'https://github.com/A1mL3ssNoob/Dynamicode/releases/download/v0.1.9/Dynamicode_0.1.9_x64-setup.exe';
+    const fastMirror = DEFAULT_GITHUB_DOWNLOAD_MIRRORS[2]; // edgeone.gh-proxy.org
+    const slowMirror = DEFAULT_GITHUB_DOWNLOAD_MIRRORS[0]; // hk.gh-proxy.com
+    const probeBytes = Buffer.alloc(65_536, 0x42);
+
+    const candidates = buildMirrorDownloadUrls(ghUrl, 'auto');
+    const mockFetch: FetchLike = async (input, init) => {
+      const url = String(input);
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      expect(headers.Authorization).toBeUndefined();
+
+      if (url === `${fastMirror}${ghUrl}`) {
+        await new Promise((r) => setTimeout(r, 5));
+        return {
+          ok: true,
+          status: 206,
+          statusText: 'Partial Content',
+          headers: {
+            get: (n: string) =>
+              n.toLowerCase() === 'content-range' ? `bytes 0-65535/10485760` : null,
+          },
+          arrayBuffer: async () =>
+            probeBytes.buffer.slice(probeBytes.byteOffset, probeBytes.byteOffset + probeBytes.byteLength),
+          json: async () => ({}),
+        };
+      }
+      if (url === `${slowMirror}${ghUrl}`) {
+        await new Promise((r) => setTimeout(r, 90));
+        return {
+          ok: true,
+          status: 206,
+          statusText: 'Partial Content',
+          headers: {
+            get: (n: string) =>
+              n.toLowerCase() === 'content-range' ? `bytes 0-65535/10485760` : null,
+          },
+          arrayBuffer: async () =>
+            probeBytes.buffer.slice(probeBytes.byteOffset, probeBytes.byteOffset + probeBytes.byteLength),
+          json: async () => ({}),
+        };
+      }
+      return { ok: false, status: 503, statusText: 'Service Unavailable', json: async () => ({}) };
+    };
+
+    const ranked = await rankDownloadCandidates(candidates, ghUrl, mockFetch, {
+      enableMirrorRacing: true,
+      probeTimeoutMs: 2_000,
+    });
+
+    expect(ranked[0].url).toBe(`${fastMirror}${ghUrl}`);
+    expect(ranked[0].sourceLabel).toBe(extractSourceLabel(fastMirror));
+    expect(ranked[0].supportsRange).toBe(true);
+    expect(ranked[0].totalBytes).toBe(10_485_760);
+    expect(ranked[1].url).toBe(`${slowMirror}${ghUrl}`);
+    expect(ranked[ranked.length - 1].url).toBe(ghUrl);
+    expect(ranked[ranked.length - 1].isOfficialDirect).toBe(true);
+  });
+
+  it('downloads 256 KB via concurrent HTTP 206 Range chunks, verifies SHA-256, reports telemetry, and fails over a broken chunk', async () => {
+    const ghUrl =
+      'https://github.com/A1mL3ssNoob/Dynamicode/releases/download/v0.1.9/Dynamicode_0.1.9_x64-setup.exe';
+    const totalSize = 256 * 1024;
+    const payload = Buffer.alloc(totalSize);
+    for (let i = 0; i < totalSize; i += 1) {
+      payload[i] = (i * 31 + 17) & 0xff;
+    }
+    const expectedSha256 = computeSha256(payload);
+
+    const fastMirror = DEFAULT_GITHUB_DOWNLOAD_MIRRORS[1]; // cdn.gh-proxy.org
+    const backupMirror = DEFAULT_GITHUB_DOWNLOAD_MIRRORS[0]; // hk.gh-proxy.com
+    let failedChunk2Once = false;
+    let rangeChunkRequests = 0;
+
+    const rangeFetch: FetchLike = async (input, init) => {
+      const url = String(input);
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      const rangeHeader = headers.Range ?? headers.range;
+
+      // Mirror racing: fastMirror is fastest, backupMirror is slower, others fail
+      const isFast = url === `${fastMirror}${ghUrl}`;
+      const isBackup = url === `${backupMirror}${ghUrl}`;
+      const isDirect = url === ghUrl;
+
+      if (!isFast && !isBackup && !isDirect) {
+        return { ok: false, status: 502, statusText: 'Bad Gateway', json: async () => ({}) };
+      }
+
+      if (!isDirect) {
+        expect(headers.Authorization).toBeUndefined();
+      }
+
+      if (isBackup && rangeHeader === 'bytes=0-65535') {
+        await new Promise((r) => setTimeout(r, 60));
+      } else if (isFast && rangeHeader === 'bytes=0-65535') {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+
+      const match = rangeHeader ? /^bytes=(\d+)-(\d+)$/.exec(rangeHeader) : null;
+      if (!match) {
+        return {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          headers: {
+            get: (n: string) =>
+              n.toLowerCase() === 'content-length' ? String(totalSize) : null,
+          },
+          arrayBuffer: async () =>
+            payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength),
+          json: async () => ({}),
+        };
+      }
+
+      const start = Number.parseInt(match[1], 10);
+      const end = Math.min(totalSize - 1, Number.parseInt(match[2], 10));
+
+      // Inject a single-chunk failure on fastMirror for chunk #2 (offset 65536) to test per-chunk failover
+      if (isFast && start === 65_536 && !failedChunk2Once) {
+        failedChunk2Once = true;
+        return { ok: false, status: 500, statusText: 'Chunk Glitched', json: async () => ({}) };
+      }
+
+      if (rangeHeader !== 'bytes=0-65535') {
+        rangeChunkRequests += 1;
+      }
+
+      const slice = payload.subarray(start, end + 1);
+      return {
+        ok: true,
+        status: 206,
+        statusText: 'Partial Content',
+        headers: {
+          get: (n: string) => {
+            const lower = n.toLowerCase();
+            if (lower === 'content-range') return `bytes ${start}-${end}/${totalSize}`;
+            if (lower === 'content-length') return String(slice.byteLength);
+            return null;
+          },
+        },
+        arrayBuffer: async () =>
+          slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength),
+        json: async () => ({}),
+      };
+    };
+
+    const dir = mkdtempSync(join(tmpdir(), 'dynamic-range-upd-'));
+    try {
+      const mgr = new ReleaseManager({
+        initialState: makeReleaseState(),
+        fetchImpl: rangeFetch,
+      });
+
+      const metaEvents: Array<{
+        progress: number;
+        speedBytesPerSec: number;
+        sourceLabel: string;
+      }> = [];
+
+      const res = await mgr.downloadUpdate({
+        downloadUrl: ghUrl,
+        updatesDir: dir,
+        tag: 'v0.1.9',
+        assetName: 'Dynamicode_0.1.9_x64-setup.exe',
+        expectedSha256,
+        downloadMirror: 'auto',
+        concurrency: 4,
+        chunkSizeBytes: 32 * 1024,
+        token: 'ghp_range_secret',
+        onProgress: (progress, _received, _total, meta) => {
+          if (meta) {
+            metaEvents.push({
+              progress,
+              speedBytesPerSec: meta.speedBytesPerSec,
+              sourceLabel: meta.sourceLabel,
+            });
+          }
+        },
+      });
+
+      expect(failedChunk2Once).toBe(true);
+      expect(rangeChunkRequests).toBe(8); // 256 KB / 32 KB = 8 chunks
+      expect(res.verified).toBe(true);
+      expect(res.usedMirror).toBe(true);
+      expect(res.usedUrl).toBe(`${fastMirror}${ghUrl}`);
+      expect(res.sha256).toBe(expectedSha256);
+      expect(res.bytes).toBe(totalSize);
+      expect(readFileSync(res.downloadedPath).equals(payload)).toBe(true);
+      expect(metaEvents.length).toBeGreaterThanOrEqual(8);
+      expect(metaEvents.some((e) => e.speedBytesPerSec > 0)).toBe(true);
+      expect(metaEvents.some((e) => e.sourceLabel === 'cdn.gh-proxy.org')).toBe(true);
+      expect(metaEvents.some((e) => e.sourceLabel === 'hk.gh-proxy.com')).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('matches hot-update bundle asset and populates availableHot* fields with SHA-256', async () => {
+    const hotSha = computeSha256('hot-tar-gz-0.1.9');
+    const fullSha = computeSha256('full-setup-0.1.9');
+
+    const assets = [
+      {
+        name: 'Dynamicode_0.1.9_x64-setup.exe',
+        size: 160_000_000,
+        browser_download_url:
+          'https://github.com/A1mL3ssNoob/Dynamicode/releases/download/v0.1.9/Dynamicode_0.1.9_x64-setup.exe',
+      },
+      {
+        name: 'dynamicode-v0.1.8-hot.tar.gz',
+        size: 1_200_000,
+        browser_download_url:
+          'https://github.com/A1mL3ssNoob/Dynamicode/releases/download/v0.1.9/dynamicode-v0.1.8-hot.tar.gz',
+      },
+      {
+        name: 'dynamicode-v0.1.9-hot.tar.gz',
+        size: 1_550_000,
+        browser_download_url:
+          'https://github.com/A1mL3ssNoob/Dynamicode/releases/download/v0.1.9/dynamicode-v0.1.9-hot.tar.gz',
+      },
+      {
+        name: 'SHA256SUMS.txt',
+        size: 256,
+        browser_download_url:
+          'https://github.com/A1mL3ssNoob/Dynamicode/releases/download/v0.1.9/SHA256SUMS.txt',
+      },
+    ];
+
+    expect(selectHotUpdateAsset(assets)?.name).toBe('dynamicode-v0.1.9-hot.tar.gz');
+
+    const mockFetch: FetchLike = async (input) => {
+      const url = String(input);
+      if (url.includes('/releases?per_page=15')) {
+        return {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          json: async () => [
+            {
+              tag_name: 'v0.1.9',
+              draft: false,
+              prerelease: false,
+              published_at: '2026-12-22T03:00:00Z',
+              body: '- Incremental hot-update bundle (#9)',
+              assets,
+            },
+          ],
+        };
+      }
+      if (url.endsWith('SHA256SUMS.txt')) {
+        return {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          json: async () => ({}),
+          text: async () =>
+            `${fullSha}  Dynamicode_0.1.9_x64-setup.exe\n${hotSha}  dynamicode-v0.1.9-hot.tar.gz\n`,
+        };
+      }
+      return { ok: false, status: 404, statusText: 'Not Found', json: async () => ({}) };
+    };
+
+    const mgr = new ReleaseManager({
+      initialState: {
+        ...makeReleaseState(),
+        currentVersion: '0.1.8',
+        availableVersion: null,
+      },
+      platform: 'win32',
+      arch: 'x64',
+      fetchImpl: mockFetch,
+    });
+
+    const settings = cloneSeedSettings();
+    settings.release.channel = 'stable';
+
+    const check = await mgr.checkForUpdates(settings);
+    expect(check.online).toBe(true);
+    expect(check.updateAvailable).toBe(true);
+    expect(check.availableAssetName).toBe('Dynamicode_0.1.9_x64-setup.exe');
+    expect(check.availableSha256).toBe(fullSha);
+    expect(check.availableHotAssetName).toBe('dynamicode-v0.1.9-hot.tar.gz');
+    expect(check.availableHotAssetSize).toBe(1_550_000);
+    expect(check.availableHotDownloadUrl).toContain('dynamicode-v0.1.9-hot.tar.gz');
+    expect(check.availableHotSha256).toBe(hotSha);
+
+    const st = mgr.getState();
+    expect(st.availableHotAssetName).toBe('dynamicode-v0.1.9-hot.tar.gz');
+    expect(st.availableHotSha256).toBe(hotSha);
+
+    // Reconciling to 0.1.9 clears both full & hot available fields
+    expect(mgr.reconcileRunningVersion('0.1.9')).toBe(true);
+    expect(mgr.getState().availableHotAssetName).toBeUndefined();
+    expect(mgr.getState().availableHotDownloadUrl).toBeUndefined();
+    expect(mgr.getState().availableHotSha256).toBeUndefined();
   });
 
   it('verifies SHA-256 checksums for buffers and files', async () => {

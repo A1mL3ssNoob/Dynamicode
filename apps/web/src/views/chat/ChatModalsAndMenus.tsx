@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import type { BotMemoryKind } from '@dynamic/protocol';
+import { GitHubRepoPicker } from '../../components/GitHubRepoPicker';
 import { Icon } from '../../components/Icons';
 import {
   ModalShell,
@@ -15,7 +16,7 @@ import {
   MEM_KIND_LABEL,
   patchChatUiState,
 } from './chatHelpers';
-import { pickLocalDirectory } from './MessageAttachments';
+import { basenameOfPath, pickLocalDirectory } from './MessageAttachments';
 
 /* ----------------------------------------------------------- modals */
 
@@ -156,6 +157,17 @@ const NewProjectModal: React.FC<{ modal: ModalState; ctx: AppContextValue }> = (
       const res = await pickLocalDirectory(localPath.trim() || undefined);
       if (res.ok && res.path) {
         setLocalPath(res.path);
+        if (res.detectedRepo && !repo.trim()) {
+          setWithRepo(true);
+          setRepo(res.detectedRepo);
+        }
+        if (!name.trim()) {
+          const suggested =
+            basenameOfPath(res.path) ||
+            (res.detectedRepo?.includes('/') ? res.detectedRepo.split('/')[1] : res.detectedRepo) ||
+            '';
+          if (suggested) setName(suggested);
+        }
       } else if (!res.cancelled && res.error) {
         showToast(res.error);
       }
@@ -256,13 +268,15 @@ const NewProjectModal: React.FC<{ modal: ModalState; ctx: AppContextValue }> = (
 
       {withRepo && (
         <div className="field">
-          <label htmlFor="proj-repo">GitHub 仓库</label>
-          <input
-            id="proj-repo"
-            className="input mono"
-            placeholder="you/repo"
+          <label>GitHub 仓库</label>
+          <GitHubRepoPicker
             value={repo}
-            onChange={(e) => setRepo(e.target.value)}
+            onChange={(next) => {
+              setRepo(next);
+              if (!name.trim() && next.includes('/')) {
+                setName(next.split('/')[1]);
+              }
+            }}
           />
         </div>
       )}

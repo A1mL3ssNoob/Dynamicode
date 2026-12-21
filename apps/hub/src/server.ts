@@ -132,12 +132,13 @@ function execFileCapture(
   file: string,
   args: string[],
   timeoutMs = 120_000,
+  windowsHide = false,
 ): Promise<{ ok: boolean; stdout: string; stderr: string; code: number | null; notFound?: boolean }> {
   return new Promise((resolve) => {
     execFile(
       file,
       args,
-      { timeout: timeoutMs, maxBuffer: 1024 * 1024, windowsHide: false },
+      { timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024, windowsHide },
       (err, stdout, stderr) => {
         const outStr = typeof stdout === 'string' ? stdout : String(stdout ?? '');
         const errStr = typeof stderr === 'string' ? stderr : String(stderr ?? '');
@@ -256,6 +257,51 @@ async function pickNativeDirectory(
   }
 }
 
+export interface GitHubRepoItem {
+  fullName: string;
+  description?: string;
+  isPrivate: boolean;
+  updatedAt?: string;
+}
+
+export function parseGitHubSlugFromRemoteUrl(remoteUrl: string): string | undefined {
+  const trimmed = remoteUrl.trim();
+  if (!trimmed) return undefined;
+  // HTTPS / HTTP: https://github.com/owner/repo(.git)?
+  const httpsMatch = /^https?:\/\/(?:[^@/\s]+@)?github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i.exec(
+    trimmed,
+  );
+  if (httpsMatch?.[1]) return httpsMatch[1];
+  // SSH SCP-like: git@github.com:owner/repo(.git)?
+  const scpMatch = /^git@github\.com:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i.exec(
+    trimmed,
+  );
+  if (scpMatch?.[1]) return scpMatch[1];
+  // SSH URL: ssh://git@github.com/owner/repo(.git)?
+  const sshUrlMatch = /^ssh:\/\/(?:[^@/\s]+@)?github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i.exec(
+    trimmed,
+  );
+  if (sshUrlMatch?.[1]) return sshUrlMatch[1];
+  return undefined;
+}
+
+async function detectGitHubRepoInDirectory(dirPath: string): Promise<string | undefined> {
+  try {
+    const res = await execFileCapture(
+      'git',
+      ['-C', dirPath, 'remote', 'get-url', 'origin'],
+      2_000,
+      true,
+    );
+    if (!res.ok) return undefined;
+    return parseGitHubSlugFromRemoteUrl(res.stdout);
+  } catch {
+    return undefined;
+  }
+}
+
+const GITHUB_REPOS_CACHE_TTL_MS = 60_000;
+
 export interface HubServerOptions {
   /** Override host bind address (defaults to `'127.0.0.1'`) */
   host?: string;
@@ -297,6 +343,10 @@ export interface HubServerOptions {
   updateAgentCli?: (provider: CodingAgentProvider) => Promise<CodingAgentUpdateResult>;
   /** Optional hook invoked on loopback `POST /api/admin/shutdown` instead of only calling `close()` */
   onShutdownRequested?: () => void | Promise<void>;
+  /** Optional runtime version override (used by incremental hot-update bundles) */
+  runningVersionOverride?: string;
+  /** Optional injectable GitHub repos fetcher override (for unit tests) */
+  listGitHubReposOverride?: () => Promise<{ ok: boolean; repos: GitHubRepoItem[]; error?: string }>;
 }
 
 export interface HubServerInstance {
@@ -638,6 +688,11 @@ export async function createHubServer(
       prices: initialSnapshot.modelPrices,
     });
 
+  const effectiveVersion =
+    options.runningVersionOverride?.trim() ||
+    env.DYNAMIC_RUNNING_VERSION?.trim() ||
+    HUB_VERSION;
+
   const integrationsGateway: DefaultIntegrationsGateway = createIntegrationsGateway({
     settings: initialSnapshot.settings,
     integrations: initialSnapshot.integrations,
@@ -647,7 +702,7 @@ export async function createHubServer(
         env.DYNAMIC_RELEASE_REPO ||
         initialSnapshot.release.repo ||
         DEFAULT_RELEASE_REPO,
-      runningVersion: HUB_VERSION,
+      runningVersion: effectiveVersion,
       currentBuildTag: env.DYNAMIC_BUILD_TAG,
       ...(options.fetchImpl
         ? { fetchImpl: options.fetchImpl as unknown as FetchLike }
@@ -675,8 +730,17 @@ export async function createHubServer(
           availableAssetSize: reconciledRelease.availableAssetSize ?? null,
           availableDownloadUrl: reconciledRelease.availableDownloadUrl ?? null,
           availableSha256: reconciledRelease.availableSha256 ?? null,
+          availableHotAssetName: reconciledRelease.availableHotAssetName ?? null,
+          availableHotAssetSize: reconciledRelease.availableHotAssetSize ?? null,
+          availableHotDownloadUrl: reconciledRelease.availableHotDownloadUrl ?? null,
+          availableHotSha256: reconciledRelease.availableHotSha256 ?? null,
+          updateKind: reconciledRelease.updateKind ?? null,
           downloadedPath: reconciledRelease.downloadedPath ?? null,
           downloadProgress: reconciledRelease.downloadProgress ?? null,
+          downloadSpeedBps: reconciledRelease.downloadSpeedBps ?? null,
+          downloadedBytes: reconciledRelease.downloadedBytes ?? null,
+          downloadTotalBytes: reconciledRelease.downloadTotalBytes ?? null,
+          activeDownloadSource: reconciledRelease.activeDownloadSource ?? null,
           phase: reconciledRelease.phase,
           error: reconciledRelease.error ?? null,
           keptVersions: reconciledRelease.keptVersions,
@@ -881,6 +945,7 @@ export async function createHubServer(
     syncLiveCatalog,
     updateAgentCli: options.updateAgentCli,
     broadcast: broadcastToWeb,
+    env,
   });
 
   // Subscribe Kernel EventBus -> Web `/ws` realtime broadcast
@@ -929,6 +994,94 @@ export async function createHubServer(
       }
     }
     return cachedClis;
+  };
+
+  // Cached GitHub repository list (60s TTL, bypassed with ?refresh=1)
+  let cachedGitHubRepos: GitHubRepoItem[] | null = null;
+  let cachedGitHubReposAt = 0;
+  let gitHubReposInFlight: Promise<{ ok: boolean; repos: GitHubRepoItem[]; error?: string }> | null =
+    null;
+
+  const listGitHubRepos = async (
+    forceRefresh = false,
+  ): Promise<{ ok: boolean; repos: GitHubRepoItem[]; error?: string }> => {
+    if (
+      !forceRefresh &&
+      cachedGitHubRepos &&
+      Date.now() - cachedGitHubReposAt < GITHUB_REPOS_CACHE_TTL_MS
+    ) {
+      return { ok: true, repos: cachedGitHubRepos };
+    }
+    if (gitHubReposInFlight && !forceRefresh) {
+      return gitHubReposInFlight;
+    }
+
+    const run = (async (): Promise<{ ok: boolean; repos: GitHubRepoItem[]; error?: string }> => {
+      if (options.listGitHubReposOverride) {
+        const res = await options.listGitHubReposOverride();
+        if (res.ok) {
+          cachedGitHubRepos = res.repos;
+          cachedGitHubReposAt = Date.now();
+        }
+        return res;
+      }
+
+      const r = await execFileCapture(
+        'gh',
+        ['repo', 'list', '--limit', '60', '--json', 'nameWithOwner,description,isPrivate,updatedAt'],
+        10_000,
+        true,
+      );
+      if (!r.ok) {
+        const errText = r.notFound
+          ? '未检测到 GitHub CLI (gh)，请先安装并运行 gh auth login'
+          : (r.stderr.trim() || '读取 GitHub 仓库列表失败，请确认 gh 已登录');
+        return { ok: false, repos: [], error: errText };
+      }
+
+      try {
+        const raw = JSON.parse(r.stdout || '[]');
+        if (!Array.isArray(raw)) {
+          return { ok: false, repos: [], error: 'gh repo list 返回格式无效' };
+        }
+        const repos: GitHubRepoItem[] = [];
+        for (const item of raw) {
+          if (!item || typeof item !== 'object') continue;
+          const rec = item as Record<string, unknown>;
+          const fullName = typeof rec.nameWithOwner === 'string' ? rec.nameWithOwner.trim() : '';
+          if (!fullName) continue;
+          const description =
+            typeof rec.description === 'string' && rec.description.trim()
+              ? rec.description.trim()
+              : undefined;
+          const isPrivate = rec.isPrivate === true;
+          const updatedAt =
+            typeof rec.updatedAt === 'string' && rec.updatedAt.trim()
+              ? rec.updatedAt.trim()
+              : undefined;
+          repos.push({
+            fullName,
+            ...(description ? { description } : {}),
+            isPrivate,
+            ...(updatedAt ? { updatedAt } : {}),
+          });
+        }
+        cachedGitHubRepos = repos;
+        cachedGitHubReposAt = Date.now();
+        return { ok: true, repos };
+      } catch {
+        return { ok: false, repos: [], error: '解析 gh repo list 输出失败' };
+      }
+    })();
+
+    gitHubReposInFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (gitHubReposInFlight === run) {
+        gitHubReposInFlight = null;
+      }
+    }
   };
 
   const staticDir = options.staticDir ?? DEFAULT_STATIC_DIR;
@@ -984,7 +1137,7 @@ export async function createHubServer(
       sendJson(req, res, 200, {
         ok: true,
         status: 'ok',
-        version: HUB_VERSION,
+        version: effectiveVersion,
         channel: kernel.config.channel,
         mode: snap.mode,
         host,
@@ -1193,7 +1346,12 @@ export async function createHubServer(
           ? body.initialDir.trim()
           : undefined;
       const picked = await pickNativeDirectory(initialDir);
-      sendJson(req, res, 200, picked);
+      const detectedRepo =
+        picked.ok && picked.path ? await detectGitHubRepoInDirectory(picked.path) : undefined;
+      sendJson(req, res, 200, {
+        ...picked,
+        ...(detectedRepo ? { detectedRepo } : {}),
+      });
       return;
     }
 
@@ -1227,6 +1385,13 @@ export async function createHubServer(
         clis,
         updatedAt: new Date(cachedClisAt || Date.now()).toISOString(),
       });
+      return;
+    }
+
+    if (pathname === '/api/github/repos' && method === 'GET') {
+      const refresh = parsedUrl.searchParams.get('refresh') === '1';
+      const result = await listGitHubRepos(refresh);
+      sendJson(req, res, 200, result);
       return;
     }
 

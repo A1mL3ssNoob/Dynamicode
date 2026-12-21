@@ -66,6 +66,7 @@ export async function uploadComposerFile(file: File): Promise<MessageAttachment>
 export interface PickDirResponse {
   ok: boolean;
   path?: string | null;
+  detectedRepo?: string;
   cancelled?: boolean;
   error?: string;
 }

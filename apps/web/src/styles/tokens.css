@@ -409,7 +409,7 @@ svg.i.lg { width: 20px; height: 20px; }
 @keyframes pop { from { opacity: 0; transform: translateY(-4px) scale(.98); } to { opacity: 1; transform: none; } }
 .menu-item { display: flex; align-items: center; gap: 10px; width: 100%; padding: 7px 10px; border-radius: var(--r-md); color: var(--text-100); text-align: left; min-height: 34px; }
 .menu-item:hover, .menu-item.kb { background: var(--bg-300); color: var(--text-0); }
-.menu-item .check { margin-left: auto; color: var(--text-0); }
+.menu-item .check { margin-left: auto; color: var(--text-0); flex: none; display: inline-grid; place-items: center; }
 .menu-item .sub { margin-left: auto; color: var(--text-300); }
 .menu-item.danger { color: var(--danger); }
 .menu-item[disabled] { opacity: 0.45; pointer-events: none; }
@@ -586,12 +586,16 @@ textarea.input { height: auto; padding: 10px 12px; resize: none; line-height: 1.
 .right .seg, .right .tabs button.on { background: var(--bg-300); }
 
 /* model picker: vendor column | that vendor's models */
-.menu:has(.mp) { max-width: none; }
-.mp { display: flex; gap: 6px; }
+.menu:has(.mp) { max-width: min(520px, calc(100vw - 16px)); }
+.mp { display: flex; gap: 6px; min-width: 0; }
 .mp-v { width: 150px; flex: none; display: flex; flex-direction: column; gap: 2px; padding-right: 6px; border-right: 0.5px solid var(--border-strong); }
 .mp-vend { display: flex; align-items: center; gap: 8px; min-height: 34px; padding: 7px 8px 7px 10px; border-radius: var(--r-md); color: var(--text-100); text-align: left; }
 .mp-vend:hover, .mp-vend.on { background: var(--bg-300); color: var(--text-0); }
 .mp-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex: none; }
-.mp-m { width: 270px; }
-.mp-pane { display: none; flex-direction: column; }
+.mp-m { min-width: 300px; max-width: 340px; flex: 1 1 auto; }
+.mp-pane { display: none; flex-direction: column; min-width: 0; }
 .mp-pane.on { display: flex; }
+.mp-pane .menu-item { gap: 8px; }
+.mp-name { flex: 1 1 auto; min-width: 120px; }
+.mp-pane .menu-item .mp-note { flex: 0 1 auto; margin-left: 0; max-width: 110px; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mp-pane .menu-item .check { margin-left: 0; }

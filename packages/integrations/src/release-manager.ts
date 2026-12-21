@@ -1,6 +1,6 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { createReadStream, createWriteStream, unlinkSync } from 'node:fs';
-import { mkdir, rename, rm } from 'node:fs/promises';
+import { mkdir, open, rename, rm } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { z } from 'zod';
 import type { AppSettings, ReleaseEntry, ReleaseState } from '@dynamic/protocol';
@@ -8,10 +8,181 @@ import type { AppSettings, ReleaseEntry, ReleaseState } from '@dynamic/protocol'
 export const DEFAULT_RELEASE_REPO = 'A1mL3ssNoob/Dynamicode';
 
 export const DEFAULT_GITHUB_DOWNLOAD_MIRRORS = [
-  'https://gh-proxy.org/',
-  'https://gh-proxy.com/',
   'https://hk.gh-proxy.com/',
+  'https://cdn.gh-proxy.org/',
+  'https://edgeone.gh-proxy.org/',
+  'https://gh-proxy.com/',
+  'https://gh-proxy.org/',
 ] as const;
+
+const DEFAULT_CONCURRENCY = 6;
+const DEFAULT_CHUNK_SIZE_BYTES = 2 * 1024 * 1024;
+const DEFAULT_MIN_CHUNKED_BYTES = 4 * 1024 * 1024;
+const DEFAULT_PROBE_TIMEOUT_MS = 3_500;
+const PROBE_RANGE_BYTES = 65_536;
+const CHUNK_TIMEOUT_MS = 25_000;
+const MAX_CHUNK_RETRIES = 2;
+
+/**
+ * Extract a concise human-readable host label from a download URL
+ * (e.g. `hk.gh-proxy.com` or `github.com`).
+ */
+export function extractSourceLabel(url: string): string {
+  try {
+    const parsed = new URL(url.trim());
+    return parsed.hostname || url;
+  } catch {
+    return url;
+  }
+}
+
+function parseContentRangeTotal(headerValue: string | null | undefined): number | null {
+  if (!headerValue) return null;
+  const match = /bytes\s+\d+-\d+\/(\d+)/i.exec(headerValue);
+  if (!match) return null;
+  const total = Number.parseInt(match[1], 10);
+  return Number.isFinite(total) && total > 0 ? total : null;
+}
+
+export interface RankedDownloadCandidate {
+  url: string;
+  isOfficialDirect: boolean;
+  sourceLabel: string;
+  supportsRange: boolean;
+  totalBytes: number | null;
+  speedBytesPerSec: number;
+  probed: boolean;
+}
+
+export interface RankCandidatesOptions {
+  enableMirrorRacing?: boolean;
+  probeTimeoutMs?: number;
+}
+
+async function readResponseBytesBounded(
+  response: FetchLikeResponse,
+  maxBytes: number,
+): Promise<number> {
+  if (response.body && typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader();
+    let total = 0;
+    try {
+      while (total < maxBytes) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) total += value.byteLength;
+      }
+      await reader.cancel().catch(() => undefined);
+    } finally {
+      reader.releaseLock();
+    }
+    return total;
+  }
+  if (typeof response.arrayBuffer === 'function') {
+    const ab = await response.arrayBuffer();
+    return Math.min(ab.byteLength, maxBytes);
+  }
+  return 0;
+}
+
+/**
+ * Probe mirror candidates in parallel using lightweight `Range: bytes=0-65535` requests
+ * (no `Authorization` header), rank responding mirrors fastest-first, and always keep
+ * the official GitHub direct URL as the guaranteed final fallback.
+ */
+export async function rankDownloadCandidates(
+  candidates: readonly string[],
+  originalUrl: string,
+  fetchImpl: FetchLike,
+  options: RankCandidatesOptions = {},
+): Promise<RankedDownloadCandidate[]> {
+  const deduped: string[] = [];
+  for (const url of candidates) {
+    if (url && !deduped.includes(url)) deduped.push(url);
+  }
+
+  const mirrorUrls = deduped.filter((u) => u !== originalUrl);
+  const hasDirect = deduped.includes(originalUrl);
+  const enableRacing = options.enableMirrorRacing !== false;
+  const probeTimeoutMs = options.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
+
+  if (!enableRacing || mirrorUrls.length < 2) {
+    return deduped.map((url) => ({
+      url,
+      isOfficialDirect: url === originalUrl,
+      sourceLabel: extractSourceLabel(url),
+      supportsRange: false,
+      totalBytes: null,
+      speedBytesPerSec: 0,
+      probed: false,
+    }));
+  }
+
+  const probeResults = await Promise.all(
+    mirrorUrls.map(async (url): Promise<RankedDownloadCandidate | null> => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), probeTimeoutMs);
+      const startedAt = Date.now();
+      try {
+        // SECURITY: never attach Authorization headers to mirror probes.
+        const res = await fetchImpl(url, {
+          headers: {
+            Accept: 'application/octet-stream, */*',
+            'User-Agent': 'Dynamicode-Updater',
+            Range: `bytes=0-${PROBE_RANGE_BYTES - 1}`,
+          },
+          signal: controller.signal,
+        });
+        if (!res.ok || (res.status !== 200 && res.status !== 206)) {
+          return null;
+        }
+        const readBytes = await readResponseBytesBounded(res, PROBE_RANGE_BYTES);
+        const elapsedSec = Math.max(0.001, (Date.now() - startedAt) / 1000);
+        const rangeTotal =
+          res.status === 206
+            ? parseContentRangeTotal(res.headers?.get('content-range'))
+            : null;
+        const lenHeader = res.headers?.get('content-length');
+        const parsedLen = lenHeader ? Number.parseInt(lenHeader, 10) : Number.NaN;
+        const totalBytes =
+          rangeTotal ?? (Number.isFinite(parsedLen) && parsedLen > 0 ? parsedLen : null);
+        const supportsRange = res.status === 206 && rangeTotal !== null;
+
+        return {
+          url,
+          isOfficialDirect: false,
+          sourceLabel: extractSourceLabel(url),
+          supportsRange,
+          totalBytes,
+          speedBytesPerSec: readBytes > 0 ? readBytes / elapsedSec : 0,
+          probed: true,
+        };
+      } catch {
+        return null;
+      } finally {
+        clearTimeout(timer);
+      }
+    }),
+  );
+
+  const rankedMirrors = probeResults
+    .filter((r): r is RankedDownloadCandidate => r !== null)
+    .sort((a, b) => b.speedBytesPerSec - a.speedBytesPerSec);
+
+  const out: RankedDownloadCandidate[] = [...rankedMirrors];
+  if (hasDirect) {
+    out.push({
+      url: originalUrl,
+      isOfficialDirect: true,
+      sourceLabel: extractSourceLabel(originalUrl),
+      supportsRange: false,
+      totalBytes: null,
+      speedBytesPerSec: 0,
+      probed: false,
+    });
+  }
+  return out;
+}
 
 const MIRRORABLE_GITHUB_HOSTS = new Set(['github.com', 'objects.githubusercontent.com']);
 
@@ -121,11 +292,20 @@ export interface ReleaseCheckResult {
   availableAssetSize?: number;
   availableDownloadUrl?: string;
   availableSha256?: string;
+  availableHotAssetName?: string;
+  availableHotAssetSize?: number;
+  availableHotDownloadUrl?: string;
+  availableHotSha256?: string;
   notes: string[];
   releases: ReleaseEntry[];
   latestEntry?: ReleaseEntry;
   lastCheckedAt: string;
   error?: string;
+}
+
+export interface DownloadProgressMeta {
+  speedBytesPerSec: number;
+  sourceLabel: string;
 }
 
 export interface DownloadUpdateOptions {
@@ -136,9 +316,18 @@ export interface DownloadUpdateOptions {
   expectedSha256?: string;
   expectedSize?: number;
   downloadMirror?: string;
+  concurrency?: number;
+  chunkSizeBytes?: number;
+  enableMirrorRacing?: boolean;
+  probeTimeoutMs?: number;
   token?: string;
   timeoutMs?: number;
-  onProgress?: (progress: number, receivedBytes: number, totalBytes: number | null) => void;
+  onProgress?: (
+    progress: number,
+    receivedBytes: number,
+    totalBytes: number | null,
+    meta?: DownloadProgressMeta,
+  ) => void;
 }
 
 export interface DownloadUpdateResult {
@@ -563,6 +752,57 @@ export function selectPlatformReleaseAsset(
 }
 
 /**
+ * Select the best matching incremental hot-update bundle asset
+ * (`dynamicode-v*-hot.tar.gz` or `*-hot.tar.gz`), picking the highest semver.
+ */
+export function selectHotUpdateAsset(
+  assets: readonly GitHubReleaseAssetRaw[],
+): ReleaseAssetInfo | undefined {
+  const candidates = assets.filter(
+    (a): a is GitHubReleaseAssetRaw & { browser_download_url: string } => {
+      if (typeof a.browser_download_url !== 'string' || a.browser_download_url.length === 0) {
+        return false;
+      }
+      const lower = a.name.toLowerCase();
+      return /^dynamicode-v.+-hot\.tar\.gz$/.test(lower) || lower.endsWith('-hot.tar.gz');
+    },
+  );
+
+  if (candidates.length === 0) return undefined;
+
+  const scored = candidates
+    .map((asset) => {
+      const lower = asset.name.toLowerCase();
+      const canonicalBonus = /^dynamicode-v.+-hot\.tar\.gz$/.test(lower) ? 1 : 0;
+      const version = extractSemverFromAssetName(asset.name);
+      return { asset, canonicalBonus, version };
+    })
+    .sort((a, b) => {
+      if (a.version && b.version) {
+        const cmp = compareSemver(b.version, a.version);
+        if (cmp !== 0) return cmp;
+      } else if (b.version && !a.version) {
+        return 1;
+      } else if (a.version && !b.version) {
+        return -1;
+      }
+      if (b.canonicalBonus !== a.canonicalBonus) {
+        return b.canonicalBonus - a.canonicalBonus;
+      }
+      return b.asset.name.localeCompare(a.asset.name);
+    });
+
+  const chosen = scored[0];
+  return {
+    name: chosen.asset.name,
+    size: chosen.asset.size ?? 0,
+    downloadUrl: chosen.asset.browser_download_url,
+    digest: chosen.asset.digest,
+    ...(chosen.version ? { version: chosen.version } : {}),
+  };
+}
+
+/**
  * Compute lowercase hex SHA-256 digest of a buffer or UTF-8 string.
  */
 export function computeSha256(input: string | Uint8Array | Buffer): string {
@@ -767,6 +1007,52 @@ async function closeWriteStream(stream: ReturnType<typeof createWriteStream>): P
   });
 }
 
+async function readFullResponseBuffer(response: FetchLikeResponse): Promise<Buffer> {
+  if (response.body && typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader();
+    const parts: Buffer[] = [];
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          parts.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return parts.length === 1 ? parts[0] : Buffer.concat(parts);
+  }
+  if (typeof response.arrayBuffer === 'function') {
+    return Buffer.from(await response.arrayBuffer());
+  }
+  throw new Error('下载响应缺少可读字节流 (body / arrayBuffer)');
+}
+
+class RollingSpeedTracker {
+  private readonly samples: Array<{ at: number; bytes: number }> = [];
+  private readonly startedAt = Date.now();
+  private totalBytes = 0;
+
+  record(bytes: number): number {
+    const now = Date.now();
+    this.totalBytes += bytes;
+    this.samples.push({ at: now, bytes });
+    const cutoff = now - 2_000;
+    while (this.samples.length > 1 && this.samples[0].at < cutoff) {
+      this.samples.shift();
+    }
+    if (this.samples.length >= 2) {
+      const spanSec = Math.max(0.05, (now - this.samples[0].at) / 1000);
+      const windowBytes = this.samples.reduce((sum, s) => sum + s.bytes, 0);
+      return Math.round(windowBytes / spanSec);
+    }
+    const totalSec = Math.max(0.05, (now - this.startedAt) / 1000);
+    return Math.round(this.totalBytes / totalSec);
+  }
+}
+
 /**
  * Self-Update & Rollback Manager (docs/04-dogfooding-and-release.md).
  *
@@ -857,6 +1143,10 @@ export class ReleaseManager {
       this.state.availableAssetSize !== undefined ||
       this.state.availableDownloadUrl !== undefined ||
       this.state.availableSha256 !== undefined ||
+      this.state.availableHotAssetName !== undefined ||
+      this.state.availableHotAssetSize !== undefined ||
+      this.state.availableHotDownloadUrl !== undefined ||
+      this.state.availableHotSha256 !== undefined ||
       this.state.downloadedPath !== undefined ||
       this.state.downloadProgress !== undefined ||
       this.state.phase === 'ready' ||
@@ -868,6 +1158,9 @@ export class ReleaseManager {
       const assetVersion =
         (this.state.availableAssetName
           ? extractSemverFromAssetName(this.state.availableAssetName)
+          : null) ??
+        (this.state.availableHotAssetName
+          ? extractSemverFromAssetName(this.state.availableHotAssetName)
           : null) ??
         (this.state.downloadedPath
           ? extractSemverFromAssetName(this.state.downloadedPath)
@@ -889,15 +1182,11 @@ export class ReleaseManager {
             // Best-effort cleanup; ignore missing file or permission errors.
           }
         }
-        this.state.availableVersion = null;
-        this.state.availableTag = undefined;
-        this.state.availableUrl = undefined;
-        this.state.availableAssetName = undefined;
-        this.state.availableAssetSize = undefined;
-        this.state.availableDownloadUrl = undefined;
-        this.state.availableSha256 = undefined;
+        this.clearAvailableMetadata();
+        this.clearDownloadTelemetry();
         this.state.downloadedPath = undefined;
         this.state.downloadProgress = undefined;
+        this.state.updateKind = null;
         this.state.phase = null;
         this.state.error = null;
         changed = true;
@@ -905,6 +1194,27 @@ export class ReleaseManager {
     }
 
     return changed;
+  }
+
+  private clearAvailableMetadata(): void {
+    this.state.availableVersion = null;
+    this.state.availableTag = undefined;
+    this.state.availableUrl = undefined;
+    this.state.availableAssetName = undefined;
+    this.state.availableAssetSize = undefined;
+    this.state.availableDownloadUrl = undefined;
+    this.state.availableSha256 = undefined;
+    this.state.availableHotAssetName = undefined;
+    this.state.availableHotAssetSize = undefined;
+    this.state.availableHotDownloadUrl = undefined;
+    this.state.availableHotSha256 = undefined;
+  }
+
+  private clearDownloadTelemetry(): void {
+    this.state.downloadSpeedBps = null;
+    this.state.downloadedBytes = null;
+    this.state.downloadTotalBytes = null;
+    this.state.activeDownloadSource = null;
   }
 
   getState(): ReleaseState {
@@ -1085,13 +1395,8 @@ export class ReleaseManager {
       this.state.lastCheckedAt = nowIso;
 
       if (eligible.length === 0) {
-        this.state.availableVersion = null;
-        this.state.availableTag = undefined;
-        this.state.availableUrl = undefined;
-        this.state.availableAssetName = undefined;
-        this.state.availableAssetSize = undefined;
-        this.state.availableDownloadUrl = undefined;
-        this.state.availableSha256 = undefined;
+        this.clearAvailableMetadata();
+        this.clearDownloadTelemetry();
         this.state.phase = null;
         this.state.error = null;
 
@@ -1112,12 +1417,15 @@ export class ReleaseManager {
       const resolvedCandidates = eligible
         .map((rel) => {
           const matchedAsset = selectPlatformReleaseAsset(rel.assets ?? [], platform, arch);
-          const effectiveVer = resolveReleaseEffectiveVersion(rel, matchedAsset);
-          return { rel, matchedAsset, effectiveVer };
+          const hotAsset = selectHotUpdateAsset(rel.assets ?? []);
+          const effectiveVer = resolveReleaseEffectiveVersion(rel, matchedAsset ?? hotAsset);
+          return { rel, matchedAsset, hotAsset, effectiveVer };
         })
         .sort(compareResolvedReleasesDesc);
 
-      const releases = resolvedCandidates.map((c) => toReleaseEntry(c.rel, c.matchedAsset));
+      const releases = resolvedCandidates.map((c) =>
+        toReleaseEntry(c.rel, c.matchedAsset ?? c.hotAsset),
+      );
       this.state.releases = releases;
 
       const top = resolvedCandidates[0];
@@ -1125,24 +1433,24 @@ export class ReleaseManager {
       const latestEntry = releases[0];
       const latestVer = top.effectiveVer;
       const matchedAsset = top.matchedAsset;
+      const hotAsset = top.hotAsset;
       const isNewer = isReleaseNewer(
         latest.tag_name,
         this.state.currentVersion,
         buildTag,
-        matchedAsset?.version,
+        matchedAsset?.version ?? hotAsset?.version,
       );
 
-      const expectedSha256 = await this.fetchExpectedSha256(
-        latest.assets ?? [],
-        matchedAsset,
-        headers,
-        controller.signal,
-      );
+      const [expectedSha256, expectedHotSha256] = await Promise.all([
+        this.fetchExpectedSha256(latest.assets ?? [], matchedAsset, headers, controller.signal),
+        this.fetchExpectedSha256(latest.assets ?? [], hotAsset, headers, controller.signal),
+      ]);
 
       if (isNewer) {
         const sameTargetAlreadyDownloaded =
           this.state.availableTag === latest.tag_name &&
-          this.state.availableAssetName === matchedAsset?.name &&
+          (this.state.availableAssetName === matchedAsset?.name ||
+            this.state.availableHotAssetName === hotAsset?.name) &&
           Boolean(this.state.downloadedPath);
 
         this.state.availableVersion = latestVer;
@@ -1153,23 +1461,24 @@ export class ReleaseManager {
         this.state.availableAssetSize = matchedAsset?.size;
         this.state.availableDownloadUrl = matchedAsset?.downloadUrl;
         this.state.availableSha256 = expectedSha256;
+        this.state.availableHotAssetName = hotAsset?.name;
+        this.state.availableHotAssetSize = hotAsset?.size;
+        this.state.availableHotDownloadUrl = hotAsset?.downloadUrl;
+        this.state.availableHotSha256 = expectedHotSha256;
         if (!sameTargetAlreadyDownloaded) {
           this.state.downloadedPath = undefined;
           this.state.downloadProgress = undefined;
+          this.clearDownloadTelemetry();
           this.state.phase = null;
         } else {
           this.state.phase = 'ready';
         }
       } else {
-        this.state.availableVersion = null;
-        this.state.availableTag = undefined;
-        this.state.availableUrl = undefined;
-        this.state.availableAssetName = undefined;
-        this.state.availableAssetSize = undefined;
-        this.state.availableDownloadUrl = undefined;
-        this.state.availableSha256 = undefined;
+        this.clearAvailableMetadata();
+        this.clearDownloadTelemetry();
         this.state.downloadedPath = undefined;
         this.state.downloadProgress = undefined;
+        this.state.updateKind = null;
         this.state.phase = null;
       }
       this.state.error = null;
@@ -1192,6 +1501,14 @@ export class ReleaseManager {
             }
           : {}),
         ...(isNewer && expectedSha256 ? { availableSha256: expectedSha256 } : {}),
+        ...(isNewer && hotAsset
+          ? {
+              availableHotAssetName: hotAsset.name,
+              availableHotAssetSize: hotAsset.size,
+              availableHotDownloadUrl: hotAsset.downloadUrl,
+            }
+          : {}),
+        ...(isNewer && expectedHotSha256 ? { availableHotSha256: expectedHotSha256 } : {}),
         notes: latestEntry.notes,
         releases,
         latestEntry,
@@ -1276,57 +1593,281 @@ export class ReleaseManager {
     this.state.phase = 'downloading';
     this.state.downloadProgress = 0;
     this.state.downloadedPath = undefined;
+    this.clearDownloadTelemetry();
     this.state.error = null;
 
-    const candidates = buildMirrorDownloadUrls(downloadUrl, options.downloadMirror);
+    const rawCandidates = buildMirrorDownloadUrls(downloadUrl, options.downloadMirror);
+    const rankedCandidates = await rankDownloadCandidates(
+      rawCandidates,
+      downloadUrl,
+      this.fetchImpl,
+      {
+        enableMirrorRacing: options.enableMirrorRacing,
+        probeTimeoutMs: options.probeTimeoutMs,
+      },
+    );
+
     const timeoutMs = options.timeoutMs ?? this.downloadTimeoutMs;
+    const concurrency = Math.max(
+      1,
+      Math.min(16, Math.floor(options.concurrency ?? DEFAULT_CONCURRENCY)),
+    );
+    const chunkSizeBytes = Math.max(
+      1024,
+      Math.floor(options.chunkSizeBytes ?? DEFAULT_CHUNK_SIZE_BYTES),
+    );
+    const minChunkedBytes =
+      options.chunkSizeBytes !== undefined ? chunkSizeBytes * 2 : DEFAULT_MIN_CHUNKED_BYTES;
+    const fallbackSize =
+      typeof options.expectedSize === 'number' && options.expectedSize > 0
+        ? options.expectedSize
+        : typeof this.state.availableAssetSize === 'number' && this.state.availableAssetSize > 0
+          ? this.state.availableAssetSize
+          : null;
 
     let lastError: Error | null = null;
     let directSha256Error: Error | null = null;
 
-    for (const candidateUrl of candidates) {
-      const isOfficialDirect = candidateUrl === downloadUrl;
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-      let writeStream: ReturnType<typeof createWriteStream> | null = null;
+    const reportProgress = (
+      progress: number,
+      receivedBytes: number,
+      totalBytes: number | null,
+      speedBytesPerSec: number,
+      sourceLabel: string,
+    ): void => {
+      this.state.downloadProgress = progress;
+      this.state.downloadSpeedBps = speedBytesPerSec;
+      this.state.downloadedBytes = receivedBytes;
+      this.state.downloadTotalBytes = totalBytes;
+      this.state.activeDownloadSource = sourceLabel;
+      options.onProgress?.(progress, receivedBytes, totalBytes, {
+        speedBytesPerSec,
+        sourceLabel,
+      });
+    };
+
+    const finalizeAndVerify = async (
+      receivedBytes: number,
+      totalBytes: number | null,
+      candidateUrl: string,
+      isOfficialDirect: boolean,
+      sourceLabel: string,
+      speedBytesPerSec: number,
+    ): Promise<DownloadUpdateResult> => {
+      const sha256 = await computeFileSha256(partPath);
+      let verified = false;
+
+      if (expectedSha256) {
+        const check = verifySha256Digest(sha256, expectedSha256);
+        if (!check.valid) {
+          await rm(partPath, { force: true });
+          const integrityErr = new Error(
+            `更新包 SHA-256 校验失败 (${safeAssetName}): 期望 ${check.expected}，实际 ${check.actual}`,
+          );
+          if (isOfficialDirect) {
+            directSha256Error = integrityErr;
+          }
+          throw integrityErr;
+        }
+        verified = true;
+      }
+
+      await rm(targetPath, { force: true });
+      await rename(partPath, targetPath);
+
+      this.state.downloadedPath = targetPath;
+      this.state.phase = 'ready';
+      this.state.error = null;
+      reportProgress(1, receivedBytes, totalBytes ?? receivedBytes, speedBytesPerSec, sourceLabel);
+
+      return {
+        downloadedPath: targetPath,
+        sha256,
+        bytes: receivedBytes,
+        verified,
+        usedUrl: candidateUrl,
+        usedMirror: !isOfficialDirect,
+      };
+    };
+
+    const downloadChunkedFromRange = async (
+      primaryCandidate: RankedDownloadCandidate,
+      candidateIndex: number,
+      totalBytes: number,
+      initialChunk0?: Buffer,
+    ): Promise<DownloadUpdateResult> => {
+      const fetchImpl = this.fetchImpl!;
+      const pool: RankedDownloadCandidate[] = [
+        primaryCandidate,
+        ...rankedCandidates.slice(candidateIndex + 1),
+      ];
+      const directInPool = rankedCandidates.find((c) => c.isOfficialDirect);
+      if (directInPool && !pool.some((c) => c.url === directInPool.url)) {
+        pool.push(directInPool);
+      }
+
+      const chunks: Array<{ start: number; end: number }> = [];
+      for (let start = 0; start < totalBytes; start += chunkSizeBytes) {
+        const end = Math.min(totalBytes - 1, start + chunkSizeBytes - 1);
+        chunks.push({ start, end });
+      }
+
+      const fileHandle = await open(partPath, 'w');
+      const speedTracker = new RollingSpeedTracker();
+      const abortAll = new AbortController();
+      let receivedBytes = 0;
+      let startQueueIdx = 0;
+      let activeSource = primaryCandidate.sourceLabel;
 
       try {
-        await rm(partPath, { force: true }).catch(() => undefined);
-        this.state.downloadProgress = 0;
-
-        const headers: Record<string, string> = {
-          Accept: 'application/octet-stream, */*',
-          'User-Agent': 'Dynamicode-Updater',
-        };
-        // SECURITY: never send GitHub Authorization tokens to third-party mirrors.
-        if (options.token && isOfficialDirect) {
-          headers.Authorization = `Bearer ${options.token}`;
-        }
-
-        const response = await this.fetchImpl(candidateUrl, {
-          headers,
-          signal: controller.signal,
-        });
-
-        if (!response.ok) {
-          throw new Error(
-            `下载更新包失败 (${candidateUrl}): HTTP ${response.status} ${response.statusText}`,
+        if (initialChunk0 && initialChunk0.byteLength === chunks[0].end - chunks[0].start + 1) {
+          await fileHandle.write(initialChunk0, 0, initialChunk0.byteLength, 0);
+          receivedBytes += initialChunk0.byteLength;
+          startQueueIdx = 1;
+          const speed = speedTracker.record(initialChunk0.byteLength);
+          reportProgress(
+            Math.min(1, receivedBytes / totalBytes),
+            receivedBytes,
+            totalBytes,
+            speed,
+            activeSource,
           );
         }
 
-        const headerLenRaw = response.headers?.get('content-length');
-        const headerLen = headerLenRaw ? Number.parseInt(headerLenRaw, 10) : Number.NaN;
-        const fallbackSize = options.expectedSize ?? this.state.availableAssetSize;
-        const totalBytes =
-          Number.isFinite(headerLen) && headerLen > 0
-            ? headerLen
-            : typeof fallbackSize === 'number' && fallbackSize > 0
-              ? fallbackSize
-              : null;
+        let nextIdx = startQueueIdx;
+        let firstWorkerError: Error | null = null;
+        const perChunkTimeout = Math.min(timeoutMs, CHUNK_TIMEOUT_MS);
 
-        writeStream = createWriteStream(partPath);
-        let receivedBytes = 0;
+        const fetchSingleChunk = async (start: number, end: number): Promise<{
+          buf: Buffer;
+          sourceLabel: string;
+        }> => {
+          const expectedLen = end - start + 1;
+          let chunkErr: Error | null = null;
 
+          for (let attempt = 0; attempt <= MAX_CHUNK_RETRIES; attempt += 1) {
+            if (abortAll.signal.aborted) {
+              throw new Error('分片下载已中止');
+            }
+
+            const chosen =
+              attempt === MAX_CHUNK_RETRIES && directInPool
+                ? directInPool
+                : pool[Math.min(attempt, pool.length - 1)];
+
+            const chunkController = new AbortController();
+            const onAbortAll = () => chunkController.abort();
+            abortAll.signal.addEventListener('abort', onAbortAll, { once: true });
+            const chunkTimer = setTimeout(() => chunkController.abort(), perChunkTimeout);
+
+            try {
+              const headers: Record<string, string> = {
+                Accept: 'application/octet-stream, */*',
+                'User-Agent': 'Dynamicode-Updater',
+                Range: `bytes=${start}-${end}`,
+              };
+              // SECURITY: never send GitHub Authorization tokens to third-party mirrors.
+              if (options.token && chosen.isOfficialDirect) {
+                headers.Authorization = `Bearer ${options.token}`;
+              }
+
+              const res = await fetchImpl(chosen.url, {
+                headers,
+                signal: chunkController.signal,
+              });
+
+              if (res.status !== 206) {
+                throw new Error(
+                  `分片请求未返回 206 (${chosen.sourceLabel}): HTTP ${res.status} ${res.statusText}`,
+                );
+              }
+
+              const buf = await readFullResponseBuffer(res);
+              if (buf.byteLength !== expectedLen) {
+                throw new Error(
+                  `分片字节长度异常 (${chosen.sourceLabel}): 期望 ${expectedLen}，实际 ${buf.byteLength}`,
+                );
+              }
+
+              return { buf, sourceLabel: chosen.sourceLabel };
+            } catch (err) {
+              chunkErr = err instanceof Error ? err : new Error(String(err));
+            } finally {
+              clearTimeout(chunkTimer);
+              abortAll.signal.removeEventListener('abort', onAbortAll);
+            }
+          }
+
+          throw chunkErr ?? new Error(`分片 ${start}-${end} 下载失败`);
+        };
+
+        const workerCount = Math.min(concurrency, Math.max(0, chunks.length - startQueueIdx));
+        const workers = Array.from({ length: workerCount }, async () => {
+          while (!abortAll.signal.aborted) {
+            const myIdx = nextIdx;
+            if (myIdx >= chunks.length) break;
+            nextIdx += 1;
+
+            const chunk = chunks[myIdx];
+            try {
+              const { buf, sourceLabel } = await fetchSingleChunk(chunk.start, chunk.end);
+              await fileHandle.write(buf, 0, buf.byteLength, chunk.start);
+              receivedBytes += buf.byteLength;
+              activeSource = sourceLabel;
+              const speed = speedTracker.record(buf.byteLength);
+              reportProgress(
+                Math.min(1, receivedBytes / totalBytes),
+                receivedBytes,
+                totalBytes,
+                speed,
+                activeSource,
+              );
+            } catch (err) {
+              if (!firstWorkerError) {
+                firstWorkerError = err instanceof Error ? err : new Error(String(err));
+                abortAll.abort();
+              }
+              break;
+            }
+          }
+        });
+
+        await Promise.all(workers);
+
+        if (firstWorkerError) {
+          throw firstWorkerError;
+        }
+      } finally {
+        await fileHandle.close().catch(() => undefined);
+      }
+
+      const finalSpeed = this.state.downloadSpeedBps ?? 0;
+      return finalizeAndVerify(
+        receivedBytes,
+        totalBytes,
+        primaryCandidate.url,
+        primaryCandidate.isOfficialDirect,
+        activeSource,
+        finalSpeed,
+      );
+    };
+
+    const streamResponseToPartFile = async (
+      response: FetchLikeResponse,
+      candidate: RankedDownloadCandidate,
+      speedTracker: RollingSpeedTracker,
+    ): Promise<DownloadUpdateResult> => {
+      const headerLenRaw = response.headers?.get('content-length');
+      const headerLen = headerLenRaw ? Number.parseInt(headerLenRaw, 10) : Number.NaN;
+      const totalBytes =
+        Number.isFinite(headerLen) && headerLen > 0
+          ? headerLen
+          : candidate.totalBytes ?? fallbackSize;
+
+      let writeStream: ReturnType<typeof createWriteStream> | null = createWriteStream(partPath);
+      let receivedBytes = 0;
+
+      try {
         if (response.body && typeof response.body.getReader === 'function') {
           const reader = response.body.getReader();
           try {
@@ -1337,13 +1878,12 @@ export class ReleaseManager {
 
               await writeChunkToStream(writeStream, value);
               receivedBytes += value.byteLength;
-
+              const speed = speedTracker.record(value.byteLength);
               const progress =
                 totalBytes !== null && totalBytes > 0
                   ? Math.min(1, receivedBytes / totalBytes)
                   : 0;
-              this.state.downloadProgress = progress;
-              options.onProgress?.(progress, receivedBytes, totalBytes);
+              reportProgress(progress, receivedBytes, totalBytes, speed, candidate.sourceLabel);
             }
           } finally {
             reader.releaseLock();
@@ -1352,55 +1892,128 @@ export class ReleaseManager {
           const buf = Buffer.from(await response.arrayBuffer());
           await writeChunkToStream(writeStream, buf);
           receivedBytes = buf.byteLength;
-          this.state.downloadProgress = 1;
-          options.onProgress?.(1, receivedBytes, totalBytes ?? receivedBytes);
+          const speed = speedTracker.record(buf.byteLength);
+          reportProgress(1, receivedBytes, totalBytes ?? receivedBytes, speed, candidate.sourceLabel);
         } else {
           throw new Error('下载响应缺少可读字节流 (body / arrayBuffer)');
         }
 
         await closeWriteStream(writeStream);
         writeStream = null;
-
-        const sha256 = await computeFileSha256(partPath);
-        let verified = false;
-
-        if (expectedSha256) {
-          const check = verifySha256Digest(sha256, expectedSha256);
-          if (!check.valid) {
-            await rm(partPath, { force: true });
-            const integrityErr = new Error(
-              `更新包 SHA-256 校验失败 (${safeAssetName}): 期望 ${check.expected}，实际 ${check.actual}`,
-            );
-            if (isOfficialDirect) {
-              directSha256Error = integrityErr;
-            }
-            throw integrityErr;
-          }
-          verified = true;
-        }
-
-        await rm(targetPath, { force: true });
-        await rename(partPath, targetPath);
-
-        this.state.downloadedPath = targetPath;
-        this.state.downloadProgress = 1;
-        this.state.phase = 'ready';
-        this.state.error = null;
-        options.onProgress?.(1, receivedBytes, totalBytes ?? receivedBytes);
-
-        return {
-          downloadedPath: targetPath,
-          sha256,
-          bytes: receivedBytes,
-          verified,
-          usedUrl: candidateUrl,
-          usedMirror: !isOfficialDirect,
-        };
       } catch (err) {
         if (writeStream) {
           writeStream.destroy();
           writeStream = null;
         }
+        throw err;
+      }
+
+      const finalSpeed = this.state.downloadSpeedBps ?? 0;
+      return finalizeAndVerify(
+        receivedBytes,
+        totalBytes,
+        candidate.url,
+        candidate.isOfficialDirect,
+        candidate.sourceLabel,
+        finalSpeed,
+      );
+    };
+
+    for (let idx = 0; idx < rankedCandidates.length; idx += 1) {
+      const candidate = rankedCandidates[idx];
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+      try {
+        await rm(partPath, { force: true }).catch(() => undefined);
+        this.state.downloadProgress = 0;
+        this.state.activeDownloadSource = candidate.sourceLabel;
+
+        // 1) Probed Range-capable candidate large enough for concurrent chunking
+        if (
+          candidate.supportsRange &&
+          candidate.totalBytes !== null &&
+          candidate.totalBytes >= minChunkedBytes &&
+          concurrency > 1
+        ) {
+          try {
+            return await downloadChunkedFromRange(candidate, idx, candidate.totalBytes);
+          } catch (chunkErr) {
+            await rm(partPath, { force: true }).catch(() => undefined);
+            // If this was already official direct and SHA-256 failed, don't retry mirrors.
+            if (candidate.isOfficialDirect && directSha256Error) {
+              throw directSha256Error;
+            }
+            // If mirror chunked download failed (e.g. SHA-256 mismatch), fall through to next candidate / official direct.
+            lastError = chunkErr instanceof Error ? chunkErr : new Error(String(chunkErr));
+            if (!candidate.isOfficialDirect) {
+              continue;
+            }
+            // On official direct, fall back cleanly to single-stream GET below.
+          }
+        }
+
+        // 2) Single-stream GET (or smart Range chunk-0 upgrade for unprobed large candidates)
+        const headers: Record<string, string> = {
+          Accept: 'application/octet-stream, */*',
+          'User-Agent': 'Dynamicode-Updater',
+        };
+        // SECURITY: never send GitHub Authorization tokens to third-party mirrors.
+        if (options.token && candidate.isOfficialDirect) {
+          headers.Authorization = `Bearer ${options.token}`;
+        }
+
+        const shouldTrySmartRange =
+          !candidate.probed &&
+          concurrency > 1 &&
+          (fallbackSize === null || fallbackSize >= minChunkedBytes);
+
+        if (shouldTrySmartRange) {
+          headers.Range = `bytes=0-${chunkSizeBytes - 1}`;
+        }
+
+        const speedTracker = new RollingSpeedTracker();
+        const response = await this.fetchImpl(candidate.url, {
+          headers,
+          signal: controller.signal,
+        });
+
+        if (!response.ok) {
+          throw new Error(
+            `下载更新包失败 (${candidate.url}): HTTP ${response.status} ${response.statusText}`,
+          );
+        }
+
+        if (shouldTrySmartRange && response.status === 206) {
+          const rangeTotal = parseContentRangeTotal(response.headers?.get('content-range'));
+          const chunk0 = await readFullResponseBuffer(response);
+          if (
+            rangeTotal !== null &&
+            rangeTotal >= minChunkedBytes &&
+            chunk0.byteLength < rangeTotal
+          ) {
+            return await downloadChunkedFromRange(candidate, idx, rangeTotal, chunk0);
+          }
+          // Complete small file delivered in a single 206 chunk
+          const handle = await open(partPath, 'w');
+          try {
+            await handle.write(chunk0, 0, chunk0.byteLength, 0);
+          } finally {
+            await handle.close();
+          }
+          const speed = speedTracker.record(chunk0.byteLength);
+          return await finalizeAndVerify(
+            chunk0.byteLength,
+            rangeTotal ?? chunk0.byteLength,
+            candidate.url,
+            candidate.isOfficialDirect,
+            candidate.sourceLabel,
+            speed,
+          );
+        }
+
+        return await streamResponseToPartFile(response, candidate, speedTracker);
+      } catch (err) {
         await rm(partPath, { force: true }).catch(() => undefined);
         lastError = err instanceof Error ? err : new Error(String(err));
       } finally {
@@ -1413,6 +2026,7 @@ export class ReleaseManager {
     this.state.error = finalError.message;
     this.state.downloadedPath = undefined;
     this.state.downloadProgress = undefined;
+    this.clearDownloadTelemetry();
     throw finalError;
   }
 
@@ -1445,19 +2059,15 @@ export class ReleaseManager {
     this.state.phase = null;
     this.state.downloadedPath = undefined;
     this.state.downloadProgress = undefined;
+    this.clearDownloadTelemetry();
+    this.state.updateKind = null;
     this.state.error = null;
 
     if (
       this.state.availableVersion &&
       compareSemver(nextVersion, this.state.availableVersion) >= 0
     ) {
-      this.state.availableVersion = null;
-      this.state.availableTag = undefined;
-      this.state.availableUrl = undefined;
-      this.state.availableAssetName = undefined;
-      this.state.availableAssetSize = undefined;
-      this.state.availableDownloadUrl = undefined;
-      this.state.availableSha256 = undefined;
+      this.clearAvailableMetadata();
     }
 
     return {
@@ -1518,6 +2128,8 @@ export class ReleaseManager {
     this.state.phase = null;
     this.state.downloadedPath = undefined;
     this.state.downloadProgress = undefined;
+    this.clearDownloadTelemetry();
+    this.state.updateKind = null;
     this.state.error = null;
 
     // Determine newest known version so user can see an update is available again later.

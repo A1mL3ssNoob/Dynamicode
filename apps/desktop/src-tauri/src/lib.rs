@@ -179,6 +179,23 @@ fn save_mode_config(home_dir: &Path, cfg: &DesktopModeConfig) -> Result<(), Stri
         .map_err(|e| format!("Failed to write desktop-mode.json: {e}"))
 }
 
+fn parse_semver_core(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().trim_start_matches('v').trim_start_matches('V');
+    let core = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+fn semver_gte(actual: &str, minimum: &str) -> bool {
+    match (parse_semver_core(actual), parse_semver_core(minimum)) {
+        (Some(a), Some(m)) => a >= m,
+        _ => actual.trim() == minimum.trim(),
+    }
+}
+
 fn probe_local_health(port: u16, expected_version: &str, expected_channel: &str) -> HealthProbe {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
@@ -237,7 +254,10 @@ fn probe_local_health(port: u16, expected_version: &str, expected_channel: &str)
     let pid = json.get("pid").and_then(|v| v.as_u64()).and_then(|n| u32::try_from(n).ok());
 
     if ok
-        && version.as_deref() == Some(expected_version)
+        && version
+            .as_deref()
+            .map(|v| semver_gte(v, expected_version))
+            .unwrap_or(false)
         && channel.as_deref() == Some(expected_channel)
     {
         HealthProbe::HealthyMatch { pid }

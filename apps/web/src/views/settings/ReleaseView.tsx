@@ -9,7 +9,11 @@ import {
   StatusBadge,
   ToggleSwitch,
 } from '../../components/Primitives';
-import { applyDownloadedUpdate, isTauriRuntime } from '../../api/client';
+import {
+  applyDownloadedUpdate,
+  isTauriRuntime,
+  restartDesktopDaemon,
+} from '../../api/client';
 import { useApp } from '../../store/AppContext';
 
 export interface ReleaseViewProps {
@@ -22,10 +26,16 @@ const CHANNEL_LABELS: Record<'stable' | 'beta', string> = {
 };
 
 const MIRROR_PRESETS: Array<{ value: string; label: string; sub?: string }> = [
-  { value: 'auto', label: '自动镜像加速（省梯子流量）', sub: '依次尝试高速镜像，失败自动回退 GitHub' },
-  { value: 'https://gh-proxy.org/', label: 'gh-proxy.org' },
-  { value: 'https://gh-proxy.com/', label: 'gh-proxy.com' },
+  {
+    value: 'auto',
+    label: '自动竞速镜像（推荐，6路并发省流量）',
+    sub: '并行测速选最快镜像，6路分块下载，失败自动回退 GitHub',
+  },
   { value: 'https://hk.gh-proxy.com/', label: 'hk.gh-proxy.com' },
+  { value: 'https://cdn.gh-proxy.org/', label: 'cdn.gh-proxy.org' },
+  { value: 'https://edgeone.gh-proxy.org/', label: 'edgeone.gh-proxy.org' },
+  { value: 'https://gh-proxy.com/', label: 'gh-proxy.com' },
+  { value: 'https://gh-proxy.org/', label: 'gh-proxy.org' },
   { value: 'direct', label: 'GitHub 官方直连' },
 ];
 
@@ -45,7 +55,7 @@ export function resolveBrowserDownloadUrl(
     return originalUrl;
   }
   if (!trimmed || lower === 'auto') {
-    return `https://gh-proxy.org/${originalUrl}`;
+    return `https://hk.gh-proxy.com/${originalUrl}`;
   }
   if (!trimmed.startsWith('https://')) {
     return originalUrl;
@@ -95,7 +105,7 @@ function getMirrorLabel(mirror?: string): string {
   }
 }
 
-function formatBytes(bytes?: number): string {
+function formatBytes(bytes?: number | null): string {
   if (!bytes || bytes <= 0) return '';
   if (bytes >= 1024 * 1024) {
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
@@ -104,6 +114,17 @@ function formatBytes(bytes?: number): string {
     return `${Math.round(bytes / 1024)} KB`;
   }
   return `${bytes} B`;
+}
+
+function formatSpeed(bps?: number | null): string {
+  if (!bps || bps <= 0) return '';
+  if (bps >= 1024 * 1024) {
+    return `${(bps / (1024 * 1024)).toFixed(1)} MB/s`;
+  }
+  if (bps >= 1024) {
+    return `${Math.round(bps / 1024)} KB/s`;
+  }
+  return `${Math.round(bps)} B/s`;
 }
 
 function formatCheckedAt(iso?: string): string {
@@ -167,6 +188,25 @@ export const ReleaseView: React.FC<ReleaseViewProps> = ({ snapshot }) => {
 
   const history = rel.releases.filter((r) => rel.keptVersions.includes(r.ver));
 
+  const handleApplyHotUpdate = async () => {
+    if (!inTauri) {
+      showToast('增量热更新已就绪，重启本地引擎后生效');
+      return;
+    }
+    setLaunchingInstaller(true);
+    setLocalError(null);
+    try {
+      await restartDesktopDaemon();
+      showToast('热更新已生效，正在刷新界面…');
+      window.setTimeout(() => {
+        window.location.reload();
+      }, 1200);
+    } catch (err) {
+      setLaunchingInstaller(false);
+      setLocalError(err instanceof Error ? err.message : '重启本地引擎应用热更新失败');
+    }
+  };
+
   const handleLaunchInstaller = async (installerPath: string) => {
     if (!inTauri) {
       showToast(`安装包已就绪：${installerPath}`);
@@ -211,7 +251,7 @@ export const ReleaseView: React.FC<ReleaseViewProps> = ({ snapshot }) => {
     }
   };
 
-  const runUpdateNow = async (force: boolean) => {
+  const runUpdateNow = async (force: boolean, mode: 'auto' | 'full' = 'auto') => {
     if (!rel.availableVersion) return;
     if (!force && snapshot.settings.release.idle && runningSessions > 0) {
       setWaitingIdleNotice(true);
@@ -221,13 +261,15 @@ export const ReleaseView: React.FC<ReleaseViewProps> = ({ snapshot }) => {
     setWaitingIdleNotice(false);
     setLocalError(null);
     setLocalDownloading(true);
-    const res = await dispatchAction<{ downloadedPath?: string; error?: string }>(
-      'release.update',
-      {
-        targetVersion: rel.availableVersion,
-        force,
-      },
-    );
+    const res = await dispatchAction<{
+      downloadedPath?: string;
+      updateKind?: 'hot' | 'full';
+      error?: string;
+    }>('release.update', {
+      targetVersion: rel.availableVersion,
+      force,
+      mode,
+    });
     setLocalDownloading(false);
     if (!res.ok) {
       setLocalError(res.error || '下载或校验更新失败');
@@ -236,6 +278,11 @@ export const ReleaseView: React.FC<ReleaseViewProps> = ({ snapshot }) => {
     const nextRel = res.snapshot?.release;
     if (nextRel?.error) {
       setLocalError(nextRel.error);
+      return;
+    }
+    const updateKind = res.data?.updateKind ?? nextRel?.updateKind ?? null;
+    if (updateKind === 'hot') {
+      await handleApplyHotUpdate();
       return;
     }
     const downloadedPath =
@@ -436,20 +483,53 @@ export const ReleaseView: React.FC<ReleaseViewProps> = ({ snapshot }) => {
                 <div className="r">
                   <span className="spinner" />
                   <span className="lbl grow">
-                    正在后台静默安装 {releaseTagLabel || '新版本'}，完成后将自动重启 Dynamicode…
+                    {rel.updateKind === 'hot'
+                      ? `正在重启引擎应用 ${releaseTagLabel || '新版本'} 增量热更新…`
+                      : `正在后台静默安装 ${releaseTagLabel || '新版本'}，完成后将自动重启 Dynamicode…`}
                   </span>
                 </div>
               ) : isDownloading ? (
                 <div className="r" style={{ paddingTop: 12, paddingBottom: 12 }}>
                   <div className="col grow" style={{ gap: 8 }}>
-                    <div className="row">
+                    <div className="row" style={{ gap: 8 }}>
                       <span className="spinner" />
                       <span className="lbl grow">
-                        正在下载 {rel.availableAssetName || releaseTagLabel} 并校验 SHA-256…
+                        正在下载{' '}
+                        {rel.updateKind === 'hot'
+                          ? rel.availableHotAssetName || '增量热更新包'
+                          : rel.availableAssetName || releaseTagLabel}{' '}
+                        并校验 SHA-256…
                       </span>
-                      <span className="num muted">{progressPct}%</span>
+                      <span className="num muted" style={{ fontWeight: 600 }}>
+                        {progressPct}%
+                      </span>
                     </div>
                     <Meter progress={rel.downloadProgress ?? 0.15} variant="accent" />
+                    <div
+                      className="row"
+                      style={{
+                        gap: 10,
+                        flexWrap: 'wrap',
+                        fontSize: 12.5,
+                        alignItems: 'center',
+                      }}
+                    >
+                      {formatSpeed(rel.downloadSpeedBps) && (
+                        <span className="num" style={{ fontWeight: 600 }}>
+                          {formatSpeed(rel.downloadSpeedBps)}
+                        </span>
+                      )}
+                      {rel.downloadedBytes != null && rel.downloadTotalBytes != null && rel.downloadTotalBytes > 0 && (
+                        <span className="muted num">
+                          {formatBytes(rel.downloadedBytes)} / {formatBytes(rel.downloadTotalBytes)}
+                        </span>
+                      )}
+                      {rel.activeDownloadSource && (
+                        <span className="tag mono" style={{ fontSize: 11.5 }}>
+                          {rel.activeDownloadSource}
+                        </span>
+                      )}
+                    </div>
                   </div>
                 </div>
               ) : isReady && rel.downloadedPath ? (
@@ -457,10 +537,14 @@ export const ReleaseView: React.FC<ReleaseViewProps> = ({ snapshot }) => {
                   <div className="col grow" style={{ gap: 6 }}>
                     <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
                       <span className="lbl" style={{ flex: 'none', fontWeight: 600 }}>
-                        {releaseTagLabel} 安装包已下载就绪
+                        {rel.updateKind === 'hot'
+                          ? `${releaseTagLabel} 增量热更新已就绪`
+                          : `${releaseTagLabel} 安装包已下载就绪`}
                       </span>
                       <span className="tag add">
-                        {rel.availableSha256 ? 'SHA-256 校验通过' : '下载完成'}
+                        {rel.availableSha256 || rel.availableHotSha256
+                          ? 'SHA-256 校验通过'
+                          : '下载完成'}
                       </span>
                     </div>
                     <span className="muted mono" style={{ fontSize: 12.5, wordBreak: 'break-all' }}>
@@ -487,13 +571,23 @@ export const ReleaseView: React.FC<ReleaseViewProps> = ({ snapshot }) => {
                   </div>
                   <div className="col" style={{ gap: 8, alignItems: 'stretch' }}>
                     {inTauri ? (
-                      <button
-                        type="button"
-                        className="btn primary"
-                        onClick={() => void handleLaunchInstaller(rel.downloadedPath as string)}
-                      >
-                        立即静默安装并重启
-                      </button>
+                      rel.updateKind === 'hot' ? (
+                        <button
+                          type="button"
+                          className="btn primary"
+                          onClick={() => void handleApplyHotUpdate()}
+                        >
+                          立即重启生效
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn primary"
+                          onClick={() => void handleLaunchInstaller(rel.downloadedPath as string)}
+                        >
+                          立即静默安装并重启
+                        </button>
+                      )
                     ) : (
                       <button
                         type="button"
@@ -556,14 +650,29 @@ export const ReleaseView: React.FC<ReleaseViewProps> = ({ snapshot }) => {
 
                     {/* Platform asset metadata & SHA-256 badge */}
                     <div className="row" style={{ gap: 8, flexWrap: 'wrap', marginTop: 2 }}>
+                      {rel.availableHotAssetName && (
+                        <span className="tag add" style={{ fontSize: 12 }}>
+                          增量热更新
+                          {rel.availableHotAssetSize
+                            ? ` · ${formatBytes(rel.availableHotAssetSize)}`
+                            : ''}
+                        </span>
+                      )}
                       {rel.availableAssetName && (
                         <span className="tag mono" style={{ fontSize: 12 }}>
                           {rel.availableAssetName}
                           {rel.availableAssetSize ? ` · ${formatBytes(rel.availableAssetSize)}` : ''}
                         </span>
                       )}
-                      <span className={`tag ${rel.availableSha256 ? 'add' : ''}`} style={{ fontSize: 12 }}>
-                        {rel.availableSha256 ? 'SHA-256 校验可用' : '未附带 SHA256SUMS'}
+                      <span
+                        className={`tag ${
+                          rel.availableSha256 || rel.availableHotSha256 ? 'add' : ''
+                        }`}
+                        style={{ fontSize: 12 }}
+                      >
+                        {rel.availableSha256 || rel.availableHotSha256
+                          ? 'SHA-256 校验可用'
+                          : '未附带 SHA256SUMS'}
                       </span>
                     </div>
 
@@ -572,7 +681,9 @@ export const ReleaseView: React.FC<ReleaseViewProps> = ({ snapshot }) => {
                         ? '自动检查更新已关'
                         : snapshot.settings.release.idle && runningSessions > 0
                           ? `有 ${runningSessions} 个会话正在运行，结束后自动更新`
-                          : '点击一键下载、校验 SHA-256 并静默安装自动重启'}
+                          : rel.availableHotAssetName
+                            ? '优先增量热更新（秒级无感重启），也可按需下载完整安装包'
+                            : '点击一键下载、校验 SHA-256 并静默安装自动重启'}
                     </span>
 
                     {(waitingIdleNotice || (snapshot.settings.release.idle && runningSessions > 0)) &&
@@ -595,7 +706,7 @@ export const ReleaseView: React.FC<ReleaseViewProps> = ({ snapshot }) => {
                           <button
                             type="button"
                             className="btn danger"
-                            onClick={() => void runUpdateNow(true)}
+                            onClick={() => void runUpdateNow(true, 'auto')}
                           >
                             强制现在更新
                           </button>
@@ -607,10 +718,19 @@ export const ReleaseView: React.FC<ReleaseViewProps> = ({ snapshot }) => {
                     <button
                       type="button"
                       className="btn primary"
-                      onClick={() => void runUpdateNow(false)}
+                      onClick={() => void runUpdateNow(false, 'auto')}
                     >
                       一键更新并重启
                     </button>
+                    {rel.availableHotAssetName && rel.availableDownloadUrl && (
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => void runUpdateNow(false, 'full')}
+                      >
+                        下载完整安装包
+                      </button>
+                    )}
                     {availEntry && (
                       <button
                         type="button"

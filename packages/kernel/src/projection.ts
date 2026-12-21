@@ -2620,8 +2620,17 @@ function applyEventInPlace(
           delete state.release.availableAssetSize;
           delete state.release.availableDownloadUrl;
           delete state.release.availableSha256;
+          delete state.release.availableHotAssetName;
+          delete state.release.availableHotAssetSize;
+          delete state.release.availableHotDownloadUrl;
+          delete state.release.availableHotSha256;
+          state.release.updateKind = null;
           delete state.release.downloadedPath;
           delete state.release.downloadProgress;
+          state.release.downloadSpeedBps = null;
+          state.release.downloadedBytes = null;
+          state.release.downloadTotalBytes = null;
+          state.release.activeDownloadSource = null;
         }
       }
 
@@ -2643,8 +2652,17 @@ function applyEventInPlace(
           delete state.release.availableAssetSize;
           delete state.release.availableDownloadUrl;
           delete state.release.availableSha256;
+          delete state.release.availableHotAssetName;
+          delete state.release.availableHotAssetSize;
+          delete state.release.availableHotDownloadUrl;
+          delete state.release.availableHotSha256;
+          state.release.updateKind = null;
           delete state.release.downloadedPath;
           delete state.release.downloadProgress;
+          state.release.downloadSpeedBps = null;
+          state.release.downloadedBytes = null;
+          state.release.downloadTotalBytes = null;
+          state.release.activeDownloadSource = null;
         }
       }
       if ('phase' in relPayload) {
@@ -2696,6 +2714,45 @@ function applyEventInPlace(
         if (availableSha256 !== undefined) state.release.availableSha256 = availableSha256;
         else delete state.release.availableSha256;
       }
+      if ('availableHotAssetName' in relPayload) {
+        const availableHotAssetName = asString(relPayload.availableHotAssetName);
+        if (availableHotAssetName !== undefined) {
+          state.release.availableHotAssetName = availableHotAssetName;
+        } else {
+          delete state.release.availableHotAssetName;
+        }
+      }
+      if ('availableHotAssetSize' in relPayload) {
+        const availableHotAssetSize = asNumber(relPayload.availableHotAssetSize);
+        if (availableHotAssetSize !== undefined) {
+          state.release.availableHotAssetSize = availableHotAssetSize;
+        } else {
+          delete state.release.availableHotAssetSize;
+        }
+      }
+      if ('availableHotDownloadUrl' in relPayload) {
+        const availableHotDownloadUrl = asString(relPayload.availableHotDownloadUrl);
+        if (availableHotDownloadUrl !== undefined) {
+          state.release.availableHotDownloadUrl = availableHotDownloadUrl;
+        } else {
+          delete state.release.availableHotDownloadUrl;
+        }
+      }
+      if ('availableHotSha256' in relPayload) {
+        const availableHotSha256 = asString(relPayload.availableHotSha256);
+        if (availableHotSha256 !== undefined) {
+          state.release.availableHotSha256 = availableHotSha256;
+        } else {
+          delete state.release.availableHotSha256;
+        }
+      }
+      if ('updateKind' in relPayload) {
+        if (relPayload.updateKind === 'hot' || relPayload.updateKind === 'full') {
+          state.release.updateKind = relPayload.updateKind;
+        } else {
+          state.release.updateKind = null;
+        }
+      }
       if ('downloadedPath' in relPayload) {
         const downloadedPath = asString(relPayload.downloadedPath);
         if (downloadedPath !== undefined) state.release.downloadedPath = downloadedPath;
@@ -2708,6 +2765,27 @@ function applyEventInPlace(
         } else {
           delete state.release.downloadProgress;
         }
+      }
+      if ('downloadSpeedBps' in relPayload) {
+        const downloadSpeedBps = asNumber(relPayload.downloadSpeedBps);
+        state.release.downloadSpeedBps =
+          downloadSpeedBps !== undefined ? Math.max(0, downloadSpeedBps) : null;
+      }
+      if ('downloadedBytes' in relPayload) {
+        const downloadedBytes = asNumber(relPayload.downloadedBytes);
+        state.release.downloadedBytes =
+          downloadedBytes !== undefined ? Math.max(0, Math.floor(downloadedBytes)) : null;
+      }
+      if ('downloadTotalBytes' in relPayload) {
+        const downloadTotalBytes = asNumber(relPayload.downloadTotalBytes);
+        state.release.downloadTotalBytes =
+          downloadTotalBytes !== undefined ? Math.max(0, Math.floor(downloadTotalBytes)) : null;
+      }
+      if ('activeDownloadSource' in relPayload) {
+        state.release.activeDownloadSource =
+          relPayload.activeDownloadSource === null
+            ? null
+            : (asString(relPayload.activeDownloadSource) ?? null);
       }
       if ('error' in relPayload) {
         state.release.error =
@@ -2746,8 +2824,13 @@ function applyEventInPlace(
       }
       state.release.phase = null;
       state.release.error = null;
+      state.release.updateKind = null;
       delete state.release.downloadedPath;
       delete state.release.downloadProgress;
+      state.release.downloadSpeedBps = null;
+      state.release.downloadedBytes = null;
+      state.release.downloadTotalBytes = null;
+      state.release.activeDownloadSource = null;
       // Per docs/04 section 5: rolling back pauses auto-updates until manually re-enabled.
       if (asBoolean(payload.keepAutoUpdate) !== true) {
         state.settings.release.auto = false;

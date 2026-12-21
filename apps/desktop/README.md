@@ -141,4 +141,4 @@ Auto-updates use `tauri-plugin-updater` backed by GitHub Releases (`latest.json`
 3. Store the **private key** and password in GitHub Actions Secrets:
    - `TAURI_SIGNING_PRIVATE_KEY`
    - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`
-4. Push a semver tag (`git tag v0.1.8 && git push origin v0.1.8`) to trigger `.github/workflows/release.yml`.
+4. Push a semver tag (`git tag v0.1.9 && git push origin v0.1.9`) to trigger `.github/workflows/release.yml`.

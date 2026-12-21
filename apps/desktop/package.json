@@ -1,6 +1,6 @@
 {
   "name": "@dynamic/desktop",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "private": true,
   "description": "Ultra-thin Tauri v2 cross-platform desktop shell for Dynamicode (zero business logic)",
   "type": "module",
@@ -9,6 +9,7 @@
     "dev": "tauri dev",
     "dev:isolated": "tauri dev -c src-tauri/tauri.dev.conf.json",
     "build:sidecar": "node scripts/build-sidecar.mjs",
+    "build:hot": "node scripts/build-hot-bundle.mjs",
     "build": "tauri build",
     "build:dev": "tauri build -c src-tauri/tauri.dev.conf.json",
     "icon": "tauri icon src-tauri/icons/icon.svg",

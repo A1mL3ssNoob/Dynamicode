@@ -2,73 +2,58 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createHubServer, HUB_VERSION, type HubServerInstance } from '../../hub/dist/server.js';
-import { WorkerDaemon, resolveWorkerConfigFromEnv } from '../../worker/dist/client.js';
+import { pathToFileURL } from 'node:url';
+import { HUB_VERSION } from '../../hub/dist/server.js';
 import {
   EMBEDDED_WEB_ASSETS,
   EMBEDDED_WEB_BUILD_HASH,
 } from './embedded-web-assets.generated.js';
+import {
+  expandHome,
+  startDynamicodeDaemon,
+  type DaemonArgs,
+  type DaemonMode,
+  type StartDaemonOptions,
+} from './runtime-core.js';
 
-type DaemonMode = 'standalone' | 'hub' | 'worker';
-
-interface DaemonArgs {
-  help?: boolean;
-  version?: boolean;
-  mode: DaemonMode;
-  host: string;
-  port?: number;
-  hubUrl?: string;
-  token?: string;
-  home?: string;
-  staticDir?: string;
-  channel: 'stable' | 'dev';
+interface HotUpdateActivePointer {
+  version: string;
+  dir: string;
+  minShellVersion?: string;
+  runtimeEntry?: string;
+  webDir?: string;
 }
 
-function expandHome(raw: string): string {
-  const trimmed = raw.trim();
-  if (trimmed === '~') return os.homedir();
-  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
-    return path.join(os.homedir(), trimmed.slice(2));
-  }
-  return trimmed;
+interface ResolvedHotUpdate {
+  version: string;
+  runtimeFile: string;
+  webDistDir: string;
+  activePath: string;
 }
 
-function isAppInstallDirectory(dir: string): boolean {
-  if (fs.existsSync(path.join(dir, '.git'))) {
-    return false;
+function parseSemverCore(raw: string): [number, number, number] | null {
+  const cleaned = raw.trim().replace(/^[vV]/, '').split(/[-+]/)[0] ?? '';
+  const parts = cleaned.split('.');
+  if (parts.length === 0 || !parts[0]) return null;
+  const major = Number.parseInt(parts[0], 10);
+  const minor = Number.parseInt(parts[1] ?? '0', 10);
+  const patch = Number.parseInt(parts[2] ?? '0', 10);
+  if (!Number.isFinite(major) || !Number.isFinite(minor) || !Number.isFinite(patch)) {
+    return null;
   }
-  const installMarkers = [
-    'dynamic-ade.exe',
-    'Dynamicode.exe',
-    'dynamicode-daemon.exe',
-    'dynamicode-daemon',
-    'uninstall.exe',
-  ];
-  for (const marker of installMarkers) {
-    if (fs.existsSync(path.join(dir, marker))) {
-      return true;
-    }
-  }
-  const normalized = dir.replace(/\\/g, '/').toLowerCase();
-  return (
-    normalized.includes('/appdata/local/dynamicode') ||
-    normalized.includes('/program files/dynamicode') ||
-    normalized.includes('/applications/dynamicode.app') ||
-    normalized === '/usr/bin' ||
-    normalized === '/usr/local/bin' ||
-    normalized === '/'
-  );
+  return [major, minor, patch];
 }
 
-function resolveDefaultWorkerCwd(explicitCwd?: string): string {
-  if (explicitCwd && explicitCwd.trim()) {
-    return expandHome(explicitCwd);
+function compareSemver(a: string, b: string): number {
+  const pa = parseSemverCore(a);
+  const pb = parseSemverCore(b);
+  if (!pa || !pb) {
+    return a.trim().localeCompare(b.trim());
   }
-  const cwd = process.cwd();
-  if (isAppInstallDirectory(cwd)) {
-    return os.homedir();
+  for (let i = 0; i < 3; i++) {
+    if (pa[i] !== pb[i]) return pa[i] > pb[i] ? 1 : -1;
   }
-  return cwd;
+  return 0;
 }
 
 function resolveStaticDir(homeDir: string, explicitStaticDir?: string): string {
@@ -131,23 +116,90 @@ function resolveStaticDir(homeDir: string, explicitStaticDir?: string): string {
   return path.resolve(process.cwd(), 'apps/web/dist');
 }
 
-function toWorkerWsUrl(rawUrl: string): string {
-  const trimmed = rawUrl.trim().replace(/\/+$/, '');
-  if (!trimmed) {
-    throw new Error('--hub-url is required in worker mode');
+function resolveActiveHotUpdate(
+  homeDir: string,
+  shellVersion: string,
+  cleanupStale = true,
+): ResolvedHotUpdate | null {
+  const hotUpdatesDir = path.join(homeDir, 'hot-updates');
+  const activePath = path.join(hotUpdatesDir, 'active.json');
+  if (!fs.existsSync(activePath)) {
+    return null;
   }
-  let normalized = trimmed;
-  if (/^https:\/\//i.test(normalized)) {
-    normalized = `wss://${normalized.slice('https://'.length)}`;
-  } else if (/^http:\/\//i.test(normalized)) {
-    normalized = `ws://${normalized.slice('http://'.length)}`;
-  } else if (!/^wss?:\/\//i.test(normalized)) {
-    normalized = `ws://${normalized}`;
+
+  let active: HotUpdateActivePointer;
+  try {
+    active = JSON.parse(fs.readFileSync(activePath, 'utf8')) as HotUpdateActivePointer;
+  } catch (err) {
+    console.warn('[dynamicode-daemon] Ignoring invalid hot-updates/active.json:', err);
+    return null;
   }
-  if (!normalized.endsWith('/ws/worker')) {
-    normalized = `${normalized}/ws/worker`;
+
+  if (!active || typeof active.version !== 'string' || typeof active.dir !== 'string') {
+    return null;
   }
-  return normalized;
+
+  // If the full installed shell is already >= active hot-update version, clean up stale pointer.
+  if (compareSemver(active.version, shellVersion) <= 0) {
+    if (cleanupStale) {
+      console.log(
+        `[dynamicode-daemon] Clearing stale hot-update v${active.version} (embedded shell is v${shellVersion})`,
+      );
+      try {
+        fs.rmSync(activePath, { force: true });
+      } catch {}
+    }
+    return null;
+  }
+
+  const minShell = active.minShellVersion || '0.1.9';
+  if (compareSemver(shellVersion, minShell) < 0) {
+    console.warn(
+      `[dynamicode-daemon] Skipping hot-update v${active.version}: requires shell >= v${minShell}, current is v${shellVersion}`,
+    );
+    return null;
+  }
+
+  // Security boundary: enforce active.dir resolves strictly inside <homeDir>/hot-updates/.
+  let canonicalRoot: string;
+  let canonicalDir: string;
+  try {
+    canonicalRoot = fs.realpathSync(hotUpdatesDir);
+    const candidateDir = path.isAbsolute(active.dir)
+      ? active.dir
+      : path.resolve(canonicalRoot, active.dir);
+    canonicalDir = fs.realpathSync(candidateDir);
+  } catch {
+    return null;
+  }
+
+  const normalizedRoot = process.platform === 'win32' ? canonicalRoot.toLowerCase() : canonicalRoot;
+  const normalizedDir = process.platform === 'win32' ? canonicalDir.toLowerCase() : canonicalDir;
+  if (
+    normalizedDir !== normalizedRoot &&
+    !normalizedDir.startsWith(normalizedRoot + path.sep)
+  ) {
+    console.warn(
+      `[dynamicode-daemon] Refusing hot-update outside ${canonicalRoot}: ${canonicalDir}`,
+    );
+    return null;
+  }
+
+  const runtimeFile = path.join(canonicalDir, active.runtimeEntry || 'hot-runtime.mjs');
+  const webDistDir = path.join(canonicalDir, active.webDir || 'web-dist');
+  if (!fs.existsSync(runtimeFile) || !fs.existsSync(path.join(webDistDir, 'index.html'))) {
+    console.warn(
+      `[dynamicode-daemon] Incomplete hot-update v${active.version} at ${canonicalDir}; falling back to embedded runtime`,
+    );
+    return null;
+  }
+
+  return {
+    version: active.version,
+    runtimeFile,
+    webDistDir,
+    activePath,
+  };
 }
 
 function parseArgs(argv: string[]): DaemonArgs {
@@ -235,102 +287,79 @@ async function main(): Promise<void> {
     printHelp();
     return;
   }
-  if (args.version) {
-    console.log(HUB_VERSION);
-    return;
-  }
 
   const port = args.port ?? (args.channel === 'dev' ? 5174 : 5173);
   const homeDir = args.home
     ? expandHome(args.home)
     : path.join(os.homedir(), args.channel === 'dev' ? '.dynamic-dev' : '.dynamic');
 
+  if (args.version) {
+    const activeHot = resolveActiveHotUpdate(homeDir, HUB_VERSION, false);
+    console.log(activeHot ? activeHot.version : HUB_VERSION);
+    return;
+  }
+
   const env: Record<string, string | undefined> = {
     ...process.env,
     DYNAMIC_CHANNEL: args.channel,
     DYNAMIC_HOME: homeDir,
     DYNAMIC_PORT: String(port),
+    DYNAMIC_SHELL_VERSION: HUB_VERSION,
     ...(args.token ? { DYNAMIC_WORKER_TOKEN: args.token } : {}),
   };
 
-  let hubServer: HubServerInstance | null = null;
-  let workerDaemon: WorkerDaemon | null = null;
-  let shuttingDown = false;
-
-  const shutdown = async (signal: string): Promise<void> => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    console.log(`[dynamicode-daemon] Received ${signal}, shutting down gracefully...`);
+  const hot = resolveActiveHotUpdate(homeDir, HUB_VERSION, true);
+  if (hot) {
     try {
-      if (workerDaemon) {
-        await workerDaemon.stop();
+      console.log(
+        `[dynamicode-daemon] Loading hot-update v${hot.version} from ${hot.runtimeFile} (shell v${HUB_VERSION})`,
+      );
+      const hotUrl = pathToFileURL(hot.runtimeFile).href;
+      const hotMod = (await import(hotUrl)) as {
+        startDynamicodeDaemon?: (opts: StartDaemonOptions) => Promise<void>;
+      };
+      if (typeof hotMod?.startDynamicodeDaemon !== 'function') {
+        throw new Error('hot-runtime.mjs does not export startDynamicodeDaemon');
       }
-      if (hubServer) {
-        await hubServer.close();
-      }
-      process.exit(0);
-    } catch (err) {
-      console.error('[dynamicode-daemon] Shutdown error:', err);
-      process.exit(1);
-    }
-  };
-
-  if (args.mode === 'standalone' || args.mode === 'hub') {
-    const staticDir = resolveStaticDir(homeDir, args.staticDir);
-    hubServer = await createHubServer({
-      host: args.host,
-      port,
-      staticDir,
-      config: {
-        channel: args.channel,
+      const staticDir = args.staticDir
+        ? resolveStaticDir(homeDir, args.staticDir)
+        : hot.webDistDir;
+      await hotMod.startDynamicodeDaemon({
+        args,
         homeDir,
         port,
-      },
-      workerToken: args.token || undefined,
-      env,
-      onShutdownRequested: () => {
-        void shutdown('ADMIN_SHUTDOWN');
-      },
-    });
-    console.log(
-      `[dynamicode-daemon] Hub listening at ${hubServer.url} (mode=${args.mode}, channel=${args.channel}, home=${homeDir}, staticDir=${staticDir})`,
-    );
+        staticDir,
+        env,
+        runningVersionOverride: hot.version,
+        shellVersion: HUB_VERSION,
+      });
+      return;
+    } catch (err) {
+      console.error(
+        `[dynamicode-daemon] Hot-update v${hot.version} failed to boot; rolling back to embedded v${HUB_VERSION}:`,
+        err,
+      );
+      try {
+        fs.renameSync(
+          hot.activePath,
+          path.join(path.dirname(hot.activePath), 'active.failed.json'),
+        );
+      } catch {
+        try {
+          fs.rmSync(hot.activePath, { force: true });
+        } catch {}
+      }
+    }
   }
 
-  if (args.mode === 'standalone' || args.mode === 'worker') {
-    const workerEnv = resolveWorkerConfigFromEnv(env);
-    const workerHubWsUrl =
-      args.mode === 'standalone' && hubServer
-        ? `ws://127.0.0.1:${hubServer.port}/ws/worker`
-        : toWorkerWsUrl(args.hubUrl ?? workerEnv.hubUrl);
-
-    const defaultCwd = resolveDefaultWorkerCwd(workerEnv.defaultCwd);
-
-    workerDaemon = new WorkerDaemon({
-      hubUrl: workerHubWsUrl,
-      token: args.token ?? workerEnv.token,
-      workerId: workerEnv.workerId,
-      workerName: workerEnv.workerName,
-      repos: workerEnv.repos,
-      defaultCwd,
-      logger: {
-        info: (msg) => console.log(`[dynamicode-worker] ${msg}`),
-        warn: (msg) => console.warn(`[dynamicode-worker] ${msg}`),
-        error: (msg) => console.error(`[dynamicode-worker] ${msg}`),
-      },
-    });
-
-    const discovered = await workerDaemon.start();
-    console.log(
-      `[dynamicode-daemon] Worker "${discovered.device.name}" connected to ${workerHubWsUrl} (os=${discovered.device.os}/${discovered.device.arch}, cwd=${defaultCwd}, clis=[${discovered.device.cliProviders.join(', ') || 'none'}])`,
-    );
-  }
-
-  process.on('SIGINT', () => {
-    void shutdown('SIGINT');
-  });
-  process.on('SIGTERM', () => {
-    void shutdown('SIGTERM');
+  const staticDir = resolveStaticDir(homeDir, args.staticDir);
+  await startDynamicodeDaemon({
+    args,
+    homeDir,
+    port,
+    staticDir,
+    env,
+    shellVersion: HUB_VERSION,
   });
 }
 

@@ -1097,8 +1097,17 @@ export const ReleaseStateSchema = z.object({
   availableAssetSize: z.number().optional(),
   availableDownloadUrl: z.string().optional(),
   availableSha256: z.string().optional(),
+  availableHotAssetName: z.string().optional(),
+  availableHotAssetSize: z.number().optional(),
+  availableHotDownloadUrl: z.string().optional(),
+  availableHotSha256: z.string().optional(),
+  updateKind: z.enum(['hot', 'full']).nullable().optional(),
   downloadedPath: z.string().optional(),
   downloadProgress: z.number().min(0).max(1).optional(),
+  downloadSpeedBps: z.number().nonnegative().nullable().optional(),
+  downloadedBytes: z.number().int().nonnegative().nullable().optional(),
+  downloadTotalBytes: z.number().int().nonnegative().nullable().optional(),
+  activeDownloadSource: z.string().nullable().optional(),
   error: z.string().nullable().optional(),
 });
 export type ReleaseState = z.infer<typeof ReleaseStateSchema>;

@@ -564,8 +564,12 @@ export const VendorModelPicker: React.FC<VendorModelPickerProps> = ({
                       className="menu-item"
                       onClick={() => onSelect(m.id)}
                     >
-                      <span className="grow ellipsis">{m.name}</span>
-                      {m.note && <span className="sub">{m.note}</span>}
+                      <span className="mp-name ellipsis" title={m.name}>{m.name}</span>
+                      {m.note && (
+                        <span className="sub mp-note" title={m.note}>
+                          {m.note}
+                        </span>
+                      )}
                       {value === m.id && (
                         <span className="check">
                           <Icon name="check" size="sm" />

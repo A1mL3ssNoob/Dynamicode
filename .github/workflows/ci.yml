@@ -35,6 +35,10 @@ jobs:
         with:
           node-version: "24"
 
+      - name: Setup Bun (for incremental hot-update bundle)
+        if: matrix.os == 'ubuntu-latest'
+        uses: oven-sh/setup-bun@v2
+
       - name: Cache pnpm store
         uses: actions/cache@v4
         with:
@@ -74,6 +78,7 @@ jobs:
           done
           cp package.json pnpm-workspace.yaml "$STAGE/"
           tar -czf "services-bundle/dynamicode-v${VERSION}-services.tar.gz" -C release-staging "dynamicode-services"
+          node apps/desktop/scripts/build-hot-bundle.mjs --out-dir services-bundle --version "$VERSION"
 
       - name: Upload Hub/Worker/Web services bundle
         if: matrix.os == 'ubuntu-latest'
