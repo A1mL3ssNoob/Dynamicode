@@ -55,6 +55,7 @@ import {
   disposeSharedAntigravityServers,
   dominates,
   estimateTaskCost,
+  extractAcpPromptUsage,
   extractLiveBenchScores,
   extractModelsFromAcpSessionNew,
   fetchLiveBenchmarks,
@@ -2560,6 +2561,18 @@ rl.on('line', (line) => {
       expect(m.note).toBe('');
       expect(m.note).not.toContain('Antigravity ACP 实装模型');
     }
+
+    // Official ACP / Antigravity 1.5+ reports cached tokens as `cachedReadTokens`
+    expect(
+      extractAcpPromptUsage({
+        usage: { inputTokens: 200, cachedReadTokens: 800, outputTokens: 150 },
+      }),
+    ).toEqual({
+      input: 1000,
+      cache: 800,
+      output: 150,
+      costUsd: undefined,
+    });
   });
 
   it(

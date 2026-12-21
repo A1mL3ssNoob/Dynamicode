@@ -963,10 +963,13 @@ export function extractAcpPromptUsage(
       0,
   );
   const cache = Number(
-    usageObj.cachedTokens ??
+    usageObj.cachedReadTokens ??
+      usageObj.cached_read_tokens ??
+      usageObj.cachedTokens ??
       usageObj.cached_tokens ??
       usageObj.cacheReadTokens ??
       usageObj.cache_read_input_tokens ??
+      usageObj.cachedContentTokenCount ??
       0,
   );
   const output = Number(
