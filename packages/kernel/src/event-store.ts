@@ -12,6 +12,7 @@ import {
   type WorkspaceSnapshot,
 } from '@dynamic/protocol';
 import { backupDatabase } from './config.js';
+import { sanitizeAntigravityModelsInSnapshot } from './catalog-sanitize.js';
 
 export const EVENT_STORE_SCHEMA_VERSION = 1;
 
@@ -145,6 +146,8 @@ export function migrateLegacySnapshot(raw: unknown): unknown {
       }
     }
   }
+
+  sanitizeAntigravityModelsInSnapshot(snap);
 
   return snap;
 }

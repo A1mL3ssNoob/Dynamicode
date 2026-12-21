@@ -7,7 +7,12 @@ import { afterEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
 import { EventStore, KernelHost } from '@dynamic/kernel';
 import type { CliDetectionResult } from '@dynamic/model-gateway';
-import type { CliAccountStatus, DeviceNode, WorkspaceSnapshot } from '@dynamic/protocol';
+import {
+  DYNAMICODE_VERSION,
+  type CliAccountStatus,
+  type DeviceNode,
+  type WorkspaceSnapshot,
+} from '@dynamic/protocol';
 import {
   createHubServer,
   parseGitHubSlugFromRemoteUrl,
@@ -1131,12 +1136,12 @@ describe('@dynamic/hub integration', () => {
 
     await hub.syncLiveCatalog(true);
 
-    // Health reports bumped version 0.1.9 + runtime identity
+    // Health reports current DYNAMICODE_VERSION + runtime identity
     const health = await getJson<{ version: string; pid: number; channel: string }>(
       hub.url,
       '/api/health',
     );
-    expect(health.data.version).toBe('0.1.9');
+    expect(health.data.version).toBe(DYNAMICODE_VERSION);
     expect(health.data.pid).toBe(process.pid);
     expect(health.data.channel).toBeTruthy();
 
@@ -1612,7 +1617,7 @@ describe('@dynamic/hub integration', () => {
     });
 
     const reconciledSnap = hub.kernel.getSnapshot();
-    expect(reconciledSnap.release.currentVersion).toBe('0.1.9');
+    expect(reconciledSnap.release.currentVersion).toBe(DYNAMICODE_VERSION);
     expect(reconciledSnap.release.availableVersion).toBeNull();
     expect(reconciledSnap.release.phase).toBeNull();
     expect(reconciledSnap.release.downloadedPath).toBeUndefined();
@@ -3031,5 +3036,123 @@ describe('@dynamic/hub integration', () => {
     expect(promptCaptured[1]?.systemPrompt).toContain('<dispatch_thread>');
 
     promptWorkerWs.close();
+  });
+
+  it('v0.1.10: syncLiveCatalog(false) re-syncs within 30s dedup window when a newly registered Worker expands authenticated providers (claude -> claude + antigravity)', async () => {
+    let fetchCalls = 0;
+    let agyDiscoveryCalls = 0;
+    const baseFetch = createMockLiveFetch();
+    const countingFetch = (async (input: string | URL, init?: RequestInit) => {
+      if (String(input).includes('openrouter.ai')) {
+        fetchCalls += 1;
+      }
+      return baseFetch(input, init);
+    }) as typeof fetch;
+
+    const hub = await startTestHub({
+      disableLiveCatalogFetch: false,
+      detectedCliAccountsOverride: CLAUDE_AUTH_ACCOUNTS,
+      fetchImpl: countingFetch,
+      discoverAntigravityModels: async () => {
+        agyDiscoveryCalls += 1;
+        return {
+          authenticated: true,
+          rawConfigOptions: [],
+          models: [
+            {
+              id: 'gemini-neon',
+              name: 'Gemini Neon',
+              supportedEfforts: ['low', 'medium', 'high', 'xhigh'],
+            },
+          ],
+        };
+      },
+    });
+
+    // Wait for initial startup sync with only ['claude'] authenticated
+    await new Promise<void>((resolve, reject) => {
+      const deadline = Date.now() + 3000;
+      const check = () => {
+        if (hub.kernel.getSnapshot().models.length > 0) {
+          resolve();
+          return;
+        }
+        if (Date.now() > deadline) {
+          reject(new Error('Timed out waiting for startup catalog sync'));
+          return;
+        }
+        setTimeout(check, 20);
+      };
+      check();
+    });
+
+    expect(fetchCalls).toBe(1);
+    expect(agyDiscoveryCalls).toBe(0);
+    expect(hub.kernel.getSnapshot().models.some((m) => m.vendor === 'antigravity')).toBe(false);
+
+    // Calling syncLiveCatalog(false) again with the SAME auth set hits the 30s dedup cache
+    await hub.syncLiveCatalog(false);
+    expect(fetchCalls).toBe(1);
+
+    // Connect a Web client so we also verify `catalog.synced` broadcasts as `ws:event`
+    const webWs = new WebSocket(hub.wsUrl);
+    const webCollector = createMessageCollector(webWs);
+    await waitForWsOpen(webWs);
+    await webCollector.waitFor((m) => m.type === 'ws:snapshot');
+
+    // Now a Worker registers reporting BOTH claude AND antigravity authenticated within the 30s window!
+    const expandedAccounts: CliAccountStatus[] = [
+      CLAUDE_AUTH_ACCOUNTS[0],
+      CLAUDE_AUTH_ACCOUNTS[1],
+      {
+        provider: 'antigravity',
+        cliName: 'agy',
+        installed: true,
+        authenticated: true,
+        accountLabel: 'dev@google.com',
+        version: '1.6.1',
+        checkedAt: '2026-12-22T04:00:00.000Z',
+      },
+    ];
+    const workerDevice: DeviceNode = {
+      id: 'worker-agy-expand',
+      name: 'AGY Worker',
+      role: 'Worker',
+      icon: 'monitor',
+      os: 'windows',
+      osVersion: 'Windows 11',
+      arch: 'x64',
+      status: 'online',
+      cpu: 10,
+      mem: [8, 32],
+      disk: [100, 512],
+      uptime: '1h',
+      latency: '2ms',
+      capabilities: ['Git'],
+      tools: ['powershell', 'git', 'claude', 'agy'],
+      cliProviders: ['claude', 'antigravity'],
+      cliAccounts: expandedAccounts,
+      repos: [],
+      tailscaleIp: '100.64.0.99',
+    };
+
+    const workerWs = new WebSocket(hub.workerWsUrl);
+    await waitForWsOpen(workerWs);
+    workerWs.send(JSON.stringify({ type: 'ws:worker.register', device: workerDevice }));
+
+    await webCollector.waitFor(
+      (m) =>
+        m.type === 'ws:event' &&
+        (m.event as { type?: string })?.type === 'catalog.synced',
+    );
+
+    expect(fetchCalls).toBe(2);
+    expect(agyDiscoveryCalls).toBe(1);
+    const snap = hub.kernel.getSnapshot();
+    expect(snap.models.some((m) => m.id === 'antigravity/gemini-neon')).toBe(true);
+    expect(snap.settings.accounts.antigravity).toBe(true);
+
+    workerWs.close();
+    webWs.close();
   });
 });

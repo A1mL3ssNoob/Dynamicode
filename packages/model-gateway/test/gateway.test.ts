@@ -88,6 +88,7 @@ import {
   rankModelsForRule,
   rebalanceWeights,
   refreshBenchmarks,
+  resolveSafeDiscoveryCwd,
   resolveAttachmentImageBase64,
   resolveProviderForModel,
   selectAcpPermissionOption,
@@ -2662,4 +2663,135 @@ rl.on('line', (line) => {
     },
     15_000,
   );
+
+  it('runs Antigravity ACP discovery and OpenRouter fetch in parallel, resolves safe discovery cwd, and collapses full 28-entry agy 1.6.1 catalog cleanly', async () => {
+    // 1. Verify parallel startup in fetchLiveModelsForProviders (both start BEFORE either resolves!)
+    let agyStarted = false;
+    let orStarted = false;
+    let releaseAgy!: () => void;
+    let releaseOr!: () => void;
+    const agyGate = new Promise<void>((r) => {
+      releaseAgy = r;
+    });
+    const orGate = new Promise<void>((r) => {
+      releaseOr = r;
+    });
+
+    const parallelCatalogPromise = fetchLiveModelsForProviders(['antigravity'], {
+      discoverAntigravityModels: async () => {
+        agyStarted = true;
+        await agyGate;
+        return {
+          authenticated: true,
+          models: [{ id: 'gemini-neon', name: 'Gemini Neon', supportedEfforts: ['low', 'medium', 'high', 'xhigh'] }],
+          rawConfigOptions: [],
+        };
+      },
+      fetchImpl: async () => {
+        orStarted = true;
+        await orGate;
+        return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      },
+    });
+
+    // Wait one microtask tick — BOTH tasks must have started concurrently!
+    await new Promise((r) => setTimeout(r, 10));
+    expect(agyStarted).toBe(true);
+    expect(orStarted).toBe(true);
+    releaseAgy();
+    releaseOr();
+
+    const parallelCatalog = await parallelCatalogPromise;
+    expect(parallelCatalog.models).toHaveLength(1);
+    expect(parallelCatalog.models[0].note).toBe('');
+
+    // 2. Verify resolveSafeDiscoveryCwd avoids app install dirs & system roots
+    const fakeHome = path.join(os.tmpdir(), 'fake-home');
+    expect(resolveSafeDiscoveryCwd('D:\\Projects\\MyApp', 'C:\\Users\\u\\AppData\\Local\\Dynamicode', fakeHome)).toBe(
+      'D:\\Projects\\MyApp',
+    );
+    expect(resolveSafeDiscoveryCwd(undefined, 'C:\\Users\\u\\AppData\\Local\\Dynamicode', fakeHome)).toBe(fakeHome);
+    expect(resolveSafeDiscoveryCwd(undefined, 'C:\\Program Files\\Dynamicode', fakeHome)).toBe(fakeHome);
+    expect(resolveSafeDiscoveryCwd(undefined, '/Applications/Dynamicode.app/Contents/MacOS', fakeHome)).toBe(fakeHome);
+    expect(resolveSafeDiscoveryCwd(undefined, '/usr/bin', fakeHome)).toBe(fakeHome);
+    expect(resolveSafeDiscoveryCwd(undefined, '/', fakeHome)).toBe(fakeHome);
+    expect(resolveSafeDiscoveryCwd(undefined, 'D:\\Dynamic', fakeHome)).toBe('D:\\Dynamic');
+
+    const tmpInstallDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dynamic-install-marker-'));
+    try {
+      fs.writeFileSync(path.join(tmpInstallDir, 'Dynamicode.exe'), '');
+      expect(resolveSafeDiscoveryCwd(undefined, tmpInstallDir, fakeHome)).toBe(fakeHome);
+    } finally {
+      fs.rmSync(tmpInstallDir, { recursive: true, force: true });
+    }
+
+    // 3. Full realistic 28-entry agy 1.6.1 response collapses cleanly to 8 base models
+    const full28AvailableModels = [
+      // Gemini Neon (5 entries)
+      { modelId: 'gemini-neon-high', name: 'Gemini Neon (High)' },
+      { modelId: 'gemini-neon-xhigh', name: 'Gemini Neon (XHigh)' },
+      { modelId: 'gemini-neon-medium', name: 'Gemini Neon (Medium)' },
+      { modelId: 'gemini-neon-low', name: 'Gemini Neon (Low)' },
+      { modelId: 'gemini-neon', name: 'Gemini Neon' },
+      // Gemini Carbon (5 entries)
+      { modelId: 'gemini-carbon-high', name: 'Gemini Carbon (High)' },
+      { modelId: 'gemini-carbon-xhigh', name: 'Gemini Carbon (XHigh)' },
+      { modelId: 'gemini-carbon-medium', name: 'Gemini Carbon (Medium)' },
+      { modelId: 'gemini-carbon-low', name: 'Gemini Carbon (Low)' },
+      { modelId: 'gemini-carbon', name: 'Gemini Carbon' },
+      // Gemini Helium (5 entries)
+      { modelId: 'gemini-helium-high', name: 'Gemini Helium (High)' },
+      { modelId: 'gemini-helium-xhigh', name: 'Gemini Helium (XHigh)' },
+      { modelId: 'gemini-helium-medium', name: 'Gemini Helium (Medium)' },
+      { modelId: 'gemini-helium-low', name: 'Gemini Helium (Low)' },
+      { modelId: 'gemini-helium', name: 'Gemini Helium' },
+      // Gemini Hydrogen (4 entries)
+      { modelId: 'gemini-hydrogen-high', name: 'Gemini Hydrogen (High)' },
+      { modelId: 'gemini-hydrogen-medium', name: 'Gemini Hydrogen (Medium)' },
+      { modelId: 'gemini-hydrogen-low', name: 'Gemini Hydrogen (Low)' },
+      { modelId: 'gemini-hydrogen', name: 'Gemini Hydrogen' },
+      // Orchestrator (2 entries — non-effort parentheticals MUST stay intact!)
+      { modelId: 'orchestrator-neon', name: 'Orchestrator (Neon)' },
+      { modelId: 'orchestrator-carbon', name: 'Orchestrator (Carbon)' },
+      // Claude Opus 5.5 (4 entries)
+      { modelId: 'claude-opus-5-5-low', name: 'Claude Opus 5.5 (Low)' },
+      { modelId: 'claude-opus-5-5-medium', name: 'Claude Opus 5.5 (Medium)' },
+      { modelId: 'claude-opus-5-5-high', name: 'Claude Opus 5.5 (High)' },
+      { modelId: 'claude-opus-5-5', name: 'Claude Opus 5.5' },
+      // Claude Sonnet 5.5 (3 effort-only entries)
+      { modelId: 'claude-sonnet-5-5-low', name: 'Claude Sonnet 5.5 (Low)' },
+      { modelId: 'claude-sonnet-5-5-medium', name: 'Claude Sonnet 5.5 (Medium)' },
+      { modelId: 'claude-sonnet-5-5-high', name: 'Claude Sonnet 5.5 (High)' },
+    ];
+    expect(full28AvailableModels).toHaveLength(28);
+
+    const collapsed28 = extractModelsFromAcpSessionNew({
+      models: { currentModelId: 'gemini-neon', availableModels: full28AvailableModels },
+      configOptions: [],
+    });
+    expect(collapsed28.models.map((m) => m.name)).toEqual([
+      'Gemini Neon',
+      'Gemini Carbon',
+      'Gemini Helium',
+      'Gemini Hydrogen',
+      'Orchestrator (Neon)',
+      'Orchestrator (Carbon)',
+      'Claude Opus 5.5',
+      'Claude Sonnet 5.5',
+    ]);
+    for (const m of collapsed28.models) {
+      expect(m.name).not.toMatch(/\((?:None|Low|Medium|High|XHigh|Max)\)$/i);
+    }
+
+    const liveCollapsed = await fetchLiveModelsForProviders(['antigravity'], {
+      fetchImpl: async () => new Response(JSON.stringify({ data: [] }), { status: 200 }),
+      discoverAntigravityModels: async () => ({
+        authenticated: true,
+        models: collapsed28.models,
+        rawConfigOptions: [],
+      }),
+    });
+    expect(liveCollapsed.models).toHaveLength(8);
+    expect(liveCollapsed.models.every((m) => m.note !== 'Antigravity ACP 实装模型')).toBe(true);
+  });
 });

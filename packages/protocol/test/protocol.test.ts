@@ -110,7 +110,7 @@ describe('@dynamic/protocol', () => {
       expect(Object.keys(rule.weights)).toHaveLength(0);
     }
 
-    expect(DYNAMICODE_VERSION).toBe('0.1.9');
+    expect(DYNAMICODE_VERSION).toBe('0.1.10');
     expect(parsed.settings.mainModel).toBe('');
     expect(parsed.settings.mainEffort).toBe('medium');
     expect(parsed.settings.release.downloadMirror).toBe('auto');
@@ -126,9 +126,9 @@ describe('@dynamic/protocol', () => {
     });
     expect('sandbox' in parsed.settings).toBe(false);
     expect(parsed.release.repo).toBe('A1mL3ssNoob/Dynamicode');
-    expect(parsed.release.currentVersion).toBe('0.1.9');
-    expect(parsed.release.releases[0].notes).toContain('Dynamicode v0.1.9');
-    expect(parsed.release.devBuild.ver).toBe('0.1.9-dev');
+    expect(parsed.release.currentVersion).toBe('0.1.10');
+    expect(parsed.release.releases[0].notes).toContain('Dynamicode v0.1.10');
+    expect(parsed.release.devBuild.ver).toBe('0.1.10-dev');
 
     const liveRelease = ReleaseStateSchema.parse({
       ...parsed.release,

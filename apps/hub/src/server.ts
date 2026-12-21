@@ -26,6 +26,7 @@ import {
   type CliDetectionResult,
   type CodingAgentProvider,
   type CodingAgentUpdateResult,
+  type FetchLiveCatalogOptions,
   type ModelCliProvider,
 } from '@dynamic/model-gateway';
 import {
@@ -337,6 +338,8 @@ export interface HubServerOptions {
   detectedCliAccountsOverride?: CliAccountStatus[];
   /** Optional injectable `fetch` for live OpenRouter / SWE-bench requests */
   fetchImpl?: typeof fetch;
+  /** Optional injectable Antigravity ACP discovery callback (for deterministic unit tests) */
+  discoverAntigravityModels?: FetchLiveCatalogOptions['discoverAntigravityModels'];
   /** Disable automatic background live catalog fetch on startup / register (for offline unit tests) */
   disableLiveCatalogFetch?: boolean;
   /** Optional injectable Coding Agent updater override (for unit tests) */
@@ -791,10 +794,9 @@ export async function createHubServer(
         ),
       ).sort();
       const prevAuth = [...lastCatalogSyncSummary.authenticatedProviders].sort();
-      if (
-        lastCatalogSyncSummary.modelsCount > 0 ||
-        (workerAccounts.length === 0 || JSON.stringify(workerAuth) === JSON.stringify(prevAuth))
-      ) {
+      const sameAuthSet =
+        workerAccounts.length === 0 || JSON.stringify(workerAuth) === JSON.stringify(prevAuth);
+      if (sameAuthSet && lastCatalogSyncSummary.modelsCount > 0) {
         return lastCatalogSyncSummary;
       }
     }
@@ -830,6 +832,9 @@ export async function createHubServer(
 
       const catalog = await fetchLiveModelsForProviders(authenticatedProviders, {
         fetchImpl: options.fetchImpl,
+        ...(options.discoverAntigravityModels
+          ? { discoverAntigravityModels: options.discoverAntigravityModels }
+          : {}),
       });
 
       if (!closed) {
@@ -1724,8 +1729,11 @@ export async function createHubServer(
 
   // Initial live CLI account & model catalog sync on Hub startup (non-blocking)
   if (options.disableLiveCatalogFetch !== true) {
-    void syncLiveCatalog(false).catch(() => {
-      // Non-fatal on startup; user can trigger rescan in Settings -> Account / Devices
+    void syncLiveCatalog(false).catch((err) => {
+      console.warn(
+        '[dynamicode-hub] Initial live catalog sync failed:',
+        err instanceof Error ? err.message : String(err),
+      );
     });
   }
 

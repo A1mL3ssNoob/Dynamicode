@@ -483,39 +483,52 @@ export async function fetchLiveModelsForProviders(
   const maxModelsPerVendor = options.maxModelsPerVendor ?? 10;
   const hasAntigravity = uniqueProviders.includes('antigravity');
 
-  // Step 1: Discover Antigravity's real subscription models directly from `agy acp --stdio`
-  let agyDiscovery: AntigravityAcpDiscoveryResult | undefined;
-  if (hasAntigravity) {
-    const discoverFn =
-      options.discoverAntigravityModels ?? (() => discoverAntigravityAcpModels({ timeoutMs: 30_000 }));
+  // Run Antigravity ACP model discovery and OpenRouter catalog fetch in parallel
+  // so startup sync latency is max(agy, openrouter) instead of sum(agy, openrouter).
+  const agyTask: Promise<AntigravityAcpDiscoveryResult | undefined> = hasAntigravity
+    ? (async () => {
+        const discoverFn =
+          options.discoverAntigravityModels ??
+          (() => discoverAntigravityAcpModels({ timeoutMs: 30_000 }));
+        try {
+          return await discoverFn();
+        } catch (err) {
+          return {
+            models: [],
+            rawConfigOptions: [],
+            authenticated: false,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      })()
+    : Promise.resolve(undefined);
+
+  const openRouterTask: Promise<{
+    rawModels: OpenRouterModelRaw[] | null;
+    error?: string;
+  }> = (async () => {
     try {
-      agyDiscovery = await discoverFn();
+      const payload = (await fetchJsonWithTimeout(
+        OPENROUTER_MODELS_URL,
+        fetchImpl,
+        timeoutMs,
+      )) as { data?: OpenRouterModelRaw[] };
+      const data = Array.isArray(payload?.data) ? payload.data : null;
+      return {
+        rawModels: data,
+        error: data ? undefined : 'OpenRouter 响应缺少 data 数组',
+      };
     } catch (err) {
-      agyDiscovery = {
-        models: [],
-        rawConfigOptions: [],
-        authenticated: false,
+      return {
+        rawModels: null,
         error: err instanceof Error ? err.message : String(err),
       };
     }
-  }
+  })();
 
-  // Step 2: Fetch OpenRouter live catalog & pricing
-  let rawModels: OpenRouterModelRaw[] | null = null;
-  let openRouterError: string | undefined;
-  try {
-    const payload = (await fetchJsonWithTimeout(
-      OPENROUTER_MODELS_URL,
-      fetchImpl,
-      timeoutMs,
-    )) as { data?: OpenRouterModelRaw[] };
-    rawModels = Array.isArray(payload?.data) ? payload.data : null;
-    if (!rawModels) {
-      openRouterError = 'OpenRouter 响应缺少 data 数组';
-    }
-  } catch (err) {
-    openRouterError = err instanceof Error ? err.message : String(err);
-  }
+  const [agyDiscovery, openRouterRes] = await Promise.all([agyTask, openRouterTask]);
+  const rawModels = openRouterRes.rawModels;
+  const openRouterError = openRouterRes.error;
 
   // If OpenRouter failed and we have no ACP-discovered models either, return honest offline fallback
   if (!rawModels && (!agyDiscovery || agyDiscovery.models.length === 0)) {

@@ -780,7 +780,8 @@ async function probeAntigravityAccount(
     });
   }
 
-  const authTimeout = Math.min(5000, Math.max(options.timeoutMs ?? 0, 4000));
+  const authTimeout =
+    typeof options.timeoutMs === 'number' ? Math.max(1000, options.timeoutMs) : 12_000;
   const res = await runBinarySafe(
     detected.binaryPath,
     ['login', '--status'],

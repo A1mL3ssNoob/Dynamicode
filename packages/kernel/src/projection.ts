@@ -76,6 +76,11 @@ import {
   type WorkspaceMode,
   type WorkspaceSnapshot,
 } from '@dynamic/protocol';
+import {
+  applyModelRemapsToSnapshot,
+  matchModelByStrippedBaseName,
+  sanitizeCatalogModels,
+} from './catalog-sanitize.js';
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -522,14 +527,28 @@ function reconcileSelectedModels(state: WorkspaceSnapshot): void {
   const fallbackModel = eligibleModels[0]?.id ?? '';
 
   if (!state.settings.mainModel || !validModelIds.has(state.settings.mainModel)) {
-    state.settings.mainModel = fallbackModel;
+    const matched = state.settings.mainModel
+      ? matchModelByStrippedBaseName(state.settings.mainModel, eligibleModels)
+      : undefined;
+    if (matched) {
+      state.settings.mainModel = matched.model.id;
+      if (matched.inferredEffort) {
+        state.settings.mainEffort = matched.inferredEffort;
+      }
+    } else {
+      state.settings.mainModel = fallbackModel;
+    }
   }
   const mainBot = state.bots.main;
   if (mainBot && (!mainBot.workStyle.model || !validModelIds.has(mainBot.workStyle.model))) {
-    mainBot.workStyle.model = fallbackModel;
+    const matched = mainBot.workStyle.model
+      ? matchModelByStrippedBaseName(mainBot.workStyle.model, eligibleModels)
+      : undefined;
+    mainBot.workStyle.model = matched ? matched.model.id : state.settings.mainModel || fallbackModel;
   }
   if (state.settings.review.model && !validModelIds.has(state.settings.review.model)) {
-    state.settings.review.model = fallbackModel;
+    const matched = matchModelByStrippedBaseName(state.settings.review.model, eligibleModels);
+    state.settings.review.model = matched ? matched.model.id : fallbackModel;
   }
 }
 
@@ -2355,13 +2374,15 @@ function applyEventInPlace(
       if (Array.isArray(payload.vendors)) {
         state.vendors = structuredClone(payload.vendors as Vendor[]);
       }
-      if (Array.isArray(payload.models)) {
-        state.models = structuredClone(payload.models as ModelDefinition[]);
-      }
       if (payload.modelPrices && typeof payload.modelPrices === 'object') {
         state.modelPrices = structuredClone(
           payload.modelPrices as Record<string, ModelPrice>,
         );
+      }
+      if (Array.isArray(payload.models)) {
+        const { models, remap } = sanitizeCatalogModels(payload.models as ModelDefinition[]);
+        state.models = models;
+        applyModelRemapsToSnapshot(state as unknown as Record<string, unknown>, remap);
       }
       const sanitizedAccounts = sanitizeCliAccounts(payload.cliAccounts);
       if (sanitizedAccounts !== undefined) {

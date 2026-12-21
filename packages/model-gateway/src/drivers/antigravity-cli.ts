@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   DYNAMICODE_VERSION,
   type CliProviderAdapter,
@@ -1398,6 +1401,47 @@ export function disposeSharedAntigravityServers(): void {
   sharedAntigravityServers.disposeAll();
 }
 
+const INSTALL_DIR_MARKERS = [
+  'dynamic-ade.exe',
+  'Dynamicode.exe',
+  'dynamicode-daemon.exe',
+  'uninstall.exe',
+] as const;
+
+/**
+ * Resolve a safe working directory for `agy acp` discovery / prewarm.
+ * When launched from an installed desktop app (e.g. `AppData\Local\Dynamicode`,
+ * `Program Files\Dynamicode`, `Dynamicode.app`, `/usr/bin`, `/`), falls back to
+ * `os.homedir()` so `agy` never scans an app install directory as a workspace.
+ */
+export function resolveSafeDiscoveryCwd(
+  explicitCwd?: string,
+  currentCwd: string = process.cwd(),
+  homeDir: string = os.homedir(),
+): string {
+  if (explicitCwd && explicitCwd.trim()) return explicitCwd.trim();
+  const normalized = currentCwd.replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '') || '/';
+  if (
+    normalized === '/' ||
+    normalized === '/usr/bin' ||
+    /\/appdata\/local\/dynamicode(?:\/|$)/i.test(normalized) ||
+    /\/program files(?: \(x86\))?\/dynamicode(?:\/|$)/i.test(normalized) ||
+    /\/applications\/dynamicode\.app(?:\/|$)/i.test(normalized)
+  ) {
+    return homeDir;
+  }
+  try {
+    for (const marker of INSTALL_DIR_MARKERS) {
+      if (fs.existsSync(path.join(currentCwd, marker))) {
+        return homeDir;
+      }
+    }
+  } catch {
+    // ignore fs probe errors
+  }
+  return currentCwd;
+}
+
 /**
  * Discover Antigravity's real authenticated subscription models and reasoning effort options.
  * When using the default real `antigravity` CLI (no custom args/env), reuses the module-level
@@ -1418,6 +1462,7 @@ export async function discoverAntigravityAcpModels(
   }
 
   const timeoutMs = options.timeoutMs ?? 30_000;
+  const discoveryCwd = resolveSafeDiscoveryCwd(options.cwd);
   const args = options.args ?? [...ANTIGRAVITY_DEFAULT_ACP_ARGS];
   const useShared =
     options.useSharedServer ??
@@ -1430,7 +1475,7 @@ export async function discoverAntigravityAcpModels(
     const acquired = acquireSharedAntigravityServer(
       detected.binaryPath,
       args,
-      options.cwd ?? process.cwd(),
+      discoveryCwd,
       options.env,
     );
     server = acquired.server;
@@ -1439,7 +1484,7 @@ export async function discoverAntigravityAcpModels(
     server = new SharedAntigravityAcpServer(
       detected.binaryPath,
       args,
-      options.cwd ?? process.cwd(),
+      discoveryCwd,
       options.env,
     );
   }
@@ -1450,7 +1495,7 @@ export async function discoverAntigravityAcpModels(
     const sessionRes = await server.sendRequest(
       'session/new',
       {
-        cwd: options.cwd ?? process.cwd(),
+        cwd: discoveryCwd,
         mcpServers: [],
       },
       timeoutMs,
@@ -1553,11 +1598,12 @@ export class AntigravityCliDriver implements CliProviderAdapter {
    * Pre-warm the shared `agy acp --stdio --disable-telemetry` server (`initialize`)
    * so the user's first turn has zero cold-start latency.
    */
-  async prewarm(cwd = process.cwd()): Promise<boolean> {
+  async prewarm(cwd?: string): Promise<boolean> {
     const caps = await this.probe();
     if (!caps.installed || !caps.binaryPath) return false;
+    const safeCwd = resolveSafeDiscoveryCwd(cwd);
     const args = buildAntigravityAcpArgs('workspace-write', this.baseArgs);
-    const { server, key } = acquireSharedAntigravityServer(caps.binaryPath, args, cwd);
+    const { server, key } = acquireSharedAntigravityServer(caps.binaryPath, args, safeCwd);
     try {
       await server.ensureReady(30_000);
       sharedAntigravityServers.touch(key);

@@ -12,6 +12,7 @@ import {
   type HandoffPacket,
   type MessageAttachment,
   type ModelBenchmark,
+  type ModelDefinition,
   type OrchestratorEngine,
   type UiEmission,
 } from '@dynamic/protocol';
@@ -1565,6 +1566,265 @@ describe('Projection Determinism & Full Domain Coverage', () => {
       expect(host.rebuildFromEventLog()).toEqual(snap);
     } finally {
       host.close();
+    }
+  });
+
+  it('sanitizes legacy 28-model v0.1.8 Antigravity snapshots, replays old catalog.synced events cleanly, and reconciles base-name mainModel', async () => {
+    const makeAgy = (
+      name: string,
+      note = 'Antigravity ACP 实装模型',
+      extra: Partial<ModelDefinition> = {},
+    ): ModelDefinition => ({
+      id: `antigravity/${name}`,
+      vendor: 'antigravity',
+      name,
+      note,
+      cliModelId: name,
+      ...extra,
+    });
+
+    const legacy28Models: ModelDefinition[] = [
+      // Gemini Neon (5)
+      makeAgy('Gemini Neon (High)'),
+      makeAgy('Gemini Neon (XHigh)'),
+      makeAgy('Gemini Neon (Medium)'),
+      makeAgy('Gemini Neon (Low)'),
+      makeAgy('Gemini Neon', '1M 上下文', { contextWindow: 1_000_000 }),
+      // Gemini Carbon (5)
+      makeAgy('Gemini Carbon (High)'),
+      makeAgy('Gemini Carbon (XHigh)'),
+      makeAgy('Gemini Carbon (Medium)'),
+      makeAgy('Gemini Carbon (Low)'),
+      makeAgy('Gemini Carbon'),
+      // Gemini Helium (4)
+      makeAgy('Gemini Helium (High)'),
+      makeAgy('Gemini Helium (Medium)'),
+      makeAgy('Gemini Helium (Low)'),
+      makeAgy('Gemini Helium'),
+      // Gemini Hydrogen (4)
+      makeAgy('Gemini Hydrogen (High)'),
+      makeAgy('Gemini Hydrogen (Medium)'),
+      makeAgy('Gemini Hydrogen (Low)'),
+      makeAgy('Gemini Hydrogen'),
+      // Orchestrator non-effort parenthesized names (2 — MUST be preserved!)
+      makeAgy('Orchestrator (Neon)'),
+      makeAgy('Orchestrator (Carbon)'),
+      // Claude Opus 5.5 (4: base + Low/Med/High)
+      makeAgy('Claude Opus 5.5 (Low)'),
+      makeAgy('Claude Opus 5.5 (Med)'),
+      makeAgy('Claude Opus 5.5 (High)'),
+      makeAgy('Claude Opus 5.5'),
+      // Claude Sonnet 5.5 (4: effort-suffixed ONLY, no base entry)
+      makeAgy('Claude Sonnet 5.5 (Low)'),
+      makeAgy('Claude Sonnet 5.5 (Med)', '200K 上下文', { contextWindow: 200_000 }),
+      makeAgy('Claude Sonnet 5.5 (High)'),
+      makeAgy('Claude Sonnet 5.5 (XHigh)'),
+    ];
+    expect(legacy28Models).toHaveLength(28);
+
+    const expected8Names = [
+      'Gemini Neon',
+      'Gemini Carbon',
+      'Gemini Helium',
+      'Gemini Hydrogen',
+      'Orchestrator (Neon)',
+      'Orchestrator (Carbon)',
+      'Claude Opus 5.5',
+      'Claude Sonnet 5.5',
+    ];
+
+    // 1. Persisted v0.1.8 SQLite snapshot migration at 0ms boot
+    const tmpDir = makeTempDir('dynamic-kernel-agy-28-');
+    const dbPath = path.join(tmpDir, 'v018.db');
+    const baseHost = new KernelHost({ config: { dbPath } });
+    const legacySnap = baseHost.getSnapshot();
+    baseHost.close();
+
+    legacySnap.vendors = [{ id: 'antigravity', name: 'Antigravity' }];
+    legacySnap.models = structuredClone(legacy28Models);
+    legacySnap.modelPrices = {
+      'antigravity/Gemini Neon (High)': {
+        modelId: 'antigravity/Gemini Neon (High)',
+        inputPerM: 2,
+        cacheReadPerM: 0.2,
+        outputPerM: 12,
+      },
+    };
+    legacySnap.cliAccounts = [
+      {
+        provider: 'antigravity',
+        cliName: 'agy',
+        installed: true,
+        authenticated: true,
+        checkedAt: '2026-12-22T00:00:00.000Z',
+      },
+    ];
+    legacySnap.settings.accounts.antigravity = true;
+    legacySnap.settings.mainModel = 'antigravity/Gemini Neon (High)';
+    legacySnap.settings.mainEffort = 'medium';
+    legacySnap.bots.main.workStyle.model = 'antigravity/Gemini Neon (High)';
+    legacySnap.settings.hiddenModels = [
+      'antigravity/Gemini Carbon (Low)',
+      'antigravity/Gemini Carbon (High)',
+    ];
+    legacySnap.routingRules.backend.manualModel = 'antigravity/Claude Opus 5.5 (High)';
+    legacySnap.threads.push({
+      id: 'T-9',
+      title: 'Legacy Thread',
+      channel: 'main',
+      status: 'done',
+      model: 'antigravity/Claude Sonnet 5.5 (High)',
+      device: 'local',
+      progress: 1,
+      tokens: '1K',
+      cache: '0%',
+      started: '10:00',
+      sessions: ['S-9'],
+    });
+    legacySnap.sessions.push({
+      id: 'S-9',
+      thread: 'T-9',
+      title: 'Legacy Session',
+      model: 'antigravity/Claude Sonnet 5.5 (High)',
+      device: 'local',
+      status: 'done',
+      time: '10:00',
+      state: '已完成',
+      cliProvider: 'antigravity',
+    });
+
+    const store = new EventStore({ dbPath });
+    try {
+      store.saveSnapshot(0, legacySnap);
+      const loaded = store.loadSnapshot();
+      expect(loaded).not.toBeNull();
+      const s = loaded!.state;
+      expect(s.models.map((m) => m.name)).toEqual(expected8Names);
+      expect(s.models.some((m) => m.note === 'Antigravity ACP 实装模型')).toBe(false);
+      expect(s.models.find((m) => m.name === 'Gemini Neon')).toMatchObject({
+        id: 'antigravity/Gemini Neon',
+        note: '1M 上下文',
+        supportedEfforts: ['low', 'medium', 'high', 'xhigh'],
+      });
+      expect(s.models.find((m) => m.name === 'Claude Sonnet 5.5')).toMatchObject({
+        id: 'antigravity/Claude Sonnet 5.5 (Med)',
+        name: 'Claude Sonnet 5.5',
+        note: '200K 上下文',
+        supportedEfforts: ['low', 'medium', 'high', 'xhigh'],
+      });
+      expect(s.settings.mainModel).toBe('antigravity/Gemini Neon');
+      expect(s.settings.mainEffort).toBe('high');
+      expect(s.bots.main.workStyle.model).toBe('antigravity/Gemini Neon');
+      expect(s.settings.hiddenModels).toEqual(['antigravity/Gemini Carbon']);
+      expect(s.routingRules.backend.manualModel).toBe('antigravity/Claude Opus 5.5');
+      expect(s.threads[0].model).toBe('antigravity/Claude Sonnet 5.5 (Med)');
+      expect(s.sessions[0].model).toBe('antigravity/Claude Sonnet 5.5 (Med)');
+      expect(s.sessions[0].effort).toBe('high');
+      expect(s.modelPrices['antigravity/Gemini Neon']).toMatchObject({
+        modelId: 'antigravity/Gemini Neon',
+        inputPerM: 2,
+      });
+      expect(s.modelPrices['antigravity/Gemini Neon (High)']).toBeUndefined();
+    } finally {
+      store.close();
+    }
+
+    // 2. Replaying an old v0.1.8 catalog.synced event from events ledger produces clean 8 models
+    const replayHost = new KernelHost({ config: { dbPath: ':memory:' } });
+    try {
+      await replayHost.commitEvent({
+        type: 'setting.updated',
+        actor: USER_ACTOR,
+        entityType: 'setting',
+        entityId: 'settings',
+        payload: { mainModel: 'antigravity/Gemini Neon (High)' },
+      });
+      await replayHost.commitEvent({
+        type: 'catalog.synced',
+        actor: SYSTEM_ACTOR,
+        entityType: 'catalog',
+        entityId: 'catalog',
+        payload: {
+          vendors: [{ id: 'antigravity', name: 'Antigravity' }],
+          models: legacy28Models,
+          cliAccounts: [
+            {
+              provider: 'antigravity',
+              cliName: 'agy',
+              installed: true,
+              authenticated: true,
+              checkedAt: '2026-12-22T01:00:00.000Z',
+            },
+          ],
+        },
+      });
+      const liveAfterOldCatalog = replayHost.getSnapshot();
+      expect(liveAfterOldCatalog.models.map((m) => m.name)).toEqual(expected8Names);
+      expect(liveAfterOldCatalog.models.some((m) => m.note === 'Antigravity ACP 实装模型')).toBe(
+        false,
+      );
+      expect(liveAfterOldCatalog.settings.mainModel).toBe('antigravity/Gemini Neon');
+      expect(liveAfterOldCatalog.settings.mainEffort).toBe('high');
+      expect(replayHost.rebuildFromEventLog()).toEqual(liveAfterOldCatalog);
+
+      // 3. Reconcile base-name matching when live catalog.synced arrives with already-clean models
+      //    and Anthropic listed first — must stay on user's Antigravity Gemini Neon instead of switching vendors!
+      await replayHost.commitEvent({
+        type: 'setting.updated',
+        actor: USER_ACTOR,
+        entityType: 'setting',
+        entityId: 'settings',
+        payload: { mainModel: 'antigravity/Gemini Neon (XHigh)', mainEffort: 'low' },
+      });
+      await replayHost.commitEvent({
+        type: 'catalog.synced',
+        actor: SYSTEM_ACTOR,
+        entityType: 'catalog',
+        entityId: 'catalog',
+        payload: {
+          vendors: [
+            { id: 'anthropic', name: 'Anthropic' },
+            { id: 'antigravity', name: 'Antigravity' },
+          ],
+          models: [
+            {
+              id: 'anthropic/claude-sonnet-4.5',
+              vendor: 'anthropic',
+              name: 'Claude Sonnet 4.5',
+              note: '',
+            },
+            {
+              id: 'antigravity/Gemini Neon',
+              vendor: 'antigravity',
+              name: 'Gemini Neon',
+              note: '',
+              supportedEfforts: ['low', 'medium', 'high', 'xhigh'],
+            },
+          ],
+          cliAccounts: [
+            {
+              provider: 'claude',
+              cliName: 'claude',
+              installed: true,
+              authenticated: true,
+              checkedAt: '2026-12-22T01:05:00.000Z',
+            },
+            {
+              provider: 'antigravity',
+              cliName: 'agy',
+              installed: true,
+              authenticated: true,
+              checkedAt: '2026-12-22T01:05:00.000Z',
+            },
+          ],
+        },
+      });
+      const afterCleanSync = replayHost.getSnapshot();
+      expect(afterCleanSync.settings.mainModel).toBe('antigravity/Gemini Neon');
+      expect(afterCleanSync.settings.mainEffort).toBe('xhigh');
+      expect(afterCleanSync.bots.main.workStyle.model).toBe('antigravity/Gemini Neon');
+    } finally {
+      replayHost.close();
     }
   });
 
