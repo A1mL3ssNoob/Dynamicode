@@ -135,6 +135,14 @@ export const AppShell: React.FC<AppShellProps> = ({
             openModal('keys');
           }}
         />
+        <PopoverMenuItem
+          icon="server"
+          label="配置 Hub 地址"
+          onClick={() => {
+            close();
+            openModal('hubConfig');
+          }}
+        />
         <div className="menu-sep" />
         <PopoverMenuItem
           icon="refresh"
@@ -214,10 +222,12 @@ export const AppShell: React.FC<AppShellProps> = ({
 
           <div className="rail-spacer" />
 
-          <span
+          <button
+            type="button"
             className={`conn-dot ${connectionStatus}`}
-            data-tip={connLabel}
+            data-tip={`${connLabel}（点击配置）`}
             aria-label={connLabel}
+            onClick={() => openModal('hubConfig')}
           />
 
           <button

@@ -9,7 +9,10 @@
   margin-bottom: 4px;
   flex: none;
   background: var(--ok);
-  transition: background 0.2s;
+  transition: background 0.2s, outline 0.12s;
+}
+.conn-dot:hover {
+  outline: 4px solid var(--bg-400);
 }
 .conn-dot.connecting,
 .conn-dot.reconnecting {

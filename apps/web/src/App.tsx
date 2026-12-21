@@ -1,14 +1,15 @@
 import React from 'react';
 import { AppProvider, useApp } from './store/AppContext';
 import { AppShell } from './components/AppShell';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { MainHeader } from './components/Primitives';
 import { Icon } from './components/Icons';
 import {
   getRegisteredView,
-  loadFeatureViews,
   ROUTE_RAIL_MAP,
   ROUTE_TITLES,
 } from './views/registry';
+import { loadFeatureViews } from './views/loadViews';
 
 // Auto-discover any feature views under `apps/web/src/views/*/index.tsx`
 loadFeatureViews();
@@ -137,9 +138,11 @@ const ActiveWorkspace: React.FC = () => {
 };
 
 export const App: React.FC = () => (
-  <AppProvider>
-    <ActiveWorkspace />
-  </AppProvider>
+  <ErrorBoundary>
+    <AppProvider>
+      <ActiveWorkspace />
+    </AppProvider>
+  </ErrorBoundary>
 );
 
 export default App;

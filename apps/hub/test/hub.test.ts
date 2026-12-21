@@ -209,6 +209,52 @@ describe('@dynamic/hub integration', () => {
     expect(await spaRes.text()).toContain('Dynamic SPA');
   });
 
+  it('serves CORS headers for Tauri v2 desktop and local dev origins on OPTIONS and /api/* requests', async () => {
+    const hub = await startTestHub();
+
+    const preflight = await fetch(`${hub.url}/api/snapshot`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'http://tauri.localhost',
+        'Access-Control-Request-Method': 'GET',
+        'Access-Control-Request-Headers': 'Content-Type',
+        'Access-Control-Request-Private-Network': 'true',
+      },
+    });
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get('access-control-allow-origin')).toBe('http://tauri.localhost');
+    expect(preflight.headers.get('access-control-allow-methods')).toContain('POST');
+    expect(preflight.headers.get('access-control-allow-headers')).toContain('Content-Type');
+    expect(preflight.headers.get('access-control-allow-private-network')).toBe('true');
+    expect(preflight.headers.get('vary')).toContain('Origin');
+
+    for (const origin of [
+      'http://tauri.localhost',
+      'https://tauri.localhost',
+      'tauri://localhost',
+      'http://localhost:5175',
+      'http://127.0.0.1:5175',
+    ]) {
+      const getRes = await fetch(`${hub.url}/api/snapshot`, {
+        headers: { Origin: origin },
+      });
+      expect(getRes.status).toBe(200);
+      expect(getRes.headers.get('access-control-allow-origin')).toBe(origin);
+      expect(getRes.headers.get('vary')).toContain('Origin');
+    }
+
+    const postRes = await fetch(`${hub.url}/api/commands`, {
+      method: 'POST',
+      headers: {
+        Origin: 'http://tauri.localhost',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ type: 'settings.update', payload: { font: 'sans' } }),
+    });
+    expect(postRes.status).toBe(200);
+    expect(postRes.headers.get('access-control-allow-origin')).toBe('http://tauri.localhost');
+  });
+
   it('orchestrates chat.send via Main Bot (small talk vs new work thread dispatch) and stores secrets in encrypted vault', async () => {
     const hub = await startTestHub();
     const beforeThreads = hub.kernel.getSnapshot().threads.length;

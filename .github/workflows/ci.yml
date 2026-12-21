@@ -154,3 +154,145 @@ jobs:
             apps/desktop/src-tauri/target/release/bundle/msi/*.msi
             apps/desktop/src-tauri/target/release/bundle/deb/*.deb
             apps/desktop/src-tauri/target/release/bundle/appimage/*.AppImage
+
+  publish-release:
+    name: Publish CI Release
+    needs: [verify, desktop-build]
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Cache pnpm store
+        uses: actions/cache@v4
+        with:
+          path: .pnpm-store
+          key: ${{ runner.os }}-pnpm-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-
+
+      - name: Download 3-platform desktop installers
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dynamic-ade-desktop-*
+          path: dist-release-raw
+
+      - name: Build & package Hub/Worker/Web bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm build
+          VERSION="$(node -p "require('./package.json').version")"
+          STAGE="release-staging/dynamic-ade-services"
+          mkdir -p "$STAGE" dist-release-flat
+          for dir in apps/hub/dist apps/worker/dist apps/web/dist packages/protocol/dist packages/kernel/dist packages/model-gateway/dist packages/integrations/dist packages/orchestrators/router-bot-v1/dist; do
+            if [ -d "$dir" ]; then
+              mkdir -p "$STAGE/$dir"
+              cp -R "$dir/." "$STAGE/$dir/"
+            fi
+          done
+          cp package.json pnpm-workspace.yaml "$STAGE/"
+          tar -czf "dist-release-flat/dynamic-ade-v${VERSION}-services.tar.gz" -C release-staging "dynamic-ade-services"
+
+      - name: Flatten installers and generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-release-flat
+          COUNT=0
+          while IFS= read -r -d '' file; do
+            base="$(basename "$file" | tr ' ' '-')"
+            dest="dist-release-flat/$base"
+            if [ -e "$dest" ]; then
+              parent="$(basename "$(dirname "$file")" | tr ' ' '-')"
+              dest="dist-release-flat/${parent}-${base}"
+            fi
+            cp "$file" "$dest"
+            COUNT=$((COUNT + 1))
+          done < <(find dist-release-raw -type f \( -name '*.dmg' -o -name '*.exe' -o -name '*.msi' -o -name '*.deb' -o -name '*.AppImage' \) -print0)
+
+          if [ "$COUNT" -lt 1 ]; then
+            echo "ERROR: No desktop installer artifacts found under dist-release-raw" >&2
+            exit 1
+          fi
+
+          (
+            cd dist-release-flat
+            LC_ALL=C sha256sum * > ../SHA256SUMS.txt
+          )
+          mv SHA256SUMS.txt dist-release-flat/SHA256SUMS.txt
+          ls -lh dist-release-flat
+          cat dist-release-flat/SHA256SUMS.txt
+
+      - name: Publish artifacts to GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          TARGET_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          RUN_NUMBER: ${{ github.run_number }}
+          RUN_ID: ${{ github.run_id }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "require('./package.json').version")"
+          SHORT_SHA="${TARGET_SHA:0:7}"
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            TAG="pr-${PR_NUMBER}"
+            TITLE="Dynamic ADE PR #${PR_NUMBER} (${SHORT_SHA})"
+            RELEASE_FLAG="--prerelease"
+          elif [ "$REF_NAME" = "main" ]; then
+            TAG="v${VERSION}-ci.${RUN_NUMBER}"
+            TITLE="Dynamic ADE v${VERSION} (CI #${RUN_NUMBER})"
+            RELEASE_FLAG="--latest"
+          else
+            TAG="v${VERSION}-ci.${RUN_NUMBER}"
+            TITLE="Dynamic ADE v${VERSION} (CI #${RUN_NUMBER} · ${REF_NAME})"
+            RELEASE_FLAG="--prerelease"
+          fi
+
+          cat > release-notes.md <<EOF
+          Automated CI build artifacts for **Dynamic ADE** (\`${SHORT_SHA}\`).
+
+          - **Workflow Run:** https://github.com/${REPO}/actions/runs/${RUN_ID}
+          - **Commit:** \`${TARGET_SHA}\`
+          - **Channel:** \`${TAG}\`
+
+          ### Included Artifacts
+          - **macOS (arm64):** \`.dmg\`
+          - **Windows (x64):** \`.exe\` (NSIS) & \`.msi\`
+          - **Linux (x64):** \`.deb\` & \`.AppImage\`
+          - **Hub / Worker / Web bundle:** \`dynamic-ade-v${VERSION}-services.tar.gz\`
+          - **Checksums:** \`SHA256SUMS.txt\`
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Updating existing GitHub Release: $TAG"
+            gh release edit "$TAG" --title "$TITLE" --notes-file release-notes.md
+            gh release upload "$TAG" dist-release-flat/* --clobber
+          else
+            echo "Creating GitHub Release: $TAG ($RELEASE_FLAG)"
+            gh release create "$TAG" dist-release-flat/* \
+              --target "$TARGET_SHA" \
+              --title "$TITLE" \
+              --notes-file release-notes.md \
+              $RELEASE_FLAG
+          fi

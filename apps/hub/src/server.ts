@@ -114,7 +114,38 @@ function isSandboxEnabled(settings: unknown): boolean {
   return sb?.enabled === true;
 }
 
-function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
+const ALLOWED_CORS_ORIGIN_PATTERNS: RegExp[] = [
+  /^https?:\/\/tauri\.localhost$/i,
+  /^tauri:\/\/localhost$/i,
+  /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i,
+  /^https?:\/\/[a-z0-9-]+\.[a-z0-9-]+\.ts\.net(?::\d+)?$/i,
+  /^https?:\/\/100\.(?:6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\.\d{1,3}\.\d{1,3}(?::\d+)?$/i,
+];
+
+export function isAllowedCorsOrigin(origin: string): boolean {
+  return ALLOWED_CORS_ORIGIN_PATTERNS.some((pattern) => pattern.test(origin));
+}
+
+export function applyCorsHeaders(req: IncomingMessage, res: ServerResponse): void {
+  const origin = req.headers.origin;
+  const allowOrigin = origin && isAllowedCorsOrigin(origin) ? origin : '*';
+  res.setHeader('Access-Control-Allow-Origin', allowOrigin);
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  res.setHeader('Access-Control-Max-Age', '86400');
+  if (req.headers['access-control-request-private-network'] === 'true') {
+    res.setHeader('Access-Control-Allow-Private-Network', 'true');
+  }
+  res.setHeader('Vary', 'Origin');
+}
+
+function sendJson(
+  req: IncomingMessage,
+  res: ServerResponse,
+  statusCode: number,
+  body: unknown,
+): void {
+  applyCorsHeaders(req, res);
   const payload = JSON.stringify(body);
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -122,14 +153,6 @@ function sendJson(res: ServerResponse, statusCode: number, body: unknown): void 
     'Cache-Control': 'no-store',
   });
   res.end(payload);
-}
-
-function applyCors(req: IncomingMessage, res: ServerResponse): void {
-  const origin = req.headers.origin;
-  res.setHeader('Access-Control-Allow-Origin', origin || '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-  res.setHeader('Vary', 'Origin');
 }
 
 function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
@@ -361,9 +384,9 @@ export async function createHubServer(
     req: IncomingMessage,
     res: ServerResponse,
   ): Promise<void> => {
-    applyCors(req, res);
+    applyCorsHeaders(req, res);
 
-    if (req.method === 'OPTIONS') {
+    if ((req.method || '').toUpperCase() === 'OPTIONS') {
       res.writeHead(204);
       res.end();
       return;
@@ -380,7 +403,7 @@ export async function createHubServer(
       const clis = await getDetectedClis();
       const activeOrch = kernel.getActiveOrchestrator();
       const actualPort = getBoundPort();
-      sendJson(res, 200, {
+      sendJson(req, res, 200, {
         ok: true,
         status: 'ok',
         version: HUB_VERSION,
@@ -402,7 +425,7 @@ export async function createHubServer(
     if (pathname === '/api/snapshot' && method === 'GET') {
       const snapshot = kernel.getSnapshot();
       const headSeq = kernel.eventStore.getHeadSeq();
-      sendJson(res, 200, { snapshot, headSeq });
+      sendJson(req, res, 200, { snapshot, headSeq });
       return;
     }
 
@@ -413,7 +436,7 @@ export async function createHubServer(
       const limit = limitRaw ? Math.max(1, Math.min(1000, Number.parseInt(limitRaw, 10) || 200)) : undefined;
       const events = kernel.eventStore.listSince(since, limit);
       const headSeq = kernel.eventStore.getHeadSeq();
-      sendJson(res, 200, { events, headSeq });
+      sendJson(req, res, 200, { events, headSeq });
       return;
     }
 
@@ -422,7 +445,7 @@ export async function createHubServer(
       try {
         body = await readJsonBody(req);
       } catch (err) {
-        sendJson(res, 400, {
+        sendJson(req, res, 400, {
           ok: false,
           error: err instanceof Error ? err.message : 'Invalid request body',
         });
@@ -431,7 +454,7 @@ export async function createHubServer(
 
       const type = typeof body.type === 'string' ? body.type : '';
       if (!type) {
-        sendJson(res, 400, { ok: false, error: 'Missing command "type"' });
+        sendJson(req, res, 400, { ok: false, error: 'Missing command "type"' });
         return;
       }
 
@@ -441,7 +464,7 @@ export async function createHubServer(
           : {};
 
       const result = await commandHandler.execute({ type, payload });
-      sendJson(res, 200, result);
+      sendJson(req, res, 200, result);
       return;
     }
 
@@ -451,7 +474,7 @@ export async function createHubServer(
       const headSeq = kernel.eventStore.getHeadSeq();
       gatewayRegistry.setSandboxMode(isSandboxEnabled(snapshot.settings));
       integrationsGateway.updateSettings(snapshot.settings);
-      sendJson(res, 200, { ok: true, mode: 'prototype', snapshot, headSeq });
+      sendJson(req, res, 200, { ok: true, mode: 'prototype', snapshot, headSeq });
       return;
     }
 
@@ -471,14 +494,14 @@ export async function createHubServer(
       const headSeq = kernel.eventStore.getHeadSeq();
       gatewayRegistry.setSandboxMode(isSandboxEnabled(snapshot.settings));
       integrationsGateway.updateSettings(snapshot.settings);
-      sendJson(res, 200, { ok: true, mode, snapshot, headSeq });
+      sendJson(req, res, 200, { ok: true, mode, snapshot, headSeq });
       return;
     }
 
     if (pathname === '/api/clis' && method === 'GET') {
       const refresh = parsedUrl.searchParams.get('refresh') === '1';
       const clis = await getDetectedClis(refresh);
-      sendJson(res, 200, {
+      sendJson(req, res, 200, {
         ok: true,
         platform: process.platform,
         clis,
@@ -495,7 +518,7 @@ export async function createHubServer(
         Number.isInteger(prNum) && prNum > 0
           ? await integrationsGateway.github.getPullRequestChecks(prNum)
           : undefined;
-      sendJson(res, 200, {
+      sendJson(req, res, 200, {
         ok: true,
         auth,
         ...(prChecks ? { prChecks } : {}),
@@ -504,7 +527,7 @@ export async function createHubServer(
     }
 
     if (pathname.startsWith('/api/')) {
-      sendJson(res, 404, { ok: false, error: `Unknown API route: ${method} ${pathname}` });
+      sendJson(req, res, 404, { ok: false, error: `Unknown API route: ${method} ${pathname}` });
       return;
     }
 
@@ -537,7 +560,7 @@ export async function createHubServer(
   const httpServer = http.createServer((req, res) => {
     void handleHttpRequest(req, res).catch((err) => {
       if (!res.headersSent) {
-        sendJson(res, 500, {
+        sendJson(req, res, 500, {
           ok: false,
           error: err instanceof Error ? err.message : 'Internal Server Error',
         });

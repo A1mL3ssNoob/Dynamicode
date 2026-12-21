@@ -99,34 +99,4 @@ export const ROUTE_TITLES: Record<string, string> = {
   usage: '用量',
 };
 
-/**
- * Auto-discovers and loads any Wave 2 view entrypoints dropped into
- * `apps/web/src/views/<feature>/index.tsx` without requiring edits to shell files.
- *
- * Supported module shapes in `apps/web/src/views/<feature>/index.tsx`:
- *   1. Top-level side-effect calls to `registerView(...)` / `registerModal(...)` / `registerMenu(...)`
- *   2. Named export `export const views: Record<string, RegisteredView>`
- *   3. Default export `export default view: RegisteredView`
- */
-interface ViewModuleExports {
-  default?: RegisteredView;
-  views?: Record<string, RegisteredView>;
-}
-
-let discovered = false;
-
-export function loadFeatureViews(): void {
-  if (discovered) return;
-  discovered = true;
-  const modules = import.meta.glob<ViewModuleExports>('./*/index.tsx', { eager: true });
-  for (const mod of Object.values(modules)) {
-    if (mod?.views && typeof mod.views === 'object') {
-      registerViews(mod.views);
-    }
-    if (mod?.default && typeof mod.default === 'object' && 'id' in mod.default && 'render' in mod.default) {
-      registerView(mod.default.id, mod.default);
-    }
-  }
-}
-
 export type { RegisteredView, ViewRenderProps };

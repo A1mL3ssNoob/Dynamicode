@@ -7,7 +7,14 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import { apiClient, HubRealtimeClient, type WsEnvelope } from '../api/client';
+import { createPrototypeSeedState } from '@dynamic/protocol';
+import {
+  apiClient,
+  HubRealtimeClient,
+  initApiBase,
+  subscribeHubUrlChange,
+  type WsEnvelope,
+} from '../api/client';
 import type {
   AppContextValue,
   BoardViewMode,
@@ -263,43 +270,74 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [syncNavFlags]);
 
   // Data fetching & WebSocket sync
+  const offlineFallbackNotifiedRef = useRef<boolean>(false);
+
   const refreshSnapshot = useCallback(async () => {
     try {
+      await initApiBase();
       const data = await apiClient.fetchSnapshot();
       setSnapshot(data);
       setError(null);
+      offlineFallbackNotifiedRef.current = false;
     } catch (err) {
-      setError(err instanceof Error ? err.message : '无法连接到 Hub');
+      const message = err instanceof Error ? err.message : '无法连接到 Hub';
+      setError(message);
+      setConnectionStatus('offline');
+      // Fall back immediately to prototype seed state when Hub isn't running yet
+      // so the desktop/web app is immediately interactive instead of an error screen.
+      setSnapshot((prev) => prev ?? createPrototypeSeedState());
+      if (!offlineFallbackNotifiedRef.current) {
+        offlineFallbackNotifiedRef.current = true;
+        showToast('未检测到本地 Hub，已进入演示预览模式（运行 pnpm start 自动同步）');
+      }
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [showToast]);
 
   useEffect(() => {
-    void refreshSnapshot();
+    let cancelled = false;
+    let rt: HubRealtimeClient | null = null;
+    let unsubHubUrl: (() => void) | null = null;
 
-    const rt = new HubRealtimeClient({
-      onStatus: setConnectionStatus,
-      onSnapshot: (snap) => {
-        setSnapshot(snap);
-        setLoading(false);
-        setError(null);
-      },
-      onMessage: (env: WsEnvelope) => {
-        if (env.type === 'ws:event' || env.type === 'ws:session.chunk') {
-          if ('snapshot' in env && env.snapshot) {
-            setSnapshot(env.snapshot as WorkspaceSnapshot);
-          } else {
-            // Pull fresh state if the event carries a delta without an embedded snapshot
-            void refreshSnapshot();
+    void initApiBase().then(() => {
+      if (cancelled) return;
+      void refreshSnapshot();
+
+      rt = new HubRealtimeClient({
+        onStatus: setConnectionStatus,
+        onSnapshot: (snap) => {
+          setSnapshot(snap);
+          setLoading(false);
+          setError(null);
+          offlineFallbackNotifiedRef.current = false;
+        },
+        onMessage: (env: WsEnvelope) => {
+          if (env.type === 'ws:event' || env.type === 'ws:session.chunk') {
+            if ('snapshot' in env && env.snapshot) {
+              setSnapshot(env.snapshot as WorkspaceSnapshot);
+            } else {
+              // Pull fresh state if the event carries a delta without an embedded snapshot
+              void refreshSnapshot();
+            }
+          } else if (env.type === 'ws:error' && 'message' in env && typeof env.message === 'string') {
+            showToast(env.message);
           }
-        } else if (env.type === 'ws:error' && 'message' in env && typeof env.message === 'string') {
-          showToast(env.message);
-        }
-      },
+        },
+      });
+      rt.connect();
+
+      unsubHubUrl = subscribeHubUrlChange(() => {
+        rt?.reconnectNow();
+        void refreshSnapshot();
+      });
     });
-    rt.connect();
-    return () => rt.disconnect();
+
+    return () => {
+      cancelled = true;
+      unsubHubUrl?.();
+      rt?.disconnect();
+    };
   }, [refreshSnapshot, showToast]);
 
   // Actions via Hub REST API
