@@ -1,9 +1,11 @@
 import React, { useMemo, useState } from 'react';
 import { Icon } from './Icons';
+import { useSmoothStreamText } from '../utils/useSmoothStreamText';
 
 export interface MarkdownTextProps {
   text: string;
   className?: string;
+  streaming?: boolean;
 }
 
 interface CodeBlockProps {
@@ -368,10 +370,69 @@ function parseBlocks(source: string): React.ReactNode[] {
   return blocks;
 }
 
+const INLINE_CARET_TAGS = new Set(['p', 'h1', 'h2', 'h3', 'h4']);
+
+function appendStreamCaret(blocks: React.ReactNode[]): React.ReactNode[] {
+  const caret = <span key="md-stream-caret" className="md-stream-caret" aria-hidden="true" />;
+  if (blocks.length === 0) return [caret];
+
+  const lastIdx = blocks.length - 1;
+  const last = blocks[lastIdx];
+
+  if (React.isValidElement<{ children?: React.ReactNode }>(last) && typeof last.type === 'string') {
+    if (INLINE_CARET_TAGS.has(last.type)) {
+      const next = blocks.slice();
+      next[lastIdx] = React.cloneElement(
+        last,
+        undefined,
+        last.props.children,
+        caret,
+      );
+      return next;
+    }
+    if (last.type === 'ul' || last.type === 'ol') {
+      const items = React.Children.toArray(last.props.children);
+      const liIdx = items.length - 1;
+      const lastLi = items[liIdx];
+      if (
+        liIdx >= 0 &&
+        React.isValidElement<{ children?: React.ReactNode }>(lastLi) &&
+        lastLi.type === 'li'
+      ) {
+        const nextItems = items.slice();
+        nextItems[liIdx] = React.cloneElement(
+          lastLi,
+          undefined,
+          lastLi.props.children,
+          caret,
+        );
+        const next = blocks.slice();
+        next[lastIdx] = React.cloneElement(last, undefined, nextItems);
+        return next;
+      }
+    }
+  }
+
+  return [...blocks, caret];
+}
+
 /**
  * Zero-dependency, XSS-safe Markdown renderer in Apple minimalist style.
  */
-export const MarkdownText: React.FC<MarkdownTextProps> = ({ text, className = '' }) => {
-  const rendered = useMemo(() => parseBlocks(text || ''), [text]);
-  return <div className={`md-body ${className}`.trim()}>{rendered}</div>;
+export const MarkdownText: React.FC<MarkdownTextProps> = ({
+  text,
+  className = '',
+  streaming = false,
+}) => {
+  const visibleText = useSmoothStreamText(text || '', streaming);
+  const rendered = useMemo(() => {
+    const blocks = parseBlocks(visibleText);
+    return streaming && visibleText.length > 0 ? appendStreamCaret(blocks) : blocks;
+  }, [visibleText, streaming]);
+
+  return (
+    <div className={`md-body ${streaming ? 'md-streaming' : ''} ${className}`.trim()}>
+      {rendered}
+    </div>
+  );
 };

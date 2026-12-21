@@ -3,6 +3,7 @@ import { Icon } from '../../components/Icons';
 import { formatElapsed, useElapsedMs } from '../../components/TurnStatusPill';
 import type { LiveToolStep } from '../../types/view-context';
 import { formatToolDisplay } from '../../utils/toolFormat';
+import { useSmoothStreamText } from '../../utils/useSmoothStreamText';
 
 export interface LiveThinkingBlockProps {
   text: string;
@@ -28,12 +29,13 @@ export const LiveThinkingBlock: React.FC<LiveThinkingBlockProps> = ({
 
   const isOpen = userOverride !== null ? userOverride : !hasTextStarted;
   const elapsedMs = useElapsedMs(!hasTextStarted, startedAtRef.current);
+  const displayedText = useSmoothStreamText(text, !hasTextStarted);
 
   useEffect(() => {
     if (isOpen && !hasTextStarted && atLiveEdgeRef.current && bodyRef.current) {
       bodyRef.current.scrollTop = bodyRef.current.scrollHeight;
     }
-  }, [text, isOpen, hasTextStarted]);
+  }, [displayedText, isOpen, hasTextStarted]);
 
   const handleScroll = () => {
     const el = bodyRef.current;
@@ -66,7 +68,8 @@ export const LiveThinkingBlock: React.FC<LiveThinkingBlockProps> = ({
       </button>
       {isOpen && (
         <div ref={bodyRef} className="tr-think-body" onScroll={handleScroll}>
-          {text}
+          {displayedText}
+          {!hasTextStarted && <span className="md-stream-caret" aria-hidden="true" />}
         </div>
       )}
     </div>
@@ -142,7 +145,7 @@ export const LiveToolsList: React.FC<LiveToolsListProps> = ({ tools }) => {
         );
 
         return (
-          <div key={tool.callId} className="tr-tool">
+          <div key={tool.callId} className="tr-tool tr-tool-live-enter">
             {canExpand ? (
               <button
                 type="button"

@@ -639,7 +639,7 @@ export const ChatView: React.FC<ChatViewProps> = ({ channelId, snapshot }) => {
               {chatLiveTools.length > 0 && <LiveToolsList tools={chatLiveTools} />}
               {chatLiveStream.text && (
                 <div className="msg-text">
-                  <MarkdownText text={chatLiveStream.text} />
+                  <MarkdownText text={chatLiveStream.text} streaming />
                 </div>
               )}
             </div>

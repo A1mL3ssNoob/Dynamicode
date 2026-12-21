@@ -560,7 +560,7 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
           {liveTools.length > 0 && <LiveToolsList tools={liveTools} />}
           {liveStream.text && (
             <div className="tr-text">
-              <MarkdownText text={liveStream.text} />
+              <MarkdownText text={liveStream.text} streaming />
             </div>
           )}
         </>
