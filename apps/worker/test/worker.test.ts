@@ -829,7 +829,7 @@ describe('WorkerDaemon: WebSocket RPC dispatch, explicit sandbox opt-in, reconne
     await daemon.stop();
   }, 15_000);
 
-  it('aborts orphaned CLI jobs on WS disconnect, disposes drivers on stop, guards double start(), emits ws:terminal.exit, and reconnects on pong timeout', async () => {
+  it('aborts orphaned CLI jobs on WS disconnect, disposes drivers on stop, guards double start(), and emits ws:terminal.exit', async () => {
     const root = await createTempDir('dynamic-hygiene-');
     const sockets: MockWorkerSocket[] = [];
     let cliSignalAborted = false;
@@ -868,7 +868,7 @@ describe('WorkerDaemon: WebSocket RPC dispatch, explicit sandbox opt-in, reconne
       defaultCwd: root,
       reconnectInitialDelayMs: 50,
       reconnectMaxDelayMs: 200,
-      heartbeatIntervalMs: 80,
+      heartbeatIntervalMs: 60_000,
       cliRunner: new WorkerCliRunner({
         gatewayOptions: { drivers: { claude: slowCliDriver } },
       }),
@@ -932,19 +932,52 @@ describe('WorkerDaemon: WebSocket RPC dispatch, explicit sandbox opt-in, reconne
     await waitForCondition(() => cliSignalAborted, 2000);
     expect(cliSignalAborted).toBe(true);
 
-    // Reconnects automatically; then verify pong liveness timeout (> 2.5 * 80ms = 200ms) forces reconnect
+    // Reconnects automatically after disconnect
     await waitForCondition(() => sockets.length === 2, 2000);
-    const sock2 = sockets[1];
-    sock2.simulateOpen();
-
-    // Send no ws:pong on sock2 -> daemon should emit ws:ping, then force-close sock2 & open sock3
-    await waitForCondition(() => sock2.sent.some((m) => m.type === 'ws:ping'), 2000);
-    await waitForCondition(() => sock2.closed && sockets.length === 3, 2000);
-    expect(sock2.closed).toBe(true);
 
     // Stopping daemon disposes native CLI driver cleanly
     await daemon.stop();
     expect(driverDisposed).toBe(true);
     expect(daemon.getState()).toBe('stopped');
   }, 20_000);
+
+  it('reconnects automatically when Hub stops responding to ws:ping (pong liveness timeout)', async () => {
+    const root = await createTempDir('dynamic-pong-');
+    const sockets: MockWorkerSocket[] = [];
+
+    const daemon = new WorkerDaemon({
+      hubUrl: 'ws://127.0.0.1:5173/ws/worker',
+      workerId: 'worker-pong-node',
+      defaultCwd: root,
+      reconnectInitialDelayMs: 50,
+      reconnectMaxDelayMs: 200,
+      heartbeatIntervalMs: 80,
+      capabilitiesOptions: { skipTailscale: true, skipCliAccounts: true, cliTimeoutMs: 1000 },
+      transportFactory: () => {
+        const sock = new MockWorkerSocket();
+        sockets.push(sock);
+        return sock;
+      },
+    });
+
+    await daemon.start();
+    expect(sockets).toHaveLength(1);
+    const sock1 = sockets[0];
+    sock1.simulateOpen();
+
+    // Send no ws:pong on sock1 -> daemon emits ws:ping, then force-closes sock1 (> 2.5 * 80ms) & opens sock2
+    await waitForCondition(() => sock1.sent.some((m) => m.type === 'ws:ping'), 2000);
+    await waitForCondition(() => sock1.closed && sockets.length === 2, 2000);
+    expect(sock1.closed).toBe(true);
+
+    // Verify ws:pong updates latency cleanly on the reconnected socket
+    const sock2 = sockets[1];
+    sock2.simulateOpen();
+    sock2.simulateServerMessage({ type: 'ws:pong', ts: new Date().toISOString() });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(daemon.getState()).toBe('connected');
+
+    await daemon.stop();
+    expect(daemon.getState()).toBe('stopped');
+  }, 15_000);
 });
