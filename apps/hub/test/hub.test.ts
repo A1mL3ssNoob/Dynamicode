@@ -457,9 +457,18 @@ describe('@dynamic/hub integration', () => {
     expect(benchFail.data.error).toContain('拉取真实评测失败');
   });
 
-  it('enforces dual merge gate, stores ask secrets in encrypted vault, and keeps ci.rerun honest', async () => {
-    const hub = await startTestHub();
-    await hub.syncLiveCatalog(true);
+  it(
+    'enforces dual merge gate, stores ask secrets in encrypted vault, and keeps ci.rerun honest',
+    async () => {
+      const hub = await startTestHub();
+      await hub.syncLiveCatalog(true);
+
+      // Stub GitHub CLI adapter so the test stays deterministic and never stalls on Windows CI `gh.exe` / network latency
+      hub.integrationsGateway.github.getPullRequestChecks = async (prNumber) => ({
+        available: false,
+        reason: 'command_failed',
+        error: `no pull request found for #${prNumber}`,
+      });
 
     // Seed a review + blocking finding + failing CI + secret ask via canonical events
     await hub.kernel.commitEvent(
@@ -581,7 +590,9 @@ describe('@dynamic/hub integration', () => {
     });
     expect(ciRes.data.ok).toBe(false);
     expect(ciRes.data.error).toContain('无法获取真实 GitHub CI 状态');
-  });
+    },
+    15_000,
+  );
 
   it('broadcasts live /ws events & snapshot resets', async () => {
     const hub = await startTestHub();
