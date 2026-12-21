@@ -146,7 +146,7 @@ jobs:
       - name: Upload desktop installers
         uses: actions/upload-artifact@v4
         with:
-          name: dynamic-ade-desktop-${{ matrix.target }}
+          name: dynamicode-desktop-${{ matrix.target }}
           if-no-files-found: error
           path: |
             apps/desktop/src-tauri/target/release/bundle/dmg/*.dmg
@@ -188,7 +188,7 @@ jobs:
       - name: Download 3-platform desktop installers
         uses: actions/download-artifact@v4
         with:
-          pattern: dynamic-ade-desktop-*
+          pattern: dynamicode-desktop-*
           path: dist-release-raw
 
       - name: Build & package Hub/Worker/Web bundle
@@ -198,7 +198,7 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm build
           VERSION="$(node -p "require('./package.json').version")"
-          STAGE="release-staging/dynamic-ade-services"
+          STAGE="release-staging/dynamicode-services"
           mkdir -p "$STAGE" dist-release-flat
           for dir in apps/hub/dist apps/worker/dist apps/web/dist packages/protocol/dist packages/kernel/dist packages/model-gateway/dist packages/integrations/dist packages/orchestrators/router-bot-v1/dist; do
             if [ -d "$dir" ]; then
@@ -207,7 +207,7 @@ jobs:
             fi
           done
           cp package.json pnpm-workspace.yaml "$STAGE/"
-          tar -czf "dist-release-flat/dynamic-ade-v${VERSION}-services.tar.gz" -C release-staging "dynamic-ade-services"
+          tar -czf "dist-release-flat/dynamicode-v${VERSION}-services.tar.gz" -C release-staging "dynamicode-services"
 
       - name: Flatten installers and generate SHA256SUMS.txt
         shell: bash
@@ -257,20 +257,20 @@ jobs:
 
           if [ "$EVENT_NAME" = "pull_request" ]; then
             TAG="pr-${PR_NUMBER}"
-            TITLE="Dynamic ADE PR #${PR_NUMBER} (${SHORT_SHA})"
+            TITLE="Dynamicode PR #${PR_NUMBER} (${SHORT_SHA})"
             RELEASE_FLAG="--prerelease"
           elif [ "$REF_NAME" = "main" ]; then
             TAG="v${VERSION}-ci.${RUN_NUMBER}"
-            TITLE="Dynamic ADE v${VERSION} (CI #${RUN_NUMBER})"
+            TITLE="Dynamicode v${VERSION} (CI #${RUN_NUMBER})"
             RELEASE_FLAG="--latest"
           else
             TAG="v${VERSION}-ci.${RUN_NUMBER}"
-            TITLE="Dynamic ADE v${VERSION} (CI #${RUN_NUMBER} · ${REF_NAME})"
+            TITLE="Dynamicode v${VERSION} (CI #${RUN_NUMBER} · ${REF_NAME})"
             RELEASE_FLAG="--prerelease"
           fi
 
           cat > release-notes.md <<EOF
-          Automated CI build artifacts for **Dynamic ADE** (\`${SHORT_SHA}\`).
+          Automated CI build artifacts for **Dynamicode** (\`${SHORT_SHA}\`).
 
           - **Workflow Run:** https://github.com/${REPO}/actions/runs/${RUN_ID}
           - **Commit:** \`${TARGET_SHA}\`
@@ -280,7 +280,7 @@ jobs:
           - **macOS (arm64):** \`.dmg\`
           - **Windows (x64):** \`.exe\` (NSIS) & \`.msi\`
           - **Linux (x64):** \`.deb\` & \`.AppImage\`
-          - **Hub / Worker / Web bundle:** \`dynamic-ade-v${VERSION}-services.tar.gz\`
+          - **Hub / Worker / Web bundle:** \`dynamicode-v${VERSION}-services.tar.gz\`
           - **Checksums:** \`SHA256SUMS.txt\`
           EOF
 

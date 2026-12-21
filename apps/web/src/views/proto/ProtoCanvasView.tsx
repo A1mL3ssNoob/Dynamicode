@@ -25,6 +25,7 @@ export const ProtoCanvasView: React.FC<ProtoCanvasViewProps> = ({ snapshot }) =>
     protoCanvasState,
     updateProtoCanvasState,
     navigate,
+    openModal,
     dispatchAction,
     showToast,
     mobileListOpen,
@@ -65,11 +66,11 @@ export const ProtoCanvasView: React.FC<ProtoCanvasViewProps> = ({ snapshot }) =>
       pageIds,
     });
     if (res.ok && !res.toast) {
-      const tid = res.data?.threadId ?? 'T-139';
-      showToast(`已将 ${pageIds.length} 个已确认页面交给开发实现`, {
-        label: '查看线程',
-        go: `#/task/${encodeURIComponent(tid)}`,
-      });
+      const tid = res.data?.threadId;
+      showToast(
+        `已将 ${pageIds.length} 个已确认页面交给开发实现`,
+        tid ? { label: '查看线程', go: `#/task/${encodeURIComponent(tid)}` } : undefined,
+      );
     }
   };
 
@@ -265,21 +266,56 @@ export const ProtoCanvasView: React.FC<ProtoCanvasViewProps> = ({ snapshot }) =>
                 </section>
               )}
             </>
+          ) : !proj ? (
+            <div className="empty" style={{ paddingTop: '14vh' }}>
+              <div className="serif" style={{ fontSize: 22 }}>
+                还没有项目与原型
+              </div>
+              <p>先创建一个项目再生成原型页面，或先配置一套设计规范。</p>
+              <div className="row" style={{ justifyContent: 'center', gap: 8 }}>
+                <button
+                  type="button"
+                  className="btn primary"
+                  onClick={() => openModal('newProject', { from: 'proto' })}
+                >
+                  <Icon name="plus" size="sm" />
+                  新建项目
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => openModal('newDs')}
+                >
+                  <Icon name="palette" size="sm" />
+                  新建设计规范
+                </button>
+              </div>
+            </div>
           ) : (
             <div className="empty" style={{ paddingTop: '12vh' }}>
               <div className="serif" style={{ fontSize: 22 }}>
-                {proj?.name ?? '当前项目'} 还没有原型
+                {proj.name} 还没有原型
               </div>
               <p>
                 告诉主 Bot 要做哪些页面，它会按「{ds?.name ?? '默认规范'}」生成第一批。
               </p>
-              <button
-                type="button"
-                className="btn primary"
-                onClick={() => void handleGenerateFirst()}
-              >
-                生成第一批页面
-              </button>
+              <div className="row" style={{ justifyContent: 'center', gap: 8 }}>
+                <button
+                  type="button"
+                  className="btn primary"
+                  onClick={() => void handleGenerateFirst()}
+                >
+                  生成第一批页面
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => navigate('#/proto/ds')}
+                >
+                  <Icon name="palette" size="sm" />
+                  设计规范库
+                </button>
+              </div>
             </div>
           )}
         </div>

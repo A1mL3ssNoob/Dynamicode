@@ -206,7 +206,7 @@ function readStringRecord(
 }
 
 /**
- * Cross-platform Dynamic ADE Execution Worker Daemon.
+ * Cross-platform Dynamicode Execution Worker Daemon.
  *
  * - Connects to Hub WebSocket (`/ws/worker`) using Node.js 24 built-in `WebSocket` (or a pluggable transport).
  * - Automatically reconnects with exponential backoff (`1s` -> `30s`) and sends periodic host heartbeats.

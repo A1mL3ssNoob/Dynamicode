@@ -192,11 +192,11 @@ export function draftFromText(
   existingIssues: Issue[],
 ): TriageDraft {
   const has = (re: RegExp) => re.test(text);
-  const fallbackProj = projects[0]?.id ?? 'shop';
+  const fallbackProj = projects[0]?.id ?? 'default';
   const pickProj = (id: string) => (projects.some((p) => p.id === id) ? id : fallbackProj);
   const project = has(/后台|运营|导出|管理端/)
     ? pickProj('admin')
-    : has(/ADE|会话|任务板|原型工作台/)
+    : has(/ADE|Dynamicode|会话|任务板|原型工作台/)
       ? pickProj('ade')
       : pickProj('shop');
   const pri: IssuePriority = has(/崩|紧急|收不到|不能用|线上|挂了/)
@@ -219,7 +219,7 @@ export function draftFromText(
       .replace(/^(帮我|能不能|我想|想要|希望)/, '')
       .slice(0, 26)
       .trim() || '新需求';
-  const projName = projects.find((p) => p.id === project)?.name ?? project;
+  const projName = projects.find((p) => p.id === project)?.name ?? '默认项目';
 
   // Detect possible duplicate against existing open issues by keyword overlap
   const keywords = title.match(/[\u4e00-\u9fa5]{2,}|[A-Za-z0-9_-]{3,}/g) ?? [];

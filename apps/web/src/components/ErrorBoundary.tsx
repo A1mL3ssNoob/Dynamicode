@@ -23,7 +23,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
   componentDidCatch(error: Error, info: React.ErrorInfo): void {
     this.setState({ error, componentStack: info.componentStack ?? null });
     // eslint-disable-next-line no-console
-    console.error('[Dynamic ADE] Render error caught by ErrorBoundary:', error, info);
+    console.error('[Dynamicode] Render error caught by ErrorBoundary:', error, info);
   }
 
   private handleReload = (): void => {

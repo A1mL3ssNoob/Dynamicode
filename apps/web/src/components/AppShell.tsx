@@ -190,7 +190,7 @@ export const AppShell: React.FC<AppShellProps> = ({
           <button
             type="button"
             className="logo"
-            data-tip="Dynamic"
+            data-tip="Dynamicode"
             onClick={() => navigate('#/chat')}
           >
             <DynamicLogo />

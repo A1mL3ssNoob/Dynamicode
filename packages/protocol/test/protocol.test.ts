@@ -80,8 +80,16 @@ describe('@dynamic/protocol', () => {
     expect(parsed.triage).toHaveLength(0);
     expect(parsed.schedules).toHaveLength(0);
     expect(parsed.protoPages).toHaveLength(0);
+    expect(parsed.designSystems).toHaveLength(0);
+    expect(Object.keys(parsed.reviews)).toHaveLength(0);
+    expect(Object.keys(parsed.ciRuns)).toHaveLength(0);
     expect(parsed.devices).toHaveLength(0);
     expect(parsed.usageLogs).toHaveLength(0);
+    expect(parsed.chatMessages.main[1]).toMatchObject({
+      k: 'bot',
+      text: '欢迎使用 Dynamicode。直接告诉我你想做什么，我会为你开线程并调度合适的模型与设备。',
+    });
+    expect(parsed.release.releases[0].notes).toContain('Dynamicode v1 初始版本');
     expect(parsed.models).toHaveLength(10);
     expect(Object.keys(parsed.benchmarks)).toHaveLength(13);
     expect(Object.keys(parsed.routingRules)).toHaveLength(5);

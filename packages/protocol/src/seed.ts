@@ -488,7 +488,7 @@ const DESIGN_SYSTEMS: DesignSystem[] = [
   },
   {
     id: 'ds-ade',
-    name: 'Dynamic ADE 桌面规范',
+    name: 'Dynamicode 桌面规范',
     ver: 'v2.0',
     platform: '桌面端',
     updated: '今天',
@@ -546,7 +546,7 @@ const PROJECTS: Project[] = [
       { id: 'user', name: '用户' },
     ],
   },
-  { id: 'ade', name: 'Dynamic ADE', repo: 'you/dynamic', ds: 'ds-ade', frame: 'web', features: [] },
+  { id: 'ade', name: 'Dynamicode', repo: 'you/dynamic', ds: 'ds-ade', frame: 'web', features: [] },
   { id: 'infra', name: '基础设施', repo: 'you/infra', ds: null, frame: 'web', features: [] },
   { id: 'research', name: '行业调研', repo: null, ds: null, frame: 'web', features: [] },
 ];
@@ -859,7 +859,7 @@ const CHANNELS: Channel[] = [
   { id: 'mobile', name: '移动应用', kind: 'ch', project: 'shop', time: '10:21', preview: 'T-139 已通过测试，等你批准', unread: 0 },
   { id: 'backend', name: '后端服务', kind: 'ch', project: 'shop', time: '09:31', preview: '订单分页进行到 3 / 5', unread: 2 },
   { id: 'admin', name: '运营后台', kind: 'ch', project: 'admin', time: '昨天', preview: '数据看板的原型等你看', unread: 0 },
-  { id: 'ade', name: 'Dynamic ADE', kind: 'ch', project: 'ade', time: '昨天', preview: '设计规范更新到 v1.2', unread: 0 },
+  { id: 'ade', name: 'Dynamicode', kind: 'ch', project: 'ade', time: '昨天', preview: '设计规范更新到 v1.2', unread: 0 },
   { id: 'notes', name: '资料收集', kind: 'ch', project: 'research', time: '昨天', preview: '整理了 12 篇 Agent 记忆的论文', unread: 0 },
   { id: 'ops', name: '基础设施', kind: 'ch', project: 'infra', time: '周一', preview: 'CI 缓存已清理，节省 3.1 GB', unread: 0 },
 ];
@@ -2061,7 +2061,7 @@ export function createEmptySeedState(): WorkspaceSnapshot {
     chatMessages: {
       main: [
         { id: 'm-empty-1', k: 'day' as const, text: '今天' },
-        { id: 'm-empty-2', k: 'bot' as const, time: '刚刚', text: '工作区已清空。直接告诉我你想做什么，我会为你开线程并调度合适的模型与设备。' },
+        { id: 'm-empty-2', k: 'bot' as const, time: '刚刚', text: '欢迎使用 Dynamicode。直接告诉我你想做什么，我会为你开线程并调度合适的模型与设备。' },
       ],
     },
     threads: [],
@@ -2114,7 +2114,7 @@ export function createEmptySeedState(): WorkspaceSnapshot {
       phase: null,
       keptVersions: [],
       releases: [
-        { ver: '0.1.0', date: '今天', prs: [], notes: ['Dynamic ADE v1 初始版本'] },
+        { ver: '0.1.0', date: '今天', prs: [], notes: ['Dynamicode v1 初始版本'] },
       ],
       devBuild: {
         ver: '0.1.0-dev',

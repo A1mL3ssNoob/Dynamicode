@@ -62,16 +62,29 @@ export const TasksSidebar: React.FC<TasksSidebarProps> = ({ active, snapshot }) 
         {renderItem('schedule', '#/tasks/schedule', 'clock', '定时任务', activeSchedules)}
 
         <div className="list-section">项目</div>
-        {snapshot.projects.map((p) => {
-          const projCount = openIssues.filter((i) => i.project === p.id).length;
-          return renderItem(
-            `proj-${p.id}`,
-            `#/tasks/proj/${encodeURIComponent(p.id)}`,
-            'folder',
-            p.name,
-            projCount,
-          );
-        })}
+        {snapshot.projects.length > 0 ? (
+          snapshot.projects.map((p) => {
+            const projCount = openIssues.filter((i) => i.project === p.id).length;
+            return renderItem(
+              `proj-${p.id}`,
+              `#/tasks/proj/${encodeURIComponent(p.id)}`,
+              'folder',
+              p.name,
+              projCount,
+            );
+          })
+        ) : (
+          <button
+            type="button"
+            className="item"
+            onClick={() => openModal('newProject', { from: 'tasks' })}
+          >
+            <span className="ic">
+              <Icon name="plus" size="sm" />
+            </span>
+            <span className="grow muted">新建项目</span>
+          </button>
+        )}
       </div>
     </>
   );

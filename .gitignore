@@ -1,9 +1,24 @@
+# Dependencies & builds
 node_modules/
 .pnpm-store/
 dist/
+coverage/
 *.tsbuildinfo
+apps/desktop/src-tauri/target/
+
+# OS & environment
 .DS_Store
 Thumbs.db
 *.log
 .env
 .env.*
+.tmp/
+tmp/
+*.tmp
+*.local.md
+
+# Local design, prototype & research notes (kept locally, not uploaded)
+docs/
+Prototype/
+reports/
+research_notes/

@@ -1,12 +1,12 @@
-# Dynamic ADE Desktop Shell (`@dynamic/desktop`)
+# Dynamicode Desktop Shell (`@dynamic/desktop`)
 
-Ultra-thin **Tauri v2** native desktop wrapper for Dynamic ADE (`macOS`, `Windows`, `Linux`).
+Ultra-thin **Tauri v2** native desktop wrapper for Dynamicode (`macOS`, `Windows`, `Linux`).
 
-Per [`docs/02-architecture-evaluation.md`](../../docs/02-architecture-evaluation.md) (Section 3), this shell contains **zero business logic** (<100 lines of Rust):
+By design, this shell contains **zero business logic** (<100 lines of Rust):
 
 - Renders the shared React Web/PWA client (`apps/web/dist`) or navigates directly to a configured `DYNAMIC_HUB_URL` (local Hub or remote Tailscale MagicDNS URL).
 - Exposes a single read-only IPC command (`get_runtime_config`) returning `{ hubUrl, port, homeDir, channel, version }`.
-- Provides optional system tray controls (**Open Dynamic ADE** / **Quit**), native OS notifications, single-instance focus, and signed auto-updates via `tauri-plugin-updater`.
+- Provides optional system tray controls (**Open Dynamicode** / **Quit**), native OS notifications, single-instance focus, and signed auto-updates via `tauri-plugin-updater`.
 
 > **Workspace note:** `apps/desktop` is intentionally excluded from root `pnpm-workspace.yaml` so headless Node/TypeScript setups (`pnpm install`, `pnpm build`, `pnpm test`) work without requiring a Rust toolchain. Run desktop commands with `pnpm --dir apps/desktop ...`.
 
@@ -70,7 +70,7 @@ pnpm --dir apps/desktop run dev
 
 ### Side-by-Side Stable vs. Dev Isolation
 
-Per [`docs/04-dogfooding-and-release.md`](../../docs/04-dogfooding-and-release.md), you can run an installed **Stable** Dynamic ADE (`dev.dynamic.ade`, Hub `:5173`, `~/.dynamic`) alongside a **Dev** instance (`dev.dynamic.ade.dev`, Hub `:5174`, `~/.dynamic-dev`) without data or single-instance collisions.
+You can run an installed **Stable** Dynamicode (`dev.dynamic.ade`, Hub `:5173`, `~/.dynamic`) alongside a **Dev** instance (`dev.dynamic.ade.dev`, Hub `:5174`, `~/.dynamic-dev`) without data or single-instance collisions.
 
 #### macOS / Linux
 
@@ -99,7 +99,7 @@ pnpm --dir apps/desktop run dev:isolated
 | --- | --- | --- |
 | `DYNAMIC_PORT` | `5173` | Target Hub port (`5173` stable, `5174` dev). |
 | `DYNAMIC_HOME` | `~/.dynamic` (or `~/.dynamic-dev` when dev) | Data directory reported via `get_runtime_config`. |
-| `DYNAMIC_CHANNEL` | `stable` (`dev` if port `5174`) | Release channel; `dev` updates window title to `Dynamic ADE (Dev)`. |
+| `DYNAMIC_CHANNEL` | `stable` (`dev` if port `5174`) | Release channel; `dev` updates window title to `Dynamicode (Dev)`. |
 | `DYNAMIC_HUB_URL` | `http://127.0.0.1:<DYNAMIC_PORT>` | Optional explicit Hub URL (e.g. Tailscale MagicDNS `https://dynamic.tailnet.ts.net`). When set, the webview navigates directly to it. |
 | `DYNAMIC_NO_TRAY` | unset | Set to `1` to disable the system tray icon. |
 
@@ -130,7 +130,7 @@ Auto-updates use `tauri-plugin-updater` backed by GitHub Releases (`latest.json`
 
 1. Generate an Ed25519 signing keypair once (never commit the private key):
    ```bash
-   pnpm --dir apps/desktop exec tauri signer generate -w ~/.tauri/dynamic-ade.key
+   pnpm --dir apps/desktop exec tauri signer generate -w ~/.tauri/dynamicode.key
    ```
 2. Put the generated **public key** into `apps/desktop/src-tauri/tauri.conf.json` under `plugins.updater.pubkey`, and replace `OWNER/REPO` in `plugins.updater.endpoints`.
 3. Store the **private key** and password in GitHub Actions Secrets:

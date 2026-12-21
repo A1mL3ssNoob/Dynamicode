@@ -29,7 +29,7 @@ const ActiveWorkspace: React.FC = () => {
   } = useApp();
 
   const activeRail = ROUTE_RAIL_MAP[route.a] ?? 'chat';
-  const viewTitle = ROUTE_TITLES[route.a] ?? 'Dynamic ADE';
+  const viewTitle = ROUTE_TITLES[route.a] ?? 'Dynamicode';
 
   if (loading && !snapshot) {
     return (
@@ -42,7 +42,7 @@ const ActiveWorkspace: React.FC = () => {
               <div className="empty">
                 <div className="row" style={{ justifyContent: 'center', marginBottom: 10 }}>
                   <span className="spinner" />
-                  <span>正在连接 Dynamic Hub…</span>
+                  <span>正在连接 Dynamicode Hub…</span>
                 </div>
               </div>
             </div>

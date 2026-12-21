@@ -62,24 +62,30 @@ export const ProjectsView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
             );
           }}
         />
-        <div className="menu-sep" />
-        {snapshot.designSystems.map((ds) => (
-          <PopoverMenuItem
-            key={ds.id}
-            label={ds.name}
-            sub={`${ds.ver} · ${ds.platform}`}
-            checked={currentDs === ds.id}
-            onClick={() => {
-              close();
-              void dispatchAction('project.update', {
-                id: projectId,
-                ds: ds.id,
-              }).then((res) => {
-                if (res.ok && !res.toast) showToast(`已绑定「${ds.name}」`);
-              });
-            }}
-          />
-        ))}
+        {snapshot.designSystems.length > 0 ? (
+          <>
+            <div className="menu-sep" />
+            {snapshot.designSystems.map((ds) => (
+              <PopoverMenuItem
+                key={ds.id}
+                label={ds.name}
+                sub={`${ds.ver} · ${ds.platform}`}
+                checked={currentDs === ds.id}
+                onClick={() => {
+                  close();
+                  void dispatchAction('project.update', {
+                    id: projectId,
+                    ds: ds.id,
+                  }).then((res) => {
+                    if (res.ok && !res.toast) showToast(`已绑定「${ds.name}」`);
+                  });
+                }}
+              />
+            ))}
+          </>
+        ) : (
+          <div className="menu-label">暂无可用设计规范</div>
+        )}
       </>
     ));
   };
@@ -331,13 +337,13 @@ export const HandoffView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
             </div>
           </div>
 
-          {recentPackets.length > 0 && (
-            <div className="section">
-              <div className="section-head">
-                <span className="section-title">最近的交接包样本</span>
-              </div>
-              <div className="rows">
-                {recentPackets.map((pkt) => (
+          <div className="section">
+            <div className="section-head">
+              <span className="section-title">最近的交接包</span>
+            </div>
+            <div className="rows">
+              {recentPackets.length > 0 ? (
+                recentPackets.map((pkt) => (
                   <div
                     key={pkt.id}
                     className="r click"
@@ -347,10 +353,16 @@ export const HandoffView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
                     <span className="lbl ellipsis">{pkt.header}</span>
                     <Icon name="right" size="xs" />
                   </div>
-                ))}
-              </div>
+                ))
+              ) : (
+                <div className="r">
+                  <span className="lbl muted">
+                    暂无交接包记录 · 线程在不同模型间交接时会记录在这里
+                  </span>
+                </div>
+              )}
             </div>
-          )}
+          </div>
         </div>
       </div>
     </>
@@ -1372,7 +1384,7 @@ export const AccountView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
                 </span>
               </div>
               <p className="muted" style={{ margin: 0, fontSize: 13.5, lineHeight: 1.6 }}>
-                Dynamic ADE 直接调用你本机已安装并登录的官方命令行工具（<span className="mono">claude</span>、<span className="mono">codex</span>、<span className="mono">gemini</span>、<span className="mono">gh</span>），不经第三方中转、不抓包、不读取或转发你的登录凭证。
+                Dynamicode 直接调用你本机已安装并登录的官方命令行工具（<span className="mono">claude</span>、<span className="mono">codex</span>、<span className="mono">gemini</span>、<span className="mono">gh</span>），不经第三方中转、不抓包、不读取或转发你的登录凭证。
               </p>
             </div>
           </div>

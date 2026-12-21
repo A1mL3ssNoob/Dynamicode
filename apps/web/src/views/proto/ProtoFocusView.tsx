@@ -291,11 +291,11 @@ export const ProtoFocusRight: React.FC<ProtoFocusProps> = ({ page, snapshot }) =
       pageIds: [page.id],
     });
     if (res.ok && !res.toast) {
-      const tid = res.data?.threadId ?? page.task ?? 'T-139';
-      showToast(`已将「${page.name}」规范交给开发实现`, {
-        label: '查看线程',
-        go: `#/task/${encodeURIComponent(tid)}`,
-      });
+      const tid = res.data?.threadId ?? page.task;
+      showToast(
+        `已将「${page.name}」规范交给开发实现`,
+        tid ? { label: '查看线程', go: `#/task/${encodeURIComponent(tid)}` } : undefined,
+      );
     }
   };
 

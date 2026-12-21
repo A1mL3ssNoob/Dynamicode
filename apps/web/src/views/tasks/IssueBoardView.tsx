@@ -61,7 +61,10 @@ export const IssueBoardView: React.FC<IssueBoardViewProps> = ({
       : DEFAULT_ISSUE_LABELS;
 
   const projById = (id: string) =>
-    snapshot.projects.find((p) => p.id === id) ?? { id, name: id };
+    snapshot.projects.find((p) => p.id === id) ?? {
+      id,
+      name: id === 'default' ? '默认项目' : id,
+    };
 
   const threadById = (id?: string) =>
     id ? snapshot.threads.find((t) => t.id === id) : undefined;
@@ -395,7 +398,54 @@ export const IssueBoardView: React.FC<IssueBoardViewProps> = ({
     }).filter((g) => g.items.length > 0);
 
     if (groups.length === 0) {
-      return <div className="empty">这里没有任务</div>;
+      const hasFilter = filterPri !== null || Boolean(filterLabel);
+      return (
+        <div className="empty" style={{ paddingTop: '14vh' }}>
+          <div className="serif">{hasFilter ? '没有符合筛选条件的任务' : '还没有任务'}</div>
+          <p>
+            {hasFilter
+              ? '调整或清除当前筛选条件即可查看其他任务。'
+              : '按 C 或点击下方按钮创建任务，也可以先在收件箱里写下需求。'}
+          </p>
+          <div className="row" style={{ justifyContent: 'center', gap: 8 }}>
+            {hasFilter ? (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  setFilterPri(null);
+                  setFilterLabel(null);
+                }}
+              >
+                清除筛选
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="btn primary"
+                  onClick={() =>
+                    openModal('newIssue', {
+                      project: scope === 'proj' ? projectId : undefined,
+                    })
+                  }
+                >
+                  <Icon name="plus" size="sm" />
+                  新建任务
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => navigate('#/tasks/inbox')}
+                >
+                  <Icon name="inbox" size="sm" />
+                  去收件箱提需求
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      );
     }
 
     return (

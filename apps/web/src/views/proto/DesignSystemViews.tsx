@@ -212,6 +212,7 @@ export const DsDetailMain: React.FC<DsDetailProps> = ({ ds, snapshot }) => {
     goBack,
     navigate,
     openMenu,
+    openModal,
     rightPanel,
     toggleRightPanel,
     dispatchAction,
@@ -243,32 +244,43 @@ export const DsDetailMain: React.FC<DsDetailProps> = ({ ds, snapshot }) => {
     openMenu('dsBind', el, { id: ds.id }, (close) => (
       <>
         <div className="menu-label">哪些项目用这套规范</div>
-        {snapshot.projects.map((p) => {
-          const otherDs =
-            p.ds && p.ds !== ds.id
-              ? snapshot.designSystems.find((x) => x.id === p.ds)?.name
-              : undefined;
-          return (
-            <PopoverMenuItem
-              key={p.id}
-              label={p.name}
-              sub={otherDs ? `现在用 ${otherDs}` : undefined}
-              checked={p.ds === ds.id}
-              onClick={async () => {
-                close();
-                const nextDs = p.ds === ds.id ? null : ds.id;
-                const res = await dispatchAction('project.update', { id: p.id, ds: nextDs });
-                if (res.ok && !res.toast) {
-                  showToast(
-                    nextDs
-                      ? `${p.name} 改用「${ds.name}」，原型已按新规范显示`
-                      : `${p.name} 不再使用「${ds.name}」`,
-                  );
-                }
-              }}
-            />
-          );
-        })}
+        {snapshot.projects.length > 0 ? (
+          snapshot.projects.map((p) => {
+            const otherDs =
+              p.ds && p.ds !== ds.id
+                ? snapshot.designSystems.find((x) => x.id === p.ds)?.name
+                : undefined;
+            return (
+              <PopoverMenuItem
+                key={p.id}
+                label={p.name}
+                sub={otherDs ? `现在用 ${otherDs}` : undefined}
+                checked={p.ds === ds.id}
+                onClick={async () => {
+                  close();
+                  const nextDs = p.ds === ds.id ? null : ds.id;
+                  const res = await dispatchAction('project.update', { id: p.id, ds: nextDs });
+                  if (res.ok && !res.toast) {
+                    showToast(
+                      nextDs
+                        ? `${p.name} 改用「${ds.name}」，原型已按新规范显示`
+                        : `${p.name} 不再使用「${ds.name}」`,
+                    );
+                  }
+                }}
+              />
+            );
+          })
+        ) : (
+          <PopoverMenuItem
+            icon="plus"
+            label="先新建一个项目"
+            onClick={() => {
+              close();
+              openModal('newProject', { from: 'proto' });
+            }}
+          />
+        )}
       </>
     ));
   };

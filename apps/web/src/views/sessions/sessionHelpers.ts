@@ -53,8 +53,8 @@ let sessionUiState: SessionUiState = {
   showArchivedSessions: false,
   typingSessionId: null,
   newSessionModel: 'sonnet',
-  newSessionDevice: 'win-desk',
-  newSessionProject: 'shop',
+  newSessionDevice: '',
+  newSessionProject: '',
   viewEpoch: 0,
 };
 

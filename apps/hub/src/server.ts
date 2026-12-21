@@ -235,7 +235,7 @@ function serveStaticFile(res: ServerResponse, filePath: string, isImmutableAsset
 }
 
 /**
- * Creates and starts the Dynamic ADE Hub Control Plane server (HTTP REST + `/ws` + `/ws/worker` + SPA).
+ * Creates and starts the Dynamicode Hub Control Plane server (HTTP REST + `/ws` + `/ws/worker` + SPA).
  */
 export async function createHubServer(
   options: HubServerOptions = {},
@@ -408,7 +408,7 @@ export async function createHubServer(
         status: 'ok',
         version: HUB_VERSION,
         channel: kernel.config.channel,
-        mode: kernel.config.seedMode,
+        mode: snap.mode,
         port: actualPort,
         home: kernel.config.homeDir,
         dataDir: kernel.config.homeDir,
@@ -554,7 +554,7 @@ export async function createHubServer(
     }
 
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end('Dynamic ADE Hub is running. Build apps/web (`pnpm --filter @dynamic/web build`) to serve the Web UI.');
+    res.end('Dynamicode Hub is running. Build apps/web (`pnpm --filter @dynamic/web build`) to serve the Web UI.');
   };
 
   const httpServer = http.createServer((req, res) => {

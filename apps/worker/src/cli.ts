@@ -41,7 +41,7 @@ function parseCliArgs(argv: string[]): ParsedCliArgs {
 }
 
 function printHelp(): void {
-  console.log(`dynamic-worker — Dynamic ADE Cross-Platform Execution Worker Daemon
+  console.log(`dynamic-worker — Dynamicode Cross-Platform Execution Worker Daemon
 
 Usage:
   dynamic-worker [options]

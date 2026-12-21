@@ -121,7 +121,17 @@ export const ThreadDetailMain: React.FC<ThreadDetailProps> = ({ threadId, snapsh
           left={<span className="head-title">线程</span>}
         />
         <div className="main-body scroll">
-          <div className="empty">未找到线程</div>
+          <div className="empty">
+            <div className="serif">还没有这个线程</div>
+            <p>在对话里说出你的需求，主 Bot 会为你自动开启线程。</p>
+            <button
+              type="button"
+              className="btn primary"
+              onClick={() => navigate('#/chat/main')}
+            >
+              回到主 Bot 对话
+            </button>
+          </div>
         </div>
       </>
     );
@@ -497,7 +507,7 @@ export const ThreadDetailRight: React.FC<ThreadDetailProps> = ({ threadId, snaps
         )}
 
         {/* Handoff packet card */}
-        {sessions.length > 0 && (
+        {sessions.length > 0 && handoff && (
           <div className="card pad">
             <div className="row" style={{ marginBottom: 6 }}>
               <span className="card-title grow">交接包</span>
@@ -512,15 +522,15 @@ export const ThreadDetailRight: React.FC<ThreadDetailProps> = ({ threadId, snaps
             </div>
             <div className="kv">
               <span className="k">已定决策</span>
-              <span>{handoff?.lockedDecisions.length ?? 3} 条</span>
+              <span>{handoff.lockedDecisions.length} 条</span>
             </div>
             <div className="kv">
               <span className="k">已证伪方案</span>
-              <span>{handoff?.failedAttempts.length ?? 1} 条</span>
+              <span>{handoff.failedAttempts.length} 条</span>
             </div>
             <div className="kv">
               <span className="k">事实指针</span>
-              <span>{handoff?.artifacts.length ?? 4} 个</span>
+              <span>{handoff.artifacts.length} 个</span>
             </div>
           </div>
         )}

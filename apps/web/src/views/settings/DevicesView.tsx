@@ -424,7 +424,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({ snapshot, deviceId }) 
                   <div style={{ marginTop: 'auto' }}>
                     <Meter
                       progress={active.mem[1] > 0 ? active.mem[0] / active.mem[1] : 0}
-                      variant={active.mem[0] / active.mem[1] > 0.8 ? 'danger' : 'accent'}
+                      variant={active.mem[1] > 0 && active.mem[0] / active.mem[1] > 0.8 ? 'danger' : 'accent'}
                     />
                   </div>
                 </div>
@@ -436,7 +436,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({ snapshot, deviceId }) 
                   <div style={{ marginTop: 'auto' }}>
                     <Meter
                       progress={active.disk[1] > 0 ? active.disk[0] / active.disk[1] : 0}
-                      variant={active.disk[0] / active.disk[1] > 0.8 ? 'danger' : 'accent'}
+                      variant={active.disk[1] > 0 && active.disk[0] / active.disk[1] > 0.8 ? 'danger' : 'accent'}
                     />
                   </div>
                 </div>

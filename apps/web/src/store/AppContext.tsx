@@ -7,7 +7,7 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import { createPrototypeSeedState } from '@dynamic/protocol';
+import { createEmptySeedState } from '@dynamic/protocol';
 import {
   apiClient,
   HubRealtimeClient,
@@ -283,12 +283,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const message = err instanceof Error ? err.message : '无法连接到 Hub';
       setError(message);
       setConnectionStatus('offline');
-      // Fall back immediately to prototype seed state when Hub isn't running yet
+      // Fall back immediately to a clean empty workspace when Hub isn't running yet
       // so the desktop/web app is immediately interactive instead of an error screen.
-      setSnapshot((prev) => prev ?? createPrototypeSeedState());
+      setSnapshot((prev) => prev ?? createEmptySeedState());
       if (!offlineFallbackNotifiedRef.current) {
         offlineFallbackNotifiedRef.current = true;
-        showToast('未检测到本地 Hub，已进入演示预览模式（运行 pnpm start 自动同步）');
+        showToast('未检测到本地 Hub，已进入本地空白工作区（运行 pnpm start 自动同步）');
       }
     } finally {
       setLoading(false);

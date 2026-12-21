@@ -20,7 +20,7 @@ import {
 
 const NewChannelModal: React.FC<{ modal: ModalState; ctx: AppContextValue }> = ({ modal, ctx }) => {
   const { snapshot, closeModal, dispatchAction, navigate, openModal, showToast, route } = ctx;
-  const routeChannel = getChannelById(route.b, snapshot!);
+  const routeChannel = snapshot ? getChannelById(route.b, snapshot) : undefined;
   const initialProject =
     modal.data?.id !== undefined
       ? String(modal.data.id)
@@ -30,7 +30,9 @@ const NewChannelModal: React.FC<{ modal: ModalState; ctx: AppContextValue }> = (
   const [projectId, setProjectId] = useState<string>(initialProject);
   const [submitting, setSubmitting] = useState(false);
 
-  const selectedProj = projectId ? getProjectById(projectId, snapshot!) : undefined;
+  if (!snapshot) return null;
+
+  const selectedProj = projectId ? getProjectById(projectId, snapshot) : undefined;
 
   const handleCreate = async () => {
     const trimmed = name.trim();
@@ -159,7 +161,7 @@ const NewProjectModal: React.FC<{ modal: ModalState; ctx: AppContextValue }> = (
       const chId = res.data?.channelId;
       if (modal.data?.from === 'chat' && chId) {
         navigate(`#/chat/${chId}`);
-      } else if (modal.data?.from !== 'chat') {
+      } else if (modal.data?.from === 'proto') {
         navigate('#/proto');
       }
       if (!res.toast) showToast(`已创建项目「${trimmed}」和它的频道`);
@@ -267,7 +269,8 @@ const NewProjectModal: React.FC<{ modal: ModalState; ctx: AppContextValue }> = (
 
 const DelChannelModal: React.FC<{ modal: ModalState; ctx: AppContextValue }> = ({ modal, ctx }) => {
   const { snapshot, closeModal, dispatchAction, navigate, showToast } = ctx;
-  const ch = getChannelById(String(modal.data?.id ?? ''), snapshot!);
+  if (!snapshot) return null;
+  const ch = getChannelById(String(modal.data?.id ?? ''), snapshot);
   if (!ch) return null;
 
   return (
@@ -309,7 +312,7 @@ const MoveChannelModal: React.FC<{ modal: ModalState; ctx: AppContextValue }> = 
   ctx,
 }) => {
   const { snapshot, closeModal, dispatchAction, showToast } = ctx;
-  const ch = getChannelById(String(modal.data?.id ?? ''), snapshot!);
+  const ch = snapshot ? getChannelById(String(modal.data?.id ?? ''), snapshot) : undefined;
   const [projectId, setProjectId] = useState<string>(ch?.project ?? '');
   if (!ch || !snapshot) return null;
 
@@ -561,7 +564,8 @@ function renderChAddMenu(_menu: PopoverMenuState, ctx: AppContextValue): React.R
 
 function renderChMenu(menu: PopoverMenuState, ctx: AppContextValue): React.ReactNode {
   const { snapshot, closeMenu, navigate, openModal, dispatchAction, showToast, route } = ctx;
-  const ch = getChannelById(String(menu.data?.id ?? ''), snapshot!);
+  if (!snapshot) return null;
+  const ch = getChannelById(String(menu.data?.id ?? ''), snapshot);
   if (!ch) return null;
 
   const toggleMute = async () => {
@@ -704,7 +708,8 @@ function renderProjMenu(menu: PopoverMenuState, ctx: AppContextValue): React.Rea
 
 function renderChatTitleMenu(menu: PopoverMenuState, ctx: AppContextValue): React.ReactNode {
   const { snapshot, closeMenu, navigate, openModal, dispatchAction, showToast, route } = ctx;
-  const ch = getChannelById(String(menu.data?.id ?? 'main'), snapshot!);
+  if (!snapshot) return null;
+  const ch = getChannelById(String(menu.data?.id ?? 'main'), snapshot);
   if (!ch) return null;
 
   return (
@@ -779,8 +784,9 @@ function renderChatTitleMenu(menu: PopoverMenuState, ctx: AppContextValue): Reac
 
 function renderChProjMenu(menu: PopoverMenuState, ctx: AppContextValue): React.ReactNode {
   const { snapshot, closeMenu, dispatchAction, showToast } = ctx;
-  const ch = getChannelById(String(menu.data?.id ?? ''), snapshot!);
-  if (!ch || !snapshot) return null;
+  if (!snapshot) return null;
+  const ch = getChannelById(String(menu.data?.id ?? ''), snapshot);
+  if (!ch) return null;
 
   const pickProject = async (projId: string | null) => {
     closeMenu();
@@ -855,6 +861,8 @@ function renderAttachMenu(_menu: PopoverMenuState, ctx: AppContextValue): React.
     ctx.closeMenu();
     ctx.showToast(msg);
   };
+  const onlineDev =
+    ctx.snapshot?.devices.find((d) => d.status === 'online')?.name ?? '本机';
   return (
     <>
       <PopoverMenuItem icon="clip" label="上传文件" onClick={() => pick('已打开文件选择')} />
@@ -862,7 +870,7 @@ function renderAttachMenu(_menu: PopoverMenuState, ctx: AppContextValue): React.
       <PopoverMenuItem
         icon="folder"
         label="从设备选文件"
-        onClick={() => pick('正在读取 mac-mini 的文件列表…')}
+        onClick={() => pick(`正在读取 ${onlineDev} 的文件列表…`)}
       />
       <PopoverMenuItem icon="at" label="引用任务" onClick={() => pick('输入 @ 可以引用任务')} />
     </>

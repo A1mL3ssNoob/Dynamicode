@@ -2109,7 +2109,7 @@ function applyEventInPlace(
     }
 
     case 'workspace.reset': {
-      const mode = payload.mode === 'empty' ? 'empty' : 'prototype';
+      const mode = payload.mode === 'prototype' ? 'prototype' : 'empty';
       const next = mode === 'empty' ? createEmptySeedState() : createPrototypeSeedState();
       next.lastEventSeq = event.seq;
       return next;

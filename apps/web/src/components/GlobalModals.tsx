@@ -335,7 +335,7 @@ export const GlobalModals: React.FC = () => {
           }
         >
           <p style={{ margin: '0 0 12px', color: 'var(--text-200)' }}>
-            在新设备上运行这条命令。它会加入你的 Tailscale 网络，并作为 Worker 注册到 Hub。
+            在新设备上运行这条命令。它会加入你的 Tailscale 网络，并作为 Worker 注册到 Dynamicode Hub。
           </p>
           <div className="code">{installCmd}</div>
         </ModalShell>
@@ -405,7 +405,7 @@ export const GlobalModals: React.FC = () => {
         ctx.connectionStatus === 'connected'
           ? '已连接'
           : ctx.connectionStatus === 'offline'
-            ? '离线（演示预览）'
+            ? '离线（本地空白）'
             : '连接中…';
       return (
         <ModalShell

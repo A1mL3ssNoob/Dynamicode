@@ -1,8 +1,8 @@
 [package]
 name = "dynamic-ade"
 version = "0.1.0"
-description = "Ultra-thin Tauri v2 desktop shell for Dynamic ADE"
-authors = ["Dynamic ADE"]
+description = "Ultra-thin Tauri v2 desktop shell for Dynamicode"
+authors = ["Dynamicode"]
 license = "MIT"
 edition = "2021"
 rust-version = "1.77.2"

@@ -136,6 +136,7 @@ describe('@dynamic/hub integration', () => {
     const server = await createHubServer({
       port: 0,
       inMemory: true,
+      config: { seedMode: 'prototype' },
       scheduleTickIntervalMs: 0,
       autoDispatchJobs: false,
       detectedClisOverride: MOCK_CLIS,
@@ -154,6 +155,33 @@ describe('@dynamic/hub integration', () => {
       const dir = tempDirs.pop()!;
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('boots cleanly with default empty workspace mode (no demo data) unless prototype seed is requested', async () => {
+    const hub = await createHubServer({
+      port: 0,
+      inMemory: true,
+      scheduleTickIntervalMs: 0,
+      autoDispatchJobs: false,
+      detectedClisOverride: MOCK_CLIS,
+    });
+    servers.push(hub);
+
+    const health = await getJson<{ ok: boolean; mode: string }>(hub.url, '/api/health');
+    expect(health.status).toBe(200);
+    expect(health.data.ok).toBe(true);
+    expect(health.data.mode).toBe('empty');
+
+    const snapRes = await getJson<{ snapshot: WorkspaceSnapshot }>(hub.url, '/api/snapshot');
+    expect(snapRes.status).toBe(200);
+    const snap = snapRes.data.snapshot;
+    expect(snap.mode).toBe('empty');
+    expect(snap.projects).toHaveLength(0);
+    expect(snap.issues).toHaveLength(0);
+    expect(snap.threads).toHaveLength(0);
+    expect(Object.keys(snap.reviews)).toHaveLength(0);
+    expect(snap.protoPages).toHaveLength(0);
+    expect(snap.channels.some((c) => c.id === 'main')).toBe(true);
   });
 
   it('serves /api/health, /api/snapshot, /api/events, /api/clis, and static SPA fallback', async () => {

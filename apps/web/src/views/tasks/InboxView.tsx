@@ -30,6 +30,7 @@ export const InboxView: React.FC<InboxViewProps> = ({ snapshot }) => {
     dispatchAction,
     navigate,
     openMenu,
+    openModal,
     showToast,
     mobileListOpen,
     setMobileListOpen,
@@ -45,7 +46,10 @@ export const InboxView: React.FC<InboxViewProps> = ({ snapshot }) => {
       : DEFAULT_ISSUE_LABELS;
 
   const projById = (id: string) =>
-    snapshot.projects.find((p) => p.id === id) ?? { id, name: id };
+    snapshot.projects.find((p) => p.id === id) ?? {
+      id,
+      name: id === 'default' ? '默认项目' : id,
+    };
 
   const issueById = (id: string) => snapshot.issues.find((i) => i.id === id);
 
@@ -71,20 +75,31 @@ export const InboxView: React.FC<InboxViewProps> = ({ snapshot }) => {
   const openProjectMenu = (t: TriageItem, el: HTMLElement) => {
     openMenu('triProj', el, { id: t.id }, (close) => (
       <>
-        {snapshot.projects.map((p) => (
+        {snapshot.projects.length > 0 ? (
+          snapshot.projects.map((p) => (
+            <PopoverMenuItem
+              key={p.id}
+              label={p.name}
+              checked={t.draft.project === p.id}
+              onClick={() => {
+                close();
+                void dispatchAction('triage.update', {
+                  id: t.id,
+                  draft: { ...t.draft, project: p.id },
+                });
+              }}
+            />
+          ))
+        ) : (
           <PopoverMenuItem
-            key={p.id}
-            label={p.name}
-            checked={t.draft.project === p.id}
+            icon="plus"
+            label="新建项目"
             onClick={() => {
               close();
-              void dispatchAction('triage.update', {
-                id: t.id,
-                draft: { ...t.draft, project: p.id },
-              });
+              openModal('newProject', { from: 'tasks' });
             }}
           />
-        ))}
+        )}
       </>
     ));
   };

@@ -40,6 +40,7 @@ export const NewSessionView: React.FC<NewSessionViewProps> = ({ snapshot }) => {
     goBack,
     canBack,
     openMenu,
+    openModal,
     setDraft,
     dispatchAction,
     showToast,
@@ -52,14 +53,15 @@ export const NewSessionView: React.FC<NewSessionViewProps> = ({ snapshot }) => {
   const ui = useSessionUiState();
   const [submitting, setSubmitting] = useState(false);
 
-  const selectedProj =
-    getProjectById(ui.newSessionProject, snapshot) ?? snapshot.projects[0];
+  const selectedProj = ui.newSessionProject
+    ? getProjectById(ui.newSessionProject, snapshot)
+    : snapshot.projects[0];
   const onlineDevices = snapshot.devices.filter((d) => d.status !== 'offline');
   const selectedDev =
     onlineDevices.find((d) => d.id === ui.newSessionDevice) ??
     onlineDevices[0] ??
     snapshot.devices[0];
-  const selectedModelId = ui.newSessionModel || 'sonnet';
+  const selectedModelId = ui.newSessionModel || models[0]?.id || 'sonnet';
 
   const handleLaunch = async (prompt: string) => {
     if (submitting) return;
@@ -67,7 +69,7 @@ export const NewSessionView: React.FC<NewSessionViewProps> = ({ snapshot }) => {
     const res = await dispatchAction<{ id?: string; sessionId?: string }>('session.create', {
       prompt,
       model: selectedModelId,
-      device: selectedDev?.id ?? 'win-desk',
+      device: selectedDev?.id ?? 'local',
       project: selectedProj?.id,
     });
     setSubmitting(false);
@@ -93,6 +95,23 @@ export const NewSessionView: React.FC<NewSessionViewProps> = ({ snapshot }) => {
             }}
           />
         ))}
+        <PopoverMenuItem
+          label="不绑定项目"
+          checked={!selectedProj}
+          onClick={() => {
+            patchSessionUiState({ newSessionProject: '' });
+            close();
+          }}
+        />
+        <div className="menu-sep" />
+        <PopoverMenuItem
+          icon="plus"
+          label="新建项目…"
+          onClick={() => {
+            close();
+            openModal('newProject', { from: 'sessions' });
+          }}
+        />
       </>
     ));
   };
@@ -100,18 +119,30 @@ export const NewSessionView: React.FC<NewSessionViewProps> = ({ snapshot }) => {
   const openDevicePicker = (el: HTMLElement) => {
     openMenu('nsDev', el, undefined, (close) => (
       <>
-        {onlineDevices.map((d) => (
+        {onlineDevices.length > 0 ? (
+          onlineDevices.map((d) => (
+            <PopoverMenuItem
+              key={d.id}
+              icon={d.icon}
+              label={d.name}
+              checked={selectedDev?.id === d.id}
+              onClick={() => {
+                patchSessionUiState({ newSessionDevice: d.id });
+                close();
+              }}
+            />
+          ))
+        ) : (
           <PopoverMenuItem
-            key={d.id}
-            icon={d.icon}
-            label={d.name}
-            checked={selectedDev?.id === d.id}
+            icon="laptop"
+            label="本机 (local)"
+            checked
             onClick={() => {
-              patchSessionUiState({ newSessionDevice: d.id });
+              patchSessionUiState({ newSessionDevice: 'local' });
               close();
             }}
           />
-        ))}
+        )}
       </>
     ));
   };
@@ -168,7 +199,7 @@ export const NewSessionView: React.FC<NewSessionViewProps> = ({ snapshot }) => {
                 <Icon name="plus" size="sm" />
               </button>
               <SelectButton
-                label={selectedProj?.name ?? '选择项目'}
+                label={selectedProj?.name ?? '不绑定项目'}
                 onClick={(e) => openProjectPicker(e.currentTarget)}
               />
             </>
@@ -176,7 +207,7 @@ export const NewSessionView: React.FC<NewSessionViewProps> = ({ snapshot }) => {
           barRight={
             <>
               <SelectButton
-                label={selectedDev?.name ?? 'win-desk'}
+                label={selectedDev?.name ?? '本机'}
                 onClick={(e) => openDevicePicker(e.currentTarget)}
               />
               <SelectButton
@@ -229,7 +260,7 @@ export const NewSessionModal: React.FC<{ modal: ModalState; ctx: AppContextValue
     String(modal.data?.project ?? ui.newSessionProject ?? snapshot?.projects[0]?.id ?? ''),
   );
   const [deviceId, setDeviceId] = useState(
-    String(modal.data?.device ?? ui.newSessionDevice ?? 'win-desk'),
+    String(modal.data?.device ?? (ui.newSessionDevice || snapshot?.devices[0]?.id || 'local')),
   );
   const [modelId, setModelId] = useState(
     String(modal.data?.model ?? ui.newSessionModel ?? 'sonnet'),
@@ -238,7 +269,7 @@ export const NewSessionModal: React.FC<{ modal: ModalState; ctx: AppContextValue
 
   if (!snapshot) return null;
 
-  const selectedProj = getProjectById(projectId, snapshot) ?? snapshot.projects[0];
+  const selectedProj = projectId ? getProjectById(projectId, snapshot) : undefined;
   const onlineDevices = snapshot.devices.filter((d) => d.status !== 'offline');
   const selectedDev = onlineDevices.find((d) => d.id === deviceId) ?? onlineDevices[0];
 
@@ -299,7 +330,7 @@ export const NewSessionModal: React.FC<{ modal: ModalState; ctx: AppContextValue
         <SelectButton
           boxed
           leadingIcon="folder"
-          label={selectedProj?.name ?? '选择项目'}
+          label={selectedProj?.name ?? '不绑定项目'}
           onClick={(e) =>
             openMenu('nsModalProj', e.currentTarget, undefined, (close) => (
               <>
@@ -314,6 +345,14 @@ export const NewSessionModal: React.FC<{ modal: ModalState; ctx: AppContextValue
                     }}
                   />
                 ))}
+                <PopoverMenuItem
+                  label="不绑定项目"
+                  checked={!projectId}
+                  onClick={() => {
+                    setProjectId('');
+                    close();
+                  }}
+                />
               </>
             ))
           }
@@ -321,23 +360,35 @@ export const NewSessionModal: React.FC<{ modal: ModalState; ctx: AppContextValue
 
         <SelectButton
           boxed
-          leadingIcon={selectedDev?.icon ?? 'monitor'}
-          label={selectedDev?.name ?? deviceId}
+          leadingIcon={selectedDev?.icon ?? 'laptop'}
+          label={selectedDev?.name ?? (deviceId === 'local' ? '本机' : deviceId)}
           onClick={(e) =>
             openMenu('nsModalDev', e.currentTarget, undefined, (close) => (
               <>
-                {onlineDevices.map((d) => (
+                {onlineDevices.length > 0 ? (
+                  onlineDevices.map((d) => (
+                    <PopoverMenuItem
+                      key={d.id}
+                      icon={d.icon}
+                      label={d.name}
+                      checked={deviceId === d.id}
+                      onClick={() => {
+                        setDeviceId(d.id);
+                        close();
+                      }}
+                    />
+                  ))
+                ) : (
                   <PopoverMenuItem
-                    key={d.id}
-                    icon={d.icon}
-                    label={d.name}
-                    checked={deviceId === d.id}
+                    icon="laptop"
+                    label="本机 (local)"
+                    checked
                     onClick={() => {
-                      setDeviceId(d.id);
+                      setDeviceId('local');
                       close();
                     }}
                   />
-                ))}
+                )}
               </>
             ))
           }

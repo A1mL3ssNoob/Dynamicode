@@ -26,7 +26,8 @@ import {
 
 async function archiveSessionWithUndo(sid: string, ctx: AppContextValue): Promise<void> {
   const { snapshot, dispatchAction, showToast } = ctx;
-  const s = getSessionById(sid, snapshot!);
+  if (!snapshot) return;
+  const s = getSessionById(sid, snapshot);
   if (!s) return;
   const nextArchived = !s.archived;
   const res = await dispatchAction('session.update', {
@@ -58,8 +59,9 @@ const DelSessionModal: React.FC<{ modal: ModalState; ctx: AppContextValue }> = (
   ctx,
 }) => {
   const { snapshot, closeModal, dispatchAction, navigate, route, showToast } = ctx;
-  const s = getSessionById(String(modal.data?.id ?? ''), snapshot!);
-  if (!s || !snapshot) return null;
+  if (!snapshot) return null;
+  const s = getSessionById(String(modal.data?.id ?? ''), snapshot);
+  if (!s) return null;
 
   return (
     <ModalShell
@@ -118,7 +120,8 @@ const DelSessionModal: React.FC<{ modal: ModalState; ctx: AppContextValue }> = (
 
 function renderSessCtxMenu(menu: PopoverMenuState, ctx: AppContextValue): React.ReactNode {
   const { snapshot, closeMenu, navigate, openModal, dispatchAction, showToast } = ctx;
-  const s = getSessionById(String(menu.data?.id ?? ''), snapshot!);
+  if (!snapshot) return null;
+  const s = getSessionById(String(menu.data?.id ?? ''), snapshot);
   if (!s) return null;
 
   return (
@@ -221,8 +224,9 @@ function renderSessViewMenu(menu: PopoverMenuState, ctx: AppContextValue): React
     dispatchAction,
     showToast,
   } = ctx;
+  if (!snapshot) return null;
   const sid = String(menu.data?.id ?? '');
-  const s = getSessionById(sid, snapshot!);
+  const s = getSessionById(sid, snapshot);
   const currentMode: SessionViewMode =
     sessionViewOverrides[sid] ?? s?.viewMode ?? snapshot?.settings.sessView ?? 'auto';
 
@@ -259,8 +263,9 @@ function renderSessViewMenu(menu: PopoverMenuState, ctx: AppContextValue): React
 
 function renderSessModelMenu(menu: PopoverMenuState, ctx: AppContextValue): React.ReactNode {
   const { snapshot, closeMenu, dispatchAction, showToast, vendors, models, getModelName } = ctx;
+  if (!snapshot) return null;
   const sid = String(menu.data?.id ?? '');
-  const s = getSessionById(sid, snapshot!);
+  const s = getSessionById(sid, snapshot);
   if (!s) return null;
 
   return (
@@ -286,9 +291,21 @@ function renderSessModelMenu(menu: PopoverMenuState, ctx: AppContextValue): Reac
 
 function renderSessDeviceMenu(menu: PopoverMenuState, ctx: AppContextValue): React.ReactNode {
   const { snapshot, closeMenu, dispatchAction, showToast } = ctx;
+  if (!snapshot) return null;
   const sid = String(menu.data?.id ?? '');
-  const s = getSessionById(sid, snapshot!);
-  if (!s || !snapshot) return null;
+  const s = getSessionById(sid, snapshot);
+  if (!s) return null;
+
+  if (snapshot.devices.length === 0) {
+    return (
+      <PopoverMenuItem
+        icon="laptop"
+        label="本机 (local)"
+        checked={s.device === 'local'}
+        onClick={() => closeMenu()}
+      />
+    );
+  }
 
   return (
     <>

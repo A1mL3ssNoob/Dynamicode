@@ -3,7 +3,7 @@ import { resolveKernelConfig } from '@dynamic/kernel';
 import { createHubServer, HUB_VERSION } from './server.js';
 
 function printHelp(): void {
-  console.log(`Dynamic ADE Hub Control Plane v${HUB_VERSION}
+  console.log(`Dynamicode Hub Control Plane v${HUB_VERSION}
 
 Usage:
   dynamic-hub [options]
@@ -12,7 +12,7 @@ Environment Variables:
   DYNAMIC_CHANNEL        stable | dev (default: stable)
   DYNAMIC_HOME           Data directory (default: ~/.dynamic or ~/.dynamic-dev)
   DYNAMIC_PORT           HTTP/WS port (default: 5173 or 5174)
-  DYNAMIC_SEED_MODE      prototype | empty (default: prototype)
+  DYNAMIC_SEED_MODE      empty | prototype (default: empty)
   DYNAMIC_WORKER_TOKEN   Optional shared secret for /ws/worker auth
 
 Options:
@@ -51,7 +51,7 @@ async function main(): Promise<void> {
 
   console.log(`
 ┌──────────────────────────────────────────────────────────┐
-│  Dynamic ADE Hub Control Plane v${HUB_VERSION.padEnd(25)}│
+│  Dynamicode Hub Control Plane v${HUB_VERSION.padEnd(26)}│
 ├──────────────────────────────────────────────────────────┤
 │  Web UI / API : ${server.url.padEnd(40)}│
 │  WebSocket    : ${server.wsUrl.padEnd(40)}│

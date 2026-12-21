@@ -279,6 +279,12 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
 
   return (
     <div className="transcript">
+      {items.length === 0 && !typing && (
+        <div className="empty" style={{ padding: '56px 20px' }}>
+          <div className="serif">{session.title}</div>
+          <p>当前会话还没有对话记录。在下方输入指令即可直接开始。</p>
+        </div>
+      )}
       {rounds.map((round) => {
         const briefKey = `brief-${session.id}-${mode}-${sessUi.viewEpoch}-${round.roundIndex}`;
         const briefDefaultOpen = mode === 'full';
