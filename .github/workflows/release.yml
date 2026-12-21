@@ -115,6 +115,9 @@ jobs:
     name: Package Tauri v2 Desktop (${{ matrix.target }})
     needs: verify
     runs-on: ${{ matrix.os }}
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_NET_RETRY: "5"
     strategy:
       fail-fast: false
       matrix:
@@ -146,7 +149,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
+          sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev \
             build-essential \
             curl \
@@ -166,6 +169,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/desktop/src-tauri -> target
+          cache-on-failure: true
 
       - name: Install workspace, build packages, and compile bundled sidecar
         run: |
