@@ -271,10 +271,20 @@ export function extractSemverFromAssetName(filename: string): string | null {
   return preTokens.length > 0 ? `${core}-${preTokens.join('-')}` : core;
 }
 
+function compareSemverCore(a: string, b: string): number {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (pa.major !== pb.major) return pa.major - pb.major;
+  if (pa.minor !== pb.minor) return pa.minor - pb.minor;
+  return pa.patch - pb.patch;
+}
+
 /**
  * Determine whether a candidate GitHub Release tag (and optional matched installer asset version)
  * is newer than the currently installed version and optional build tag
  * (e.g. `v0.1.0-ci.12` > `v0.1.0-ci.11`, or prerelease `pr-3` carrying `0.1.1` > `0.1.0`).
+ *
+ * Guarantees an equal or older semver NEVER returns `true`.
  */
 export function isReleaseNewer(
   candidateTag: string,
@@ -302,15 +312,18 @@ export function isReleaseNewer(
       return false;
     }
     if (isSemverLike(trimmedTag) && isSemverLike(trimmedBuild)) {
+      if (compareSemverCore(normalizedCandidate, currentVersion) < 0) {
+        return false;
+      }
       return compareSemver(trimmedTag, trimmedBuild) > 0;
     }
     if (isSemverLike(trimmedTag)) {
-      return compareSemver(normalizedCandidate, currentVersion) >= 0;
+      return compareSemver(normalizedCandidate, currentVersion) > 0;
     }
     if (candidateAssetVersion && isSemverLike(candidateAssetVersion)) {
       return compareSemver(candidateAssetVersion, currentVersion) > 0;
     }
-    return true;
+    return false;
   }
 
   if (isSemverLike(trimmedTag)) {

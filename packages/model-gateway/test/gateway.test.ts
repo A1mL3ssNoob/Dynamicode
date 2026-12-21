@@ -18,14 +18,17 @@ import {
 } from '@dynamic/protocol';
 import {
   AcpCliDriver,
+  AntigravityCliDriver,
+  CodexCliDriver,
   LIVEBENCH_COHORT_LABEL,
   LIVEBENCH_LATEST_CSV_URL,
   ModelGatewayRegistry,
   OPENROUTER_MODELS_URL,
   SWEBENCH_LEADERBOARDS_URL,
   SandboxCliDriver,
-  buildAntigravityCliArgs,
+  buildAntigravityAcpArgs,
   buildClaudeCliArgs,
+  buildCodexAppServerTurnParams,
   buildCodexCliArgs,
   buildHandoffPacket,
   calculateCacheHitRate,
@@ -33,25 +36,32 @@ import {
   computeCompositeScore,
   computeModelTelemetry,
   computeMonthlySubscriptionValue,
+  createClaudeStreamNormalizer,
   detectAllClis,
   detectCli,
   detectCliAccounts,
   detectCliAuth,
+  discoverAntigravityAcpModels,
   dominates,
   estimateTaskCost,
   extractLiveBenchScores,
+  extractModelsFromAcpSessionNew,
   fetchLiveBenchmarks,
   fetchLiveModelsForProviders,
   inferSupportedEfforts,
   mapAcpSessionUpdate,
   mapModelAliasToCliModel,
+  matchAcpEffortValue,
+  matchAcpModelId,
   modelMatchesLeaderboardEntry,
   normalizeBenchmarkScore,
   normalizeModelMatchTokens,
+  parseAcpSessionUpdate,
   parseAntigravityAuthStatusOutput,
   parseAntigravityStreamEvent,
   parseClaudeAuthStatusOutput,
   parseClaudeStreamEvent,
+  parseCodexAppServerNotification,
   parseCodexAuthStatusOutput,
   parseCodexStreamEvent,
   parseGhAuthStatusOutput,
@@ -61,6 +71,7 @@ import {
   rebalanceWeights,
   refreshBenchmarks,
   resolveProviderForModel,
+  selectAcpPermissionOption,
   updateCodingAgentCli,
 } from '../src/index.js';
 
@@ -707,17 +718,55 @@ describe('@dynamic/model-gateway — Live Model Catalog & Multi-Source Benchmark
       outputPerM: 20,
     });
 
-    // Antigravity alone populates Gemini + Claude models under vendor 'antigravity'
-    const agyOnly = await fetchLiveModelsForProviders(['antigravity'], { fetchImpl: mockFetch });
-    expect(agyOnly.vendors).toEqual([{ id: 'antigravity', name: 'Antigravity (反重力)' }]);
-    expect(agyOnly.models.map((m) => m.id)).toContain('google/gemini-2.5-pro');
-    expect(agyOnly.models.map((m) => m.id)).toContain('google/gemini-2.5-flash');
-    expect(agyOnly.models.map((m) => m.id)).toContain('anthropic/claude-opus-5.5');
-    expect(agyOnly.models.every((m) => m.supportedEfforts?.includes('none'))).toBe(true);
+    // Antigravity alone prefers real ACP-discovered models enriched with OpenRouter pricing/context
+    const agyAcp = await fetchLiveModelsForProviders(['antigravity'], {
+      fetchImpl: mockFetch,
+      discoverAntigravityModels: async () => ({
+        authenticated: true,
+        rawConfigOptions: [],
+        models: [
+          {
+            id: 'gemini-2.5-pro',
+            name: 'Gemini 2.5 Pro',
+            supportedEfforts: ['none', 'low', 'medium', 'high', 'xhigh'],
+          },
+          {
+            id: 'gemini-4-neon',
+            name: 'Gemini 4 Neon',
+            supportedEfforts: ['low', 'medium', 'high', 'max'],
+          },
+        ],
+      }),
+    });
+    expect(agyAcp.vendors).toEqual([{ id: 'antigravity', name: 'Antigravity' }]);
+    expect(agyAcp.models.map((m) => m.cliModelId)).toEqual(['gemini-2.5-pro', 'gemini-4-neon']);
+    expect(agyAcp.models[0].source).toBe('antigravity-acp');
+    expect(agyAcp.models[0].contextWindow).toBe(1048576);
+    expect(agyAcp.modelPrices['antigravity/gemini-2.5-pro']?.inputPerM).toBe(1.25);
+
+    // Antigravity falls back to OpenRouter models only when ACP discovery returns 0 models
+    const agyFallback = await fetchLiveModelsForProviders(['antigravity'], {
+      fetchImpl: mockFetch,
+      discoverAntigravityModels: async () => ({
+        authenticated: false,
+        rawConfigOptions: [],
+        models: [],
+      }),
+    });
+    expect(agyFallback.vendors).toEqual([{ id: 'antigravity', name: 'Antigravity' }]);
+    expect(agyFallback.models.map((m) => m.id)).toContain('google/gemini-2.5-pro');
+    expect(agyFallback.models.map((m) => m.id)).toContain('google/gemini-2.5-flash');
+    expect(agyFallback.models.map((m) => m.id)).toContain('anthropic/claude-opus-5.5');
+    expect(agyFallback.models.every((m) => m.supportedEfforts?.includes('none'))).toBe(true);
 
     // Claude + Antigravity together deduplicates Anthropic models cleanly
     const both = await fetchLiveModelsForProviders(['claude', 'antigravity'], {
       fetchImpl: mockFetch,
+      discoverAntigravityModels: async () => ({
+        authenticated: false,
+        rawConfigOptions: [],
+        models: [],
+      }),
     });
     const uniqueIds = new Set(both.models.map((m) => m.id));
     expect(uniqueIds.size).toBe(both.models.length);
@@ -730,6 +779,11 @@ describe('@dynamic/model-gateway — Live Model Catalog & Multi-Source Benchmark
 
     const res = await fetchLiveModelsForProviders(['claude', 'antigravity'], {
       fetchImpl: failingFetch,
+      discoverAntigravityModels: async () => ({
+        authenticated: false,
+        rawConfigOptions: [],
+        models: [],
+      }),
     });
     expect(res.vendors.map((v) => v.id)).toEqual(['anthropic', 'antigravity']);
     expect(res.models.map((m) => m.cliModelId)).toEqual([
@@ -918,11 +972,12 @@ describe('@dynamic/model-gateway — CLI Drivers, Effort Flags, Thinking Hygiene
       'gemini-2.5-pro',
     );
 
-    // Claude effort flag
+    // Claude effort flag & --include-partial-messages
     const claudeArgs = buildClaudeCliArgs(sampleReq);
     expect(claudeArgs).toContain('--output-format');
     expect(claudeArgs).toContain('stream-json');
     expect(claudeArgs).toContain('--verbose');
+    expect(claudeArgs).toContain('--include-partial-messages');
     expect(claudeArgs).toContain('claude-opus-5-5');
     expect(claudeArgs).toContain('--effort');
     expect(claudeArgs).toContain('high');
@@ -930,7 +985,38 @@ describe('@dynamic/model-gateway — CLI Drivers, Effort Flags, Thinking Hygiene
     const claudeNoEffort = buildClaudeCliArgs({ ...sampleReq, effort: 'none' });
     expect(claudeNoEffort).not.toContain('--effort');
 
-    // Codex effort flag ('max' -> 'xhigh')
+    // Claude partial-message delta deduplication
+    const normalizer = createClaudeStreamNormalizer();
+    const d1 = normalizer.process({
+      type: 'stream_event',
+      event: { type: 'content_block_delta', delta: { type: 'thinking_delta', thinking: 'Step 1' } },
+    });
+    const d2 = normalizer.process({
+      type: 'stream_event',
+      event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Hello ' } },
+    });
+    const d3 = normalizer.process({
+      type: 'stream_event',
+      event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'world!' } },
+    });
+    const summary = normalizer.process({
+      type: 'assistant',
+      message: {
+        content: [
+          { type: 'thinking', thinking: 'Step 1' }, // duplicated -> must be suppressed
+          { type: 'text', text: 'Hello world!' }, // duplicated -> must be suppressed
+          { type: 'tool_use', id: 'tu-2', name: 'Read', input: { file_path: 'README.md' } }, // kept!
+        ],
+      },
+    });
+    expect(d1.chunks).toEqual([{ kind: 'thinking', text: 'Step 1' }]);
+    expect(d2.chunks).toEqual([{ kind: 'text', text: 'Hello ', delta: true }]);
+    expect(d3.chunks).toEqual([{ kind: 'text', text: 'world!', delta: true }]);
+    expect(summary.chunks).toEqual([
+      { kind: 'tool_start', callId: 'tu-2', verb: 'Read', arg: 'README.md' },
+    ]);
+
+    // Codex effort flag ('max' -> 'xhigh') & app-server turn params
     const codexMax = buildCodexCliArgs({
       ...sampleReq,
       provider: 'codex',
@@ -941,6 +1027,16 @@ describe('@dynamic/model-gateway — CLI Drivers, Effort Flags, Thinking Hygiene
     expect(codexMax.args).toContain('-c');
     expect(codexMax.args).toContain('model_reasoning_effort=xhigh');
 
+    const codexAppParams = buildCodexAppServerTurnParams(
+      { ...sampleReq, provider: 'codex', model: 'openai/gpt-5.2-codex', effort: 'max' },
+      'thr-1',
+    );
+    expect(codexAppParams).toMatchObject({
+      threadId: 'thr-1',
+      model: 'gpt-5.2-codex',
+      effort: 'xhigh',
+    });
+
     const codexNone = buildCodexCliArgs({
       ...sampleReq,
       provider: 'codex',
@@ -949,25 +1045,75 @@ describe('@dynamic/model-gateway — CLI Drivers, Effort Flags, Thinking Hygiene
     });
     expect(codexNone.args).not.toContain('-c');
 
-    // Antigravity (agy) CLI args
-    const agyArgs = buildAntigravityCliArgs({
-      ...sampleReq,
-      provider: 'antigravity',
-      model: 'google/gemini-2.5-pro',
-      effort: 'max',
-      resumeSessionId: 'conv-42',
-      sandbox: 'danger-full-access',
+    // Antigravity ACP args & pure helpers
+    expect(buildAntigravityAcpArgs('workspace-write')).toEqual(['acp', '--stdio']);
+    expect(buildAntigravityAcpArgs('danger-full-access')).toEqual([
+      'acp',
+      '--stdio',
+      '--dangerously-skip-permissions',
+    ]);
+    expect(buildAntigravityAcpArgs('read-only')).toEqual(['acp', '--stdio', '--sandbox']);
+
+    const acpSessionMeta = extractModelsFromAcpSessionNew({
+      models: {
+        currentModelId: 'gemini-4-neon',
+        availableModels: [
+          { modelId: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+          { modelId: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+        ],
+      },
+      configOptions: [
+        {
+          id: 'model',
+          category: 'model',
+          currentValue: 'gemini-4-neon',
+          options: [
+            { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+            { value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+          ],
+        },
+        {
+          id: 'thought_level',
+          category: 'thought_level',
+          currentValue: 'medium',
+          options: [
+            { value: 'low', name: 'Low' },
+            { value: 'medium', name: 'Medium' },
+            { value: 'high', name: 'High' },
+            { value: 'extra', name: 'Extra High' },
+          ],
+        },
+      ],
     });
-    expect(agyArgs).toContain('--print');
-    expect(agyArgs).toContain('--output-format');
-    expect(agyArgs).toContain('stream-json');
-    expect(agyArgs).toContain('--model');
-    expect(agyArgs).toContain('gemini-2.5-pro');
-    expect(agyArgs).toContain('--effort');
-    expect(agyArgs).toContain('max');
-    expect(agyArgs).toContain('--conversation');
-    expect(agyArgs).toContain('conv-42');
-    expect(agyArgs).toContain('--dangerously-skip-permissions');
+    expect(acpSessionMeta.models.map((m) => m.id)).toEqual(['gemini-4-neon', 'gemini-4-carbon']);
+    expect(matchAcpModelId('neon', acpSessionMeta)).toBe('gemini-4-neon');
+    expect(matchAcpModelId('Gemini 4 Carbon', acpSessionMeta)).toBe('gemini-4-carbon');
+    expect(matchAcpEffortValue('xhigh', acpSessionMeta.effortConfigOption)).toBe('extra');
+
+    expect(
+      selectAcpPermissionOption(
+        {
+          toolCall: { title: 'Edit file', kind: 'edit' },
+          options: [
+            { optionId: 'allow-1', kind: 'allow_once', name: 'Allow once' },
+            { optionId: 'reject-1', kind: 'reject_once', name: 'Reject' },
+          ],
+        },
+        'workspace-write',
+      ),
+    ).toBe('allow-1');
+    expect(
+      selectAcpPermissionOption(
+        {
+          toolCall: { title: 'Edit file', kind: 'edit' },
+          options: [
+            { optionId: 'allow-1', kind: 'allow_once', name: 'Allow once' },
+            { optionId: 'reject-1', kind: 'reject_once', name: 'Reject' },
+          ],
+        },
+        'read-only',
+      ),
+    ).toBe('reject-1');
 
     // Claude stream parser: skips empty thinking, marks redacted_thinking properly
     const parsedClaude = parseClaudeStreamEvent({
@@ -994,33 +1140,23 @@ describe('@dynamic/model-gateway — CLI Drivers, Effort Flags, Thinking Hygiene
       expect(() => CliStreamChunkSchema.parse(chunk)).not.toThrow();
     }
 
-    // Antigravity stream parser: skips empty thinking, preserves redacted_thinking & tool_use
-    const parsedAgyEmptyThink = parseAntigravityStreamEvent({
-      type: 'thinking',
-      text: '   ',
+    // Antigravity ACP session/update parser: skips empty thinking, handles v1 & v2 formats
+    expect(
+      parseAcpSessionUpdate({ update: { sessionUpdate: 'agent_thought_chunk', content: { text: '   ' } } }).chunks,
+    ).toEqual([]);
+    expect(parseAntigravityStreamEvent({ type: 'redacted_thinking' }).chunks).toEqual([
+      { kind: 'thinking', text: '', redacted: true },
+    ]);
+    const parsedAgyMsg = parseAcpSessionUpdate({
+      update: { type: 'agent_message_chunk', content: '分页实现已就绪' },
     });
-    expect(parsedAgyEmptyThink.chunks).toEqual([]);
-
-    const parsedAgyRedacted = parseAntigravityStreamEvent({
-      type: 'redacted_thinking',
-    });
-    expect(parsedAgyRedacted.chunks).toEqual([{ kind: 'thinking', text: '', redacted: true }]);
-
-    const parsedAgyMsg = parseAntigravityStreamEvent({
-      type: 'message',
-      conversation_id: 'agy-conv-9',
-      role: 'assistant',
-      content: '分页实现已就绪',
-      delta: true,
-    });
-    expect(parsedAgyMsg.providerSessionId).toBe('agy-conv-9');
     expect(parsedAgyMsg.chunks[0]).toMatchObject({
       kind: 'text',
       text: '分页实现已就绪',
       delta: true,
     });
 
-    // Codex stream parser
+    // Codex exec & app-server notification parsers
     const parsedCodex = parseCodexStreamEvent({
       type: 'item.completed',
       item: {
@@ -1033,6 +1169,13 @@ describe('@dynamic/model-gateway — CLI Drivers, Effort Flags, Thinking Hygiene
     });
     expect(parsedCodex.chunks[0]).toMatchObject({ kind: 'tool_end', callId: 'cmd-1', ok: true });
 
+    const parsedCodexAppDelta = parseCodexAppServerNotification('item/agentMessage/delta', {
+      delta: 'Codex live token',
+    });
+    expect(parsedCodexAppDelta.chunks).toEqual([
+      { kind: 'text', text: 'Codex live token', delta: true },
+    ]);
+
     // ACP update parser
     const parsedAcp = mapAcpSessionUpdate({
       update: {
@@ -1042,6 +1185,242 @@ describe('@dynamic/model-gateway — CLI Drivers, Effort Flags, Thinking Hygiene
     });
     expect(parsedAcp.chunks[0]).toMatchObject({ kind: 'text', text: 'ACP chunk', delta: true });
   });
+
+  it(
+    'runs AntigravityCliDriver over real ACP JSON-RPC stdio (model+effort config, permission request, streaming, discovery & auth-error fail-fast)',
+    async () => {
+      const tmpScript = path.join(os.tmpdir(), `dynamic-mock-agy-acp-${Date.now()}.mjs`);
+      fs.writeFileSync(
+        tmpScript,
+        `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+const state = { configSets: [], permissionHandled: false, cancelled: false };
+let promptId = null;
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\\n');
+  } else if (msg.method === 'session/new') {
+    if (process.env.MOCK_AUTH_FAIL === '1') {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'Authentication required' } }) + '\\n');
+      return;
+    }
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        sessionId: 'agy-sess-99',
+        models: {
+          currentModelId: 'gemini-4-carbon',
+          availableModels: [
+            { modelId: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+            { modelId: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+          ],
+        },
+        configOptions: [
+          {
+            id: 'model',
+            category: 'model',
+            currentValue: 'gemini-4-carbon',
+            options: [
+              { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+              { value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+            ],
+          },
+          {
+            id: 'thought_level',
+            category: 'thought_level',
+            currentValue: 'medium',
+            options: [
+              { value: 'low', name: 'Low' },
+              { value: 'medium', name: 'Medium' },
+              { value: 'extra', name: 'Extra High' },
+            ],
+          },
+        ],
+      },
+    }) + '\\n');
+  } else if (msg.method === 'session/set_config_option') {
+    state.configSets.push(msg.params);
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { ok: true } }) + '\\n');
+  } else if (msg.method === 'session/prompt') {
+    promptId = msg.id;
+    // Emit thinking + tool_call + bidirectional permission request!
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Inspecting project' } } } }) + '\\n');
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'tool_call', toolCallId: 'tc-1', title: 'ReadFile', rawInput: { path: 'src/index.ts' } } } }) + '\\n');
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: 'srv-perm-1',
+      method: 'session/request_permission',
+      params: {
+        toolCall: { title: 'ReadFile', kind: 'read' },
+        options: [{ optionId: 'allow_once_1', kind: 'allow_once', name: 'Allow once' }],
+      },
+    }) + '\\n');
+  } else if (msg.id === 'srv-perm-1' && msg.result) {
+    state.permissionHandled = msg.result.outcome?.optionId === 'allow_once_1';
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc-1', status: 'completed', rawOutput: 'OK' } } }) + '\\n');
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Done via ACP (' + state.configSets.map(c => c.configId + '=' + c.value).join(',') + ',perm=' + state.permissionHandled + ')' } } } }) + '\\n');
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: promptId,
+      result: {
+        stopReason: 'end_turn',
+        _meta: { antigravity: { turnUsage: { inputTokens: 250, cachedTokens: 100, outputTokens: 32 } } },
+      },
+    }) + '\\n');
+  }
+});
+`,
+        'utf8',
+      );
+
+      try {
+        // 1. Discover real models from mock ACP server
+        const discovered = await discoverAntigravityAcpModels({
+          binaryName: process.execPath,
+          args: [tmpScript],
+          timeoutMs: 5000,
+        });
+        expect(discovered.authenticated).toBe(true);
+        expect(discovered.models.map((m) => m.id)).toEqual(['gemini-4-neon', 'gemini-4-carbon']);
+
+        // 2. Full streaming turn with model + effort config + bidirectional permission approval
+        const driver = new AntigravityCliDriver({
+          binaryName: process.execPath,
+          args: [tmpScript],
+        });
+        const chunks: CliStreamChunk[] = [];
+        const res = await driver.runTurn(
+          {
+            ...sampleReq,
+            provider: 'antigravity',
+            model: 'google/gemini-4-neon',
+            effort: 'xhigh',
+          },
+          (c) => chunks.push(c),
+        );
+        expect(res.ok).toBe(true);
+        expect(res.providerSessionId).toBe('agy-sess-99');
+        expect(res.text).toBe('Done via ACP (model=gemini-4-neon,thought_level=extra,perm=true)');
+        expect(res.usage?.input).toBe(250);
+        expect(res.usage?.cache).toBe(100);
+        expect(res.usage?.output).toBe(32);
+        expect(chunks.map((c) => c.kind)).toEqual([
+          'thinking',
+          'tool_start',
+          'tool_end',
+          'text',
+          'usage',
+          'done',
+        ]);
+
+        // 3. Auth failure (-32000) fails fast with clear login message
+        const authFailRes = await driver.runTurn(
+          {
+            ...sampleReq,
+            provider: 'antigravity',
+            model: 'google/gemini-4-neon',
+            env: { MOCK_AUTH_FAIL: '1' },
+          },
+          () => {},
+        );
+        expect(authFailRes.ok).toBe(false);
+        expect(authFailRes.error).toContain('agy login');
+      } finally {
+        fs.rmSync(tmpScript, { force: true });
+      }
+    },
+    15_000,
+  );
+
+  it(
+    'runs CodexCliDriver via codex app-server JSON-RPC 2.0 and falls back cleanly to codex exec --json',
+    async () => {
+      const appServerScript = path.join(os.tmpdir(), `dynamic-mock-codex-app-${Date.now()}.mjs`);
+      const execFallbackScript = path.join(os.tmpdir(), `dynamic-mock-codex-exec-${Date.now()}.mjs`);
+
+      fs.writeFileSync(
+        appServerScript,
+        `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { serverInfo: { name: 'codex-app-server' } } }) + '\\n');
+  } else if (msg.method === 'thread/start') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { threadId: 'codex-thr-7' } }) + '\\n');
+  } else if (msg.method === 'turn/start') {
+    const eff = msg.params?.effort || 'none';
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { turnId: 'turn-1' } }) + '\\n');
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'item/reasoning/textDelta', params: { delta: 'Analyzing repo' } }) + '\\n');
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'item/agentMessage/delta', params: { delta: 'Hello from codex app-server (' + eff + ')' } }) + '\\n');
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'item/completed', params: { item: { id: 'm1', type: 'agentMessage', text: 'Hello from codex app-server (' + eff + ')' } } }) + '\\n');
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'turn/completed', params: { turn: { id: 'turn-1', status: 'completed', usage: { inputTokens: 310, cachedInputTokens: 120, outputTokens: 24 } } } }) + '\\n');
+  }
+});
+`,
+        'utf8',
+      );
+
+      fs.writeFileSync(
+        execFallbackScript,
+        `
+const args = process.argv.slice(2);
+if (args[0] === 'app-server') {
+  process.stderr.write('unknown subcommand app-server\\n');
+  process.exit(2);
+}
+process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: 'exec-thr-5' }) + '\\n');
+process.stdout.write(JSON.stringify({ type: 'item.completed', item: { id: 'a1', type: 'agent_message', text: 'Fallback exec reply' } }) + '\\n');
+process.stdout.write(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 90, cached_input_tokens: 20, output_tokens: 12 } }) + '\\n');
+`,
+        'utf8',
+      );
+
+      try {
+        // 1. Primary codex app-server JSON-RPC flow
+        const appDriver = new CodexCliDriver({
+          binaryName: process.execPath,
+          appServerArgs: [appServerScript],
+        });
+        const appChunks: CliStreamChunk[] = [];
+        const appRes = await appDriver.runTurn(
+          { ...sampleReq, provider: 'codex', model: 'openai/gpt-5.2-codex', effort: 'max' },
+          (c) => appChunks.push(c),
+        );
+        expect(appRes.ok).toBe(true);
+        expect(appRes.providerSessionId).toBe('codex-thr-7');
+        expect(appRes.text).toBe('Hello from codex app-server (xhigh)');
+        expect(appRes.usage?.input).toBe(310);
+        // Ensure completed agentMessage did NOT duplicate already-streamed delta!
+        expect(appChunks.filter((c) => c.kind === 'text')).toHaveLength(1);
+        expect(appChunks.map((c) => c.kind)).toEqual(['thinking', 'text', 'usage', 'done']);
+
+        // 2. Fallback to `codex exec --json` when `app-server` exits immediately
+        const fallbackDriver = new CodexCliDriver({
+          binaryName: process.execPath,
+          appServerArgs: [execFallbackScript, 'app-server'],
+          execArgsPrefix: [execFallbackScript],
+        });
+        const fbChunks: CliStreamChunk[] = [];
+        const fbRes = await fallbackDriver.runTurn(
+          { ...sampleReq, provider: 'codex', model: 'openai/gpt-5.2-codex', effort: 'high' },
+          (c) => fbChunks.push(c),
+        );
+        expect(fbRes.ok).toBe(true);
+        expect(fbRes.providerSessionId).toBe('exec-thr-5');
+        expect(fbRes.text).toBe('Fallback exec reply');
+        expect(fbRes.usage?.input).toBe(90);
+      } finally {
+        fs.rmSync(appServerScript, { force: true });
+        fs.rmSync(execFallbackScript, { force: true });
+      }
+    },
+    15_000,
+  );
 
   it(
     'completes a real ACP JSON-RPC 2.0 handshake and streaming turn over stdio',

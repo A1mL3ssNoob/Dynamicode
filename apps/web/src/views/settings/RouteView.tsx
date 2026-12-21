@@ -978,7 +978,7 @@ export const RouteView: React.FC<RouteViewProps> = ({ snapshot, subSegment }) =>
       : p === 'codex'
         ? 'Codex'
         : p === 'antigravity'
-          ? 'Antigravity（反重力）'
+          ? 'Antigravity'
           : p;
 
   const hiddenAgents = new Set(snapshot.settings.hiddenAgents ?? []);

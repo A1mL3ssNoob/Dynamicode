@@ -40,7 +40,7 @@ import {
 import { CommandHandler, type LiveCatalogSyncSummary } from './command-handler.js';
 import { WorkerHub, type ConnectedWorkerInfo } from './worker-hub.js';
 
-export const HUB_VERSION = '0.1.2';
+export const HUB_VERSION = '0.1.3';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);

@@ -5,6 +5,10 @@ import type {
   ReasoningEffort,
   Vendor,
 } from '@dynamic/protocol';
+import {
+  discoverAntigravityAcpModels,
+  type AntigravityAcpDiscoveryResult,
+} from './drivers/antigravity-cli.js';
 
 export type ModelCliProvider = 'claude' | 'codex' | 'antigravity';
 
@@ -18,6 +22,8 @@ export interface FetchLiveCatalogOptions {
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   maxModelsPerVendor?: number;
+  /** Optional injectable ACP model discovery override (for unit tests) */
+  discoverAntigravityModels?: () => Promise<AntigravityAcpDiscoveryResult>;
 }
 
 export interface LiveModelsCatalogResult {
@@ -92,7 +98,7 @@ interface SweBenchLeaderboardRaw {
 const PROVIDER_TO_VENDOR: Record<ModelCliProvider, Vendor> = {
   claude: { id: 'anthropic', name: 'Anthropic' },
   codex: { id: 'openai', name: 'OpenAI' },
-  antigravity: { id: 'antigravity', name: 'Antigravity (反重力)' },
+  antigravity: { id: 'antigravity', name: 'Antigravity' },
 };
 
 const EXCLUDED_MODEL_PATTERNS = [
@@ -475,111 +481,200 @@ export async function fetchLiveModelsForProviders(
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const timeoutMs = options.timeoutMs ?? 10_000;
   const maxModelsPerVendor = options.maxModelsPerVendor ?? 10;
+  const hasAntigravity = uniqueProviders.includes('antigravity');
 
+  // Step 1: Discover Antigravity's real subscription models directly from `agy acp --stdio`
+  let agyDiscovery: AntigravityAcpDiscoveryResult | undefined;
+  if (hasAntigravity) {
+    const discoverFn =
+      options.discoverAntigravityModels ?? (() => discoverAntigravityAcpModels({ timeoutMs: 8_000 }));
+    try {
+      agyDiscovery = await discoverFn();
+    } catch (err) {
+      agyDiscovery = {
+        models: [],
+        rawConfigOptions: [],
+        authenticated: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  // Step 2: Fetch OpenRouter live catalog & pricing
+  let rawModels: OpenRouterModelRaw[] | null = null;
+  let openRouterError: string | undefined;
   try {
     const payload = (await fetchJsonWithTimeout(
       OPENROUTER_MODELS_URL,
       fetchImpl,
       timeoutMs,
     )) as { data?: OpenRouterModelRaw[] };
-
-    const rawModels = Array.isArray(payload?.data) ? payload.data : null;
+    rawModels = Array.isArray(payload?.data) ? payload.data : null;
     if (!rawModels) {
-      throw new Error('OpenRouter 响应缺少 data 数组');
+      openRouterError = 'OpenRouter 响应缺少 data 数组';
     }
+  } catch (err) {
+    openRouterError = err instanceof Error ? err.message : String(err);
+  }
 
-    const vendors: Vendor[] = [];
-    const models: ModelDefinition[] = [];
-    const modelPrices: Record<string, ModelPrice> = {};
-    const warnings: string[] = [];
-    const seenIds = new Set<string>();
-    const hasClaudeAuth = uniqueProviders.includes('claude');
+  // If OpenRouter failed and we have no ACP-discovered models either, return honest offline fallback
+  if (!rawModels && (!agyDiscovery || agyDiscovery.models.length === 0)) {
+    return buildOfflineFallback(uniqueProviders, fetchedAt, openRouterError ?? '网络不可用');
+  }
 
-    const familyPriority = (provider: ModelCliProvider, modelId: string): number => {
-      const lower = modelId.toLowerCase();
-      if (provider === 'claude') {
-        return /\b(opus|sonnet|haiku)\b/.test(lower.replace(/[-/]/g, ' ')) ? 0 : 1;
-      }
-      if (provider === 'codex') {
-        return /\b(codex|gpt|o3|o4)\b/.test(lower.replace(/[-/]/g, ' ')) ? 0 : 1;
-      }
-      // For Antigravity, prioritize Gemini flagship/flash first, then Claude Opus/Sonnet
-      if (lower.startsWith('google/gemini-')) return 0;
-      if (lower.startsWith('anthropic/claude-') && /\b(opus|sonnet|haiku)\b/.test(lower.replace(/[-/]/g, ' '))) {
-        return 1;
-      }
-      return 2;
-    };
+  const vendors: Vendor[] = [];
+  const models: ModelDefinition[] = [];
+  const modelPrices: Record<string, ModelPrice> = {};
+  const warnings: string[] = [];
+  const seenIds = new Set<string>();
+  const hasClaudeAuth = uniqueProviders.includes('claude');
 
-    for (const provider of uniqueProviders) {
-      const vendor = PROVIDER_TO_VENDOR[provider];
-      vendors.push(vendor);
+  if (openRouterError) {
+    warnings.push(`OpenRouter 定价暂不可用（${openRouterError}），部分模型价格留空`);
+  }
 
-      const matched = rawModels
-        .filter((m): m is Required<Pick<OpenRouterModelRaw, 'id'>> & OpenRouterModelRaw => {
-          if (typeof m.id !== 'string') return false;
-          if (!matchesProviderModel(provider, m.id) || !isCleanCodingCandidate(m.id)) {
-            return false;
-          }
-          // Avoid duplicate Anthropic models when Claude CLI is already authenticated alongside Antigravity
-          if (provider === 'antigravity' && hasClaudeAuth && m.id.toLowerCase().startsWith('anthropic/')) {
-            return false;
-          }
-          return true;
-        })
-        .sort(
-          (a, b) =>
-            familyPriority(provider, a.id) - familyPriority(provider, b.id) ||
-            (b.created ?? 0) - (a.created ?? 0),
+  const familyPriority = (provider: ModelCliProvider, modelId: string): number => {
+    const lower = modelId.toLowerCase();
+    if (provider === 'claude') {
+      return /\b(opus|sonnet|haiku)\b/.test(lower.replace(/[-/]/g, ' ')) ? 0 : 1;
+    }
+    if (provider === 'codex') {
+      return /\b(codex|gpt|o3|o4)\b/.test(lower.replace(/[-/]/g, ' ')) ? 0 : 1;
+    }
+    if (lower.startsWith('google/gemini-')) return 0;
+    if (lower.startsWith('anthropic/claude-') && /\b(opus|sonnet|haiku)\b/.test(lower.replace(/[-/]/g, ' '))) {
+      return 1;
+    }
+    return 2;
+  };
+
+  for (const provider of uniqueProviders) {
+    const vendor = PROVIDER_TO_VENDOR[provider];
+    vendors.push(vendor);
+
+    // Antigravity: prefer REAL subscription models discovered from `agy acp --stdio`
+    if (provider === 'antigravity' && agyDiscovery && agyDiscovery.models.length > 0) {
+      const orCandidates = (rawModels ?? []).filter(
+        (m): m is Required<Pick<OpenRouterModelRaw, 'id'>> & OpenRouterModelRaw =>
+          typeof m.id === 'string' && !m.id.includes(':'),
+      );
+
+      for (const acpModel of agyDiscovery.models) {
+        const modelId = acpModel.id.includes('/') ? acpModel.id : `antigravity/${acpModel.id}`;
+        if (seenIds.has(modelId)) continue;
+        seenIds.add(modelId);
+
+        // Enrich with OpenRouter pricing & context window when matched by name/slug
+        const orMatch = orCandidates.find(
+          (item) =>
+            modelMatchesExternalLabel(
+              { id: acpModel.id, name: acpModel.name, cliModelId: acpModel.id },
+              item.name || item.id,
+            ) ||
+            modelMatchesExternalLabel(
+              { id: acpModel.id, name: acpModel.name, cliModelId: acpModel.id },
+              item.id,
+            ),
         );
 
-      const selected = matched.slice(0, maxModelsPerVendor);
-
-      for (const raw of selected) {
-        if (seenIds.has(raw.id)) continue;
-        seenIds.add(raw.id);
-
         const contextWindow =
-          typeof raw.context_length === 'number' &&
-          Number.isInteger(raw.context_length) &&
-          raw.context_length > 0
-            ? raw.context_length
+          typeof orMatch?.context_length === 'number' &&
+          Number.isInteger(orMatch.context_length) &&
+          orMatch.context_length > 0
+            ? orMatch.context_length
             : undefined;
 
-        const def: ModelDefinition = {
-          id: raw.id,
+        models.push({
+          id: modelId,
           vendor: vendor.id,
-          name: cleanDisplayName(raw.name, raw.id),
-          note: formatContextNote(contextWindow),
-          cliModelId: toCliModelId(provider, raw.id),
+          name: acpModel.name,
+          note: acpModel.description?.trim() || (contextWindow ? formatContextNote(contextWindow) : 'Antigravity ACP 实装模型'),
+          cliModelId: acpModel.id,
           contextWindow,
-          source: OPENROUTER_MODELS_URL,
-          supportedEfforts: inferSupportedEfforts(provider, raw.id),
-        };
-        models.push(def);
+          source: 'antigravity-acp',
+          supportedEfforts: acpModel.supportedEfforts ?? inferSupportedEfforts('antigravity', acpModel.id),
+        });
 
-        const price = parseOpenRouterPrice(raw.id, raw.pricing);
+        const price = parseOpenRouterPrice(modelId, orMatch?.pricing);
         if (price) {
-          modelPrices[raw.id] = price;
+          modelPrices[modelId] = price;
         }
       }
+      continue;
+    }
 
-      if (selected.length === 0) {
-        warnings.push(`OpenRouter 目录中未匹配到 ${vendor.name} 的可用模型`);
+    if (!rawModels) {
+      // Offline fallback for non-antigravity providers when ACP succeeded but OpenRouter failed
+      const partial = buildOfflineFallback([provider], fetchedAt, openRouterError ?? '离线');
+      for (const m of partial.models) {
+        if (!seenIds.has(m.id)) {
+          seenIds.add(m.id);
+          models.push(m);
+        }
+      }
+      continue;
+    }
+
+    const matched = rawModels
+      .filter((m): m is Required<Pick<OpenRouterModelRaw, 'id'>> & OpenRouterModelRaw => {
+        if (typeof m.id !== 'string') return false;
+        if (!matchesProviderModel(provider, m.id) || !isCleanCodingCandidate(m.id)) {
+          return false;
+        }
+        if (provider === 'antigravity' && hasClaudeAuth && m.id.toLowerCase().startsWith('anthropic/')) {
+          return false;
+        }
+        return true;
+      })
+      .sort(
+        (a, b) =>
+          familyPriority(provider, a.id) - familyPriority(provider, b.id) ||
+          (b.created ?? 0) - (a.created ?? 0),
+      );
+
+    const selected = matched.slice(0, maxModelsPerVendor);
+
+    for (const raw of selected) {
+      if (seenIds.has(raw.id)) continue;
+      seenIds.add(raw.id);
+
+      const contextWindow =
+        typeof raw.context_length === 'number' &&
+        Number.isInteger(raw.context_length) &&
+        raw.context_length > 0
+          ? raw.context_length
+          : undefined;
+
+      const def: ModelDefinition = {
+        id: raw.id,
+        vendor: vendor.id,
+        name: cleanDisplayName(raw.name, raw.id),
+        note: formatContextNote(contextWindow),
+        cliModelId: toCliModelId(provider, raw.id),
+        contextWindow,
+        source: OPENROUTER_MODELS_URL,
+        supportedEfforts: inferSupportedEfforts(provider, raw.id),
+      };
+      models.push(def);
+
+      const price = parseOpenRouterPrice(raw.id, raw.pricing);
+      if (price) {
+        modelPrices[raw.id] = price;
       }
     }
 
-    return {
-      vendors,
-      models,
-      modelPrices,
-      warnings,
-      fetchedAt,
-    };
-  } catch (err) {
-    const reason = err instanceof Error ? err.message : String(err);
-    return buildOfflineFallback(uniqueProviders, fetchedAt, reason);
+    if (selected.length === 0) {
+      warnings.push(`OpenRouter 目录中未匹配到 ${vendor.name} 的可用模型`);
+    }
   }
+
+  return {
+    vendors,
+    models,
+    modelPrices,
+    warnings,
+    fetchedAt,
+  };
 }
 
 /**

@@ -1082,9 +1082,9 @@ describe('@dynamic/hub integration', () => {
 
     await hub.syncLiveCatalog(true);
 
-    // Health reports bumped version 0.1.2
+    // Health reports bumped version 0.1.3
     const health = await getJson<{ version: string }>(hub.url, '/api/health');
-    expect(health.data.version).toBe('0.1.2');
+    expect(health.data.version).toBe('0.1.3');
 
     // Connect Worker with multi-disk diskVolumes and inspect effort + thinking chunks
     const workerDevice: DeviceNode = {
@@ -1503,7 +1503,7 @@ describe('@dynamic/hub integration', () => {
     expect(fs.readFileSync(downloadedPath)).toEqual(installerBytes);
   });
 
-  it('heals stale persisted release state on startup (0.1.0 + 0.1.1 ready -> 0.1.2 clean), exposes visible Main Bot benchmark research session, and streams ordered ws:turn.status events', async () => {
+  it('heals stale persisted release state on startup (0.1.0 + 0.1.1 ready -> 0.1.3 clean), exposes visible Main Bot benchmark research session, and streams ordered ws:turn.status events', async () => {
     // 1. Startup version reconciliation on a pre-populated persisted KernelHost
     const store = new EventStore({ dbPath: ':memory:' });
     const preKernel = new KernelHost({ eventStore: store });
@@ -1531,7 +1531,7 @@ describe('@dynamic/hub integration', () => {
     });
 
     const reconciledSnap = hub.kernel.getSnapshot();
-    expect(reconciledSnap.release.currentVersion).toBe('0.1.2');
+    expect(reconciledSnap.release.currentVersion).toBe('0.1.3');
     expect(reconciledSnap.release.availableVersion).toBeNull();
     expect(reconciledSnap.release.phase).toBeNull();
     expect(reconciledSnap.release.downloadedPath).toBeUndefined();

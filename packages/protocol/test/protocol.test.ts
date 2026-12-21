@@ -115,8 +115,8 @@ describe('@dynamic/protocol', () => {
     });
     expect('sandbox' in parsed.settings).toBe(false);
     expect(parsed.release.repo).toBe('A1mL3ssNoob/Dynamicode');
-    expect(parsed.release.currentVersion).toBe('0.1.2');
-    expect(parsed.release.releases[0].notes).toContain('Dynamicode v0.1.2');
+    expect(parsed.release.currentVersion).toBe('0.1.3');
+    expect(parsed.release.releases[0].notes).toContain('Dynamicode v0.1.3');
 
     const liveRelease = ReleaseStateSchema.parse({
       ...parsed.release,

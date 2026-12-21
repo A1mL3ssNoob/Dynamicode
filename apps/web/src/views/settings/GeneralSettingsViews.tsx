@@ -1219,7 +1219,7 @@ const CODING_AGENT_SPECS: CodingAgentRowSpec[] = [
     accountKey: 'antigravity',
     provider: 'antigravity',
     vendorIds: ['antigravity', 'google'],
-    name: 'Antigravity（反重力）',
+    name: 'Antigravity',
     cliName: 'agy / antigravity',
     loginCmd: 'agy login',
     installHint: '安装 Antigravity 桌面客户端或 agy 命令行工具',

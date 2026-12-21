@@ -87,7 +87,7 @@ const CLI_SPECS: Record<string, CliSpec> = {
     binaryAlias: 'agy',
     providerKind: 'antigravity',
     versionArgs: ['--version'],
-    authHint: '运行 `agy login` 登录官方 Antigravity（反重力）账号',
+    authHint: '运行 `agy login` 登录官方 Antigravity 账号',
     configPaths: (home) => [path.join(home, '.mirasim', 'agents', 'antigravity')],
     configuredHint: '已检测到本地 Antigravity CLI 目录（使用本机官方账号鉴权）',
     windowsFallbackPaths: (home) => [
@@ -99,7 +99,7 @@ const CLI_SPECS: Record<string, CliSpec> = {
     binaryAlias: 'agy',
     providerKind: 'antigravity',
     versionArgs: ['--version'],
-    authHint: '运行 `agy login` 登录官方 Antigravity（反重力）账号',
+    authHint: '运行 `agy login` 登录官方 Antigravity 账号',
     configPaths: (home) => [path.join(home, '.mirasim', 'agents', 'antigravity')],
     configuredHint: '已检测到本地 Antigravity CLI 目录（使用本机官方账号鉴权）',
     windowsFallbackPaths: (home) => [

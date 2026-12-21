@@ -20,7 +20,7 @@ export interface DevicesViewProps {
 
 const AGENT_BADGES: Array<{ id: string; label: string; provider: 'claude' | 'antigravity' | 'codex' }> = [
   { id: 'claude', label: 'Claude Code', provider: 'claude' },
-  { id: 'antigravity', label: 'Antigravity（反重力）', provider: 'antigravity' },
+  { id: 'antigravity', label: 'Antigravity', provider: 'antigravity' },
   { id: 'codex', label: 'Codex', provider: 'codex' },
 ];
 

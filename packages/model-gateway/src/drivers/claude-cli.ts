@@ -170,6 +170,65 @@ export function parseClaudeStreamEvent(raw: unknown): ParsedClaudeEvent {
   return result;
 }
 
+/**
+ * Stateful stream normalizer for Claude Code `--output-format stream-json --verbose --include-partial-messages`.
+ * Deduplicates summary `assistant` text/thinking blocks whenever incremental `stream_event` deltas
+ * have already been emitted for the current assistant turn step.
+ */
+export function createClaudeStreamNormalizer(): {
+  process: (raw: unknown) => ParsedClaudeEvent;
+} {
+  let hasStreamedTextDeltas = false;
+  let hasStreamedThinkingDeltas = false;
+
+  return {
+    process(raw: unknown): ParsedClaudeEvent {
+      const parsed = parseClaudeStreamEvent(raw);
+      if (!raw || typeof raw !== 'object') return parsed;
+
+      const event = raw as Record<string, unknown>;
+      const type = typeof event.type === 'string' ? event.type : '';
+
+      if (type === 'stream_event') {
+        for (const chunk of parsed.chunks) {
+          if (chunk.kind === 'text' && chunk.delta) {
+            hasStreamedTextDeltas = true;
+          } else if (chunk.kind === 'thinking' && !chunk.redacted) {
+            hasStreamedThinkingDeltas = true;
+          }
+        }
+        return parsed;
+      }
+
+      if (type === 'assistant') {
+        const filteredChunks = parsed.chunks.filter((chunk) => {
+          if (chunk.kind === 'text' && !chunk.delta && hasStreamedTextDeltas) {
+            return false;
+          }
+          if (chunk.kind === 'thinking' && !chunk.redacted && hasStreamedThinkingDeltas) {
+            return false;
+          }
+          return true;
+        });
+        // Reset delta flags after consuming the summary assistant message for this step
+        hasStreamedTextDeltas = false;
+        hasStreamedThinkingDeltas = false;
+        return {
+          ...parsed,
+          chunks: filteredChunks,
+        };
+      }
+
+      if (type === 'user' || type === 'result') {
+        hasStreamedTextDeltas = false;
+        hasStreamedThinkingDeltas = false;
+      }
+
+      return parsed;
+    },
+  };
+}
+
 export function buildClaudeCliArgs(req: CliTurnRequest): string[] {
   const prompt = composePromptWithContext(req, { includeSystemPrompt: false });
   const args: string[] = [
@@ -178,6 +237,7 @@ export function buildClaudeCliArgs(req: CliTurnRequest): string[] {
     '--output-format',
     'stream-json',
     '--verbose',
+    '--include-partial-messages',
   ];
 
   const mappedModel = mapModelAliasToCliModel('claude', req.model);
@@ -269,6 +329,7 @@ export class ClaudeCliDriver implements CliProviderAdapter {
     });
 
     const stderrChunks: string[] = [];
+    const normalizer = createClaudeStreamNormalizer();
 
     return new Promise<CliTurnResult>((resolve) => {
       const handleLine = (line: string): void => {
@@ -276,7 +337,7 @@ export class ClaudeCliDriver implements CliProviderAdapter {
         if (!trimmed) return;
         try {
           const parsedJson: unknown = JSON.parse(trimmed);
-          const parsed = parseClaudeStreamEvent(parsedJson);
+          const parsed = normalizer.process(parsedJson);
           if (parsed.providerSessionId) {
             providerSessionId = parsed.providerSessionId;
           }

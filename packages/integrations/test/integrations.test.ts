@@ -511,6 +511,18 @@ describe('ReleaseManager (idle gating, rollback, GitHub check, SHA-256)', () => 
     expect(isReleaseNewer('v0.1.1', '0.1.0', 'v0.1.0-ci.12')).toBe(true);
     expect(isReleaseNewer('v0.1.0', '0.1.0', 'v0.1.0-ci.12')).toBe(true);
 
+    // Exhaustive equal/older/newer semver & build-tag matrix (v0.1.3 regression guard)
+    expect(isReleaseNewer('v0.1.2', '0.1.2', 'pr-3', '0.1.2')).toBe(false);
+    expect(isReleaseNewer('pr-3', '0.1.2', 'pr-3', '0.1.2')).toBe(false);
+    expect(isReleaseNewer('v0.1.1', '0.1.2', 'pr-3', '0.1.1')).toBe(false);
+    expect(isReleaseNewer('v0.1.3', '0.1.2', 'pr-3', '0.1.3')).toBe(true);
+    expect(isReleaseNewer('pr-3', '0.1.2', 'pr-3', '0.1.3')).toBe(true);
+    expect(isReleaseNewer('v0.1.2-ci.15', '0.1.2', 'v0.1.2-ci.14', '0.1.2')).toBe(true);
+    expect(isReleaseNewer('v0.1.2-ci.14', '0.1.2', 'v0.1.2-ci.14', '0.1.2')).toBe(false);
+    expect(isReleaseNewer('v0.1.2-ci.13', '0.1.2', 'v0.1.2-ci.14', '0.1.2')).toBe(false);
+    expect(isReleaseNewer('v0.1.0-ci.12', '0.1.2', 'v0.1.0-ci.11', '0.1.0')).toBe(false);
+    expect(isReleaseNewer('pr-4', '0.1.2', 'pr-3')).toBe(false);
+
     const expectedHash = computeSha256('installer-bytes');
     const sums = parseSha256Sums(
       `${expectedHash}  ./dist/Dynamicode_0.1.1_x64-setup.exe\n# comment\n`,

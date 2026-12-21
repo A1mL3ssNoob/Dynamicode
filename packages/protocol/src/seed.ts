@@ -348,13 +348,13 @@ export function createEmptySeedState(): WorkspaceSnapshot {
     },
     release: {
       repo: 'A1mL3ssNoob/Dynamicode',
-      currentVersion: '0.1.2',
+      currentVersion: '0.1.3',
       availableVersion: null,
       phase: null,
       keptVersions: [],
-      releases: [{ ver: '0.1.2', date: '今天', prs: [], notes: ['Dynamicode v0.1.2'] }],
+      releases: [{ ver: '0.1.3', date: '今天', prs: [], notes: ['Dynamicode v0.1.3'] }],
       devBuild: {
-        ver: '0.1.2-dev',
+        ver: '0.1.3-dev',
         branch: 'main',
         device: 'local',
         port: 5174,
