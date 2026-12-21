@@ -1,17 +1,19 @@
 import crypto from 'node:crypto';
+import path from 'node:path';
 import type { DefaultIntegrationsGateway } from '@dynamic/integrations';
-import { evaluateMergeGate } from '@dynamic/integrations';
+import { DEFAULT_RELEASE_REPO, evaluateMergeGate } from '@dynamic/integrations';
 import type { KernelHost } from '@dynamic/kernel';
 import {
   buildHandoffPacket,
   detectAllClis,
-  refreshBenchmarks,
+  fetchLiveBenchmarks,
   resolveProviderForModel,
   type ModelGatewayRegistry,
 } from '@dynamic/model-gateway';
 import {
   DEFAULT_ORCHESTRATION_GUIDE,
   type CanonicalEvent,
+  type CliAccountStatus,
   type CliProviderKind,
   type CliStreamChunk,
   type EventActor,
@@ -54,6 +56,13 @@ export interface CommandResponse<T = unknown> {
   error?: string;
 }
 
+export interface LiveCatalogSyncSummary {
+  cliAccounts: CliAccountStatus[];
+  authenticatedProviders: string[];
+  modelsCount: number;
+  warnings: string[];
+}
+
 export interface CommandHandlerOptions {
   kernel: KernelHost;
   workerHub: WorkerHub;
@@ -62,8 +71,10 @@ export interface CommandHandlerOptions {
   routerBot: RouterBotV1Engine;
   /** Whether chat/issue/proto commands should dispatch background `cli.turn` jobs (default: true) */
   autoDispatchJobs?: boolean;
-  /** Delay in ms before completing offline/demo `ci.rerun` attempts cleanly (default: 1500) */
-  ciOfflineCompleteDelayMs?: number;
+  /** Injectable fetch implementation for live benchmark / catalog requests (useful for tests) */
+  fetchImpl?: typeof fetch;
+  /** Live CLI account + OpenRouter model catalog synchronization callback */
+  syncLiveCatalog?: (forceRefresh?: boolean) => Promise<LiveCatalogSyncSummary>;
 }
 
 const DEFAULT_USER_ACTOR: EventActor = {
@@ -81,12 +92,6 @@ const SYSTEM_ACTOR: EventActor = {
 function shortNow(): string {
   const now = new Date();
   return `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
-}
-
-function isSandboxEnabled(settings: unknown): boolean {
-  if (!settings || typeof settings !== 'object') return false;
-  const sb = (settings as { sandbox?: { enabled?: unknown } }).sandbox;
-  return sb?.enabled === true;
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -291,9 +296,8 @@ export class CommandHandler {
   private readonly integrationsGateway: DefaultIntegrationsGateway;
   private readonly routerBot: RouterBotV1Engine;
   private readonly autoDispatchJobs: boolean;
-  private readonly ciOfflineCompleteDelayMs: number;
-  private readonly backgroundTimers = new Set<ReturnType<typeof setTimeout>>();
-  private disposed = false;
+  private readonly fetchImpl?: typeof fetch;
+  private readonly syncLiveCatalogFn?: (forceRefresh?: boolean) => Promise<LiveCatalogSyncSummary>;
 
   constructor(options: CommandHandlerOptions) {
     this.kernel = options.kernel;
@@ -302,15 +306,12 @@ export class CommandHandler {
     this.integrationsGateway = options.integrationsGateway;
     this.routerBot = options.routerBot;
     this.autoDispatchJobs = options.autoDispatchJobs ?? true;
-    this.ciOfflineCompleteDelayMs = options.ciOfflineCompleteDelayMs ?? 1500;
+    this.fetchImpl = options.fetchImpl;
+    this.syncLiveCatalogFn = options.syncLiveCatalog;
   }
 
   dispose(): void {
-    this.disposed = true;
-    for (const timer of this.backgroundTimers) {
-      clearTimeout(timer);
-    }
-    this.backgroundTimers.clear();
+    // No lingering fake timers
   }
 
   private scheduleBackgroundTurn(
@@ -941,7 +942,13 @@ export class CommandHandler {
       case 'session.create': {
         const snapshot = this.kernel.getSnapshot();
         const prompt = asString(payload.prompt)?.trim() ?? '';
-        const model = asString(payload.model) ?? snapshot.settings.mainModel;
+        const model =
+          asString(payload.model) ??
+          (snapshot.settings.mainModel || snapshot.models[0]?.id || '');
+        if (!model) {
+          const msg = '尚未登录任何原生 CLI，请先前往「设置 → 账号与原生 CLI」登录';
+          return { ok: false, error: msg, toast: msg };
+        }
         const device = resolveDefaultDeviceId(snapshot, asString(payload.device));
         const project = asString(payload.project);
         const thread = asString(payload.thread);
@@ -1369,6 +1376,10 @@ export class CommandHandler {
           ruleId: issue.labels.includes('fe') || issue.labels.includes('design') ? 'front' : 'backend',
           manualOverrideModelId: requestedModel,
         });
+        if (!modelPick.modelId) {
+          const msg = '尚未登录任何原生 CLI，请先前往「设置 → 账号与原生 CLI」登录';
+          return { ok: false, error: msg, toast: msg };
+        }
         const devicePick = selectWorkerDevice(snapshot, {
           prompt: `${issue.title}\n${issue.desc ?? ''}`,
           project,
@@ -1729,8 +1740,94 @@ export class CommandHandler {
         const schedule = snapshot.schedules.find((s) => s.id === id);
         if (!schedule) return { ok: false, error: `未找到定时任务 ${id}` };
 
+        if (snapshot.models.length === 0) {
+          const msg = '尚未登录任何原生 CLI，无法运行定时任务';
+          return { ok: false, error: msg, toast: msg };
+        }
+
+        const validModel =
+          schedule.model && snapshot.models.some((m) => m.id === schedule.model)
+            ? schedule.model
+            : snapshot.settings.mainModel || snapshot.models[0].id;
+        const deviceId = resolveDefaultDeviceId(snapshot, schedule.device);
+        const cliProvider = resolveProviderForModel(validModel, snapshot.models);
+        const threadId = `T-${snapshot.counters.nextThread}`;
+        const sessionId = `S-${snapshot.counters.nextSession}`;
         const now = shortNow();
         const runId = slugId('run');
+
+        await this.kernel.commitEvent(
+          {
+            type: 'thread.created',
+            actor,
+            entityType: 'thread',
+            entityId: threadId,
+            payload: {
+              thread: {
+                id: threadId,
+                title: `${schedule.name}（手动触发）`,
+                channel: schedule.channel || 'main',
+                status: 'run',
+                model: validModel,
+                device: deviceId,
+                progress: 0.1,
+                tokens: '0',
+                cache: '0%',
+                started: now,
+                sessions: [sessionId],
+              },
+              brief: {
+                taskId: threadId,
+                quote: schedule.prompt,
+                reason: `定时任务「${schedule.name}」手动触发执行`,
+                summary: [
+                  `定时任务：${schedule.name}`,
+                  `模型：${validModel}`,
+                  `节点：${deviceId}`,
+                ],
+              },
+              timeline: [
+                {
+                  id: slugId('tl-sch'),
+                  time: now,
+                  icon: 'fork',
+                  title: `触发定时任务「${schedule.name}」，交给 ${deviceId} 上的 ${validModel}`,
+                  session: sessionId,
+                },
+              ],
+            },
+          },
+          { dispatch: false },
+        );
+
+        await this.kernel.commitEvent(
+          {
+            type: 'session.created',
+            actor,
+            entityType: 'session',
+            entityId: sessionId,
+            payload: {
+              session: {
+                id: sessionId,
+                thread: threadId,
+                title: `${sessionId} ${schedule.name}`,
+                model: validModel,
+                device: deviceId,
+                status: 'run',
+                time: now,
+                state: '执行中',
+                cliProvider,
+                sandbox: 'workspace-write',
+              },
+              transcript: [
+                { id: slugId('tr-user'), k: 'user', via: true, text: schedule.prompt },
+                { id: slugId('tr-brief'), k: 'brief', task: threadId },
+              ],
+            },
+          },
+          { dispatch: false },
+        );
+
         await this.kernel.commitEvent(
           {
             type: 'schedule.run.recorded',
@@ -1741,16 +1838,28 @@ export class CommandHandler {
               run: {
                 id: runId,
                 time: now,
-                st: 'ok',
-                sum: `手动触发执行完成：${schedule.name}`,
-                ...(schedule.thread ? { thread: schedule.thread } : {}),
+                st: 'run',
+                sum: `已开线程 ${threadId} 派发执行`,
+                thread: threadId,
               },
             },
           },
           { dispatch: false },
         );
 
-        return { ok: true, toast: `「${schedule.name}」已执行并记录结果`, data: { runId } };
+        if (this.autoDispatchJobs) {
+          if (asBoolean(payload.awaitTurn) === true) {
+            await this.runSessionTurn(sessionId, schedule.prompt, actor, undefined, true);
+          } else {
+            this.scheduleBackgroundTurn(sessionId, schedule.prompt, actor, undefined, true);
+          }
+        }
+
+        return {
+          ok: true,
+          toast: `「${schedule.name}」已派发执行（线程 ${threadId}）`,
+          data: { runId, threadId, sessionId },
+        };
       }
 
       case 'schedule.duplicate': {
@@ -1935,6 +2044,19 @@ export class CommandHandler {
         const pr = asNumber(payload.pr);
         if (pr === undefined) return { ok: false, error: '缺少 PR 编号' };
 
+        // Query real GitHub CLI (`gh`) checks — never fake a passing CI run!
+        const ghChecks = await this.integrationsGateway.github.getPullRequestChecks(pr);
+        if (!ghChecks.available || !ghChecks.data || ghChecks.data.runs.length === 0) {
+          const msg =
+            '无法获取真实 GitHub CI 状态（请确认当前仓库已关联 GitHub PR 且 gh 已登录）';
+          return {
+            ok: false,
+            error: msg,
+            toast: msg,
+            data: { reason: ghChecks.reason, detail: ghChecks.error },
+          };
+        }
+
         await this.kernel.commitEvent(
           {
             type: 'ci.run.retried',
@@ -1946,76 +2068,24 @@ export class CommandHandler {
           { dispatch: false },
         );
 
-        // If `gh` CLI is available and inside a real GitHub repo, pull live check status
-        const ghChecks = await this.integrationsGateway.github.getPullRequestChecks(pr);
-        if (ghChecks.available && ghChecks.data && ghChecks.data.runs.length > 0) {
-          const latest = ghChecks.data.runs[ghChecks.data.runs.length - 1];
-          await this.kernel.commitEvent(
-            {
-              type: 'ci.run.updated',
-              actor: SYSTEM_ACTOR,
-              entityType: 'ci',
-              entityId: String(pr),
-              payload: {
-                pr,
-                result: latest.result,
-                dur: latest.dur,
-                checks: latest.checks,
-              },
+        const latest = ghChecks.data.runs[ghChecks.data.runs.length - 1];
+        await this.kernel.commitEvent(
+          {
+            type: 'ci.run.updated',
+            actor: SYSTEM_ACTOR,
+            entityType: 'ci',
+            entityId: String(pr),
+            payload: {
+              pr,
+              result: latest.result,
+              dur: latest.dur,
+              checks: latest.checks,
             },
-            { dispatch: true },
-          );
-        } else if (!this.disposed && this.ciOfflineCompleteDelayMs >= 0) {
-          // Gracefully complete demo/offline CI re-runs so they never spin forever in `run`
-          const currentCi = this.kernel.getSnapshot().ciRuns[String(pr)];
-          const attemptN = currentCi?.runs[currentCi.runs.length - 1]?.n;
-          const timer = setTimeout(() => {
-            this.backgroundTimers.delete(timer);
-            if (this.disposed) return;
-            const latestSnap = this.kernel.getSnapshot();
-            const ci = latestSnap.ciRuns[String(pr)];
-            const latestRun =
-              attemptN !== undefined
-                ? ci?.runs.find((r) => r.n === attemptN)
-                : ci?.runs[ci.runs.length - 1];
-            if (!latestRun || latestRun.result !== 'run') return;
+          },
+          { dispatch: true },
+        );
 
-            const completedChecks =
-              latestRun.checks.length > 0
-                ? latestRun.checks.map((c) => ({
-                    name: c.name,
-                    status: 'ok' as const,
-                    dur: '1.5s',
-                    note: '离线/本地验证完成',
-                  }))
-                : [{ name: 'local-check', status: 'ok' as const, dur: '1.5s', note: '离线/本地验证完成' }];
-
-            void this.kernel
-              .commitEvent(
-                {
-                  type: 'ci.run.updated',
-                  actor: SYSTEM_ACTOR,
-                  entityType: 'ci',
-                  entityId: String(pr),
-                  payload: {
-                    pr,
-                    ...(attemptN !== undefined ? { n: attemptN } : {}),
-                    result: 'ok',
-                    dur: '1.5s',
-                    checks: completedChecks,
-                  },
-                },
-                { dispatch: true },
-              )
-              .catch(() => {
-                // Ignore if kernel closed during shutdown
-              });
-          }, this.ciOfflineCompleteDelayMs);
-          timer.unref?.();
-          this.backgroundTimers.add(timer);
-        }
-
-        return { ok: true, toast: `PR #${pr} 已触发重新运行 CI` };
+        return { ok: true, toast: `已从 GitHub 刷新 PR #${pr} 的真实 CI 状态` };
       }
 
       /* ====================================================================
@@ -2255,6 +2325,10 @@ export class CommandHandler {
         const pageNames = pages.map((p) => p.name).join('、') || '已确认原型页';
 
         const modelPick = selectModelForTask({ snapshot, ruleId: 'front' });
+        if (!modelPick.modelId) {
+          const msg = '尚未登录任何原生 CLI，请先前往「设置 → 账号与原生 CLI」登录';
+          return { ok: false, error: msg, toast: msg };
+        }
         const devicePick = selectWorkerDevice(snapshot, {
           prompt: `实现前端原型页面：${pageNames}`,
           project,
@@ -2488,50 +2562,85 @@ export class CommandHandler {
 
         const nextSettings = this.kernel.getSnapshot().settings;
         this.integrationsGateway.updateSettings(nextSettings);
-        this.gatewayRegistry.setSandboxMode(isSandboxEnabled(nextSettings));
 
         return { ok: true };
       }
 
+      case 'catalog.sync': {
+        if (!this.syncLiveCatalogFn) {
+          return { ok: false, error: 'Live catalog sync is not configured' };
+        }
+        const summary = await this.syncLiveCatalogFn(true);
+        const toast =
+          summary.modelsCount > 0
+            ? `已同步 ${summary.authenticatedProviders.join(' / ')} 账号，加载 ${summary.modelsCount} 个真实模型`
+            : '已重新检测原生 CLI，当前尚无已登录的 AI CLI 账号';
+        return { ok: true, toast, message: toast, data: summary };
+      }
+
       case 'benchmark.refresh': {
         const snapshot = this.kernel.getSnapshot();
-        const scorePatches =
-          payload.scorePatches && typeof payload.scorePatches === 'object'
-            ? (payload.scorePatches as Record<string, Record<string, number>>)
-            : {};
+        if (snapshot.models.length === 0) {
+          const msg =
+            '尚未登录任何原生 CLI，无法拉取对应模型评测。请先在「设置 → 账号与原生 CLI」完成登录。';
+          return { ok: false, error: msg, toast: msg };
+        }
 
-        const refreshed = refreshBenchmarks({
-          previousBenchmarks: snapshot.benchmarks,
-          scorePatches,
-          models: snapshot.models,
-          prices: snapshot.modelPrices,
-          routingRules: snapshot.routingRules,
-          updatedAt: shortNow(),
+        const fetched = await fetchLiveBenchmarks(snapshot.models, {
+          fetchImpl: this.fetchImpl,
         });
+
+        if (fetched.sourcesSucceeded.length === 0) {
+          const detail = fetched.errors.join('；') || '无法访问外部评测数据源';
+          const msg = `拉取真实评测失败：${detail}`;
+          return {
+            ok: false,
+            error: msg,
+            toast: msg,
+            data: { errors: fetched.errors },
+          };
+        }
+
+        const benchCount = Object.keys(fetched.benchmarks).length;
+        const matchedScores = Object.values(fetched.benchmarks).reduce(
+          (sum, b) => sum + Object.keys(b.scores).length,
+          0,
+        );
 
         await this.kernel.commitEvent(
           {
-            type: 'benchmark.refreshed',
+            type: 'benchmark.updated',
             actor,
             entityType: 'benchmark',
             entityId: 'benchmarks',
             payload: {
-              benchmarks: refreshed.updatedBenchmarks,
-              updatedAt: refreshed.updatedAt,
+              replace: true,
+              benchmarks: fetched.benchmarks,
+              ...(Object.keys(fetched.modelPrices).length > 0
+                ? { modelPrices: fetched.modelPrices }
+                : {}),
+              updatedAt: fetched.fetchedAt,
             },
           },
           { dispatch: false },
         );
 
+        const baseMsg = `已从 ${fetched.sourcesSucceeded.join(' 与 ')} 拉取真实数据，匹配 ${benchCount} 项评测（${matchedScores} 条已验证分数）；未收录项留空`;
+        const summary =
+          fetched.errors.length > 0
+            ? `${baseMsg}（部分来源失败：${fetched.errors.join('；')}）`
+            : baseMsg;
+
         return {
           ok: true,
-          toast: refreshed.summary,
-          message: refreshed.summary,
+          toast: summary,
+          message: summary,
           data: {
-            summary: refreshed.summary,
-            changes: refreshed.changes,
-            changedCount: refreshed.changedCount,
-            updatedAt: refreshed.updatedAt,
+            summary,
+            benchmarks: fetched.benchmarks,
+            sourcesSucceeded: fetched.sourcesSucceeded,
+            errors: fetched.errors,
+            updatedAt: fetched.fetchedAt,
           },
         };
       }
@@ -2686,15 +2795,26 @@ export class CommandHandler {
           { dispatch: false },
         );
 
+        const catalogSummary = this.syncLiveCatalogFn
+          ? await this.syncLiveCatalogFn(true)
+          : undefined;
+
         const summary =
           installedClis.length > 0
-            ? `已重新扫描，检测到 ${installedClis.map((c) => c.name).join('、')}`
+            ? `已重新扫描，检测到 ${installedClis.map((c) => c.name).join('、')}${
+                catalogSummary
+                  ? `（已登录 ${catalogSummary.authenticatedProviders.length} 个 AI CLI，加载 ${catalogSummary.modelsCount} 个模型）`
+                  : ''
+              }`
             : '已重新扫描，当前宿主机未检测到已安装的原生 CLI';
 
         return {
           ok: true,
           toast: summary,
-          data: { detectedClis: detected },
+          data: {
+            detectedClis: detected,
+            ...(catalogSummary ? { catalog: catalogSummary } : {}),
+          },
         };
       }
 
@@ -2818,83 +2938,14 @@ export class CommandHandler {
 
       case 'release.check': {
         const snapshot = this.kernel.getSnapshot();
-        const check = await this.integrationsGateway.releaseManager.checkForUpdates(
-          snapshot.settings,
-          {
-            repo: asString(payload.repo),
-            token: asString(payload.token),
-          },
-        );
+        const repo =
+          asString(payload.repo) ??
+          snapshot.release.repo ??
+          process.env.DYNAMIC_RELEASE_REPO ??
+          DEFAULT_RELEASE_REPO;
+        const currentBuildTag =
+          asString(payload.buildTag) ?? process.env.DYNAMIC_BUILD_TAG ?? undefined;
 
-        if (check.updateAvailable && check.availableVersion) {
-          await this.kernel.commitEvent(
-            {
-              type: 'release.updated',
-              actor,
-              entityType: 'release',
-              entityId: 'release',
-              payload: {
-                availableVersion: check.availableVersion,
-                ...(check.latestEntry ? { addRelease: check.latestEntry } : {}),
-              },
-            },
-            { dispatch: false },
-          );
-          return {
-            ok: true,
-            toast: `发现新版本 v${check.availableVersion}`,
-            data: check,
-          };
-        }
-
-        const existingAvail = snapshot.release.availableVersion;
-        return {
-          ok: true,
-          toast: existingAvail
-            ? `发现新版本 v${existingAvail}`
-            : `当前已是最新版本 v${snapshot.release.currentVersion}`,
-          data: check,
-        };
-      }
-
-      case 'release.update': {
-        const snapshot = this.kernel.getSnapshot();
-        const force = asBoolean(payload.force) === true;
-        const targetVersion =
-          asString(payload.targetVersion) ?? snapshot.release.availableVersion;
-        if (!targetVersion) {
-          return { ok: false, error: '当前没有可更新的新版本', toast: '当前已是最新版本' };
-        }
-
-        const runningSessions = snapshot.sessions.filter(
-          (s) => !s.archived && s.status === 'run',
-        ).length;
-        const gate = this.integrationsGateway.releaseManager.canUpdateNow(
-          runningSessions,
-          snapshot.settings,
-          { force },
-        );
-
-        if (!gate.allowed) {
-          await this.kernel.commitEvent(
-            {
-              type: 'release.updated',
-              actor,
-              entityType: 'release',
-              entityId: 'release',
-              payload: { phase: 'waiting_idle' },
-            },
-            { dispatch: false },
-          );
-          return {
-            ok: false,
-            error: gate.reason,
-            toast: gate.reason,
-            data: { waiting: true, runningSessions },
-          };
-        }
-
-        this.integrationsGateway.releaseManager.applyUpdate(targetVersion);
         await this.kernel.commitEvent(
           {
             type: 'release.updated',
@@ -2902,18 +2953,260 @@ export class CommandHandler {
             entityType: 'release',
             entityId: 'release',
             payload: {
-              action: 'update',
-              targetVersion,
+              repo,
+              phase: 'checking',
+              error: null,
             },
           },
           { dispatch: false },
         );
 
+        const check = await this.integrationsGateway.releaseManager.checkForUpdates(
+          snapshot.settings,
+          {
+            repo,
+            token: asString(payload.token),
+            currentBuildTag,
+          },
+        );
+
+        await this.kernel.commitEvent(
+          {
+            type: 'release.updated',
+            actor,
+            entityType: 'release',
+            entityId: 'release',
+            payload: {
+              repo: check.repo,
+              lastCheckedAt: check.lastCheckedAt,
+              availableVersion: check.updateAvailable ? check.availableVersion : null,
+              availableTag: check.updateAvailable ? (check.availableTag ?? null) : null,
+              availableUrl: check.updateAvailable ? (check.availableUrl ?? null) : null,
+              availableAssetName: check.updateAvailable
+                ? (check.availableAssetName ?? null)
+                : null,
+              availableAssetSize: check.updateAvailable
+                ? (check.availableAssetSize ?? null)
+                : null,
+              availableDownloadUrl: check.updateAvailable
+                ? (check.availableDownloadUrl ?? null)
+                : null,
+              availableSha256: check.updateAvailable ? (check.availableSha256 ?? null) : null,
+              ...(check.releases.length > 0 ? { releases: check.releases } : {}),
+              phase: check.online ? null : 'error',
+              error: check.error ?? null,
+            },
+          },
+          { dispatch: false },
+        );
+
+        if (!check.online) {
+          const msg = check.error ?? '检查更新失败，请检查网络连接';
+          return { ok: false, error: msg, toast: msg, data: check };
+        }
+
+        const toast =
+          check.updateAvailable && check.availableVersion
+            ? `发现新版本 ${check.availableTag ?? `v${check.availableVersion}`}`
+            : `当前已是最新版本 v${snapshot.release.currentVersion}`;
         return {
           ok: true,
-          toast: `已更新到 v${targetVersion}`,
-          data: { version: targetVersion },
+          toast,
+          message: toast,
+          data: check,
         };
+      }
+
+      case 'release.update': {
+        let snapshot = this.kernel.getSnapshot();
+        const force = asBoolean(payload.force) === true;
+
+        const runningSessions = snapshot.sessions.filter(
+          (s) => !s.archived && s.status === 'run',
+        ).length;
+        const gate = this.integrationsGateway.releaseManager.canUpdateNow(
+          runningSessions,
+          {
+            ...snapshot.settings,
+            release: { ...snapshot.settings.release, auto: true },
+          },
+          { force },
+        );
+
+        if (!gate.allowed) {
+          const msg = '当前有会话正在运行，将在空闲后自动更新（或点「强制现在更新」）';
+          return {
+            ok: false,
+            error: msg,
+            toast: msg,
+            data: { waiting: true, runningSessions },
+          };
+        }
+
+        // Ensure we have live download URL & asset metadata; check GitHub Releases if missing
+        if (!snapshot.release.availableDownloadUrl || !snapshot.release.availableAssetName) {
+          const repo =
+            asString(payload.repo) ??
+            snapshot.release.repo ??
+            process.env.DYNAMIC_RELEASE_REPO ??
+            DEFAULT_RELEASE_REPO;
+          const check = await this.integrationsGateway.releaseManager.checkForUpdates(
+            snapshot.settings,
+            {
+              repo,
+              token: asString(payload.token),
+              currentBuildTag: asString(payload.buildTag) ?? process.env.DYNAMIC_BUILD_TAG,
+            },
+          );
+          await this.kernel.commitEvent(
+            {
+              type: 'release.updated',
+              actor,
+              entityType: 'release',
+              entityId: 'release',
+              payload: {
+                repo: check.repo,
+                lastCheckedAt: check.lastCheckedAt,
+                availableVersion: check.updateAvailable ? check.availableVersion : null,
+                availableTag: check.updateAvailable ? (check.availableTag ?? null) : null,
+                availableUrl: check.updateAvailable ? (check.availableUrl ?? null) : null,
+                availableAssetName: check.updateAvailable
+                  ? (check.availableAssetName ?? null)
+                  : null,
+                availableAssetSize: check.updateAvailable
+                  ? (check.availableAssetSize ?? null)
+                  : null,
+                availableDownloadUrl: check.updateAvailable
+                  ? (check.availableDownloadUrl ?? null)
+                  : null,
+                availableSha256: check.updateAvailable ? (check.availableSha256 ?? null) : null,
+                ...(check.releases.length > 0 ? { releases: check.releases } : {}),
+                phase: check.online ? null : 'error',
+                error: check.error ?? null,
+              },
+            },
+            { dispatch: false },
+          );
+          if (!check.online) {
+            const msg = check.error ?? '检查更新失败，无法下载安装包';
+            return { ok: false, error: msg, toast: msg };
+          }
+          snapshot = this.kernel.getSnapshot();
+        }
+
+        const downloadUrl = snapshot.release.availableDownloadUrl;
+        const assetName = snapshot.release.availableAssetName;
+        const tag =
+          snapshot.release.availableTag ??
+          asString(payload.targetVersion) ??
+          snapshot.release.availableVersion ??
+          undefined;
+
+        if (!downloadUrl || !assetName) {
+          const msg = '当前平台暂无可下载的安装包资源，请前往 GitHub Releases 查看';
+          return { ok: false, error: msg, toast: msg };
+        }
+
+        await this.kernel.commitEvent(
+          {
+            type: 'release.updated',
+            actor,
+            entityType: 'release',
+            entityId: 'release',
+            payload: {
+              phase: 'downloading',
+              downloadProgress: 0,
+              downloadedPath: null,
+              error: null,
+            },
+          },
+          { dispatch: false },
+        );
+
+        let lastProgressValue = 0;
+        let lastProgressAt = Date.now();
+        const updatesDir = path.join(this.kernel.config.homeDir, 'updates');
+
+        try {
+          const dl = await this.integrationsGateway.releaseManager.downloadUpdate({
+            downloadUrl,
+            assetName,
+            tag,
+            updatesDir,
+            expectedSha256: snapshot.release.availableSha256,
+            expectedSize: snapshot.release.availableAssetSize,
+            token: asString(payload.token),
+            onProgress: (progress) => {
+              const nowMs = Date.now();
+              if (
+                progress - lastProgressValue >= 0.1 ||
+                nowMs - lastProgressAt >= 400
+              ) {
+                lastProgressValue = progress;
+                lastProgressAt = nowMs;
+                void this.kernel
+                  .commitEvent(
+                    {
+                      type: 'release.updated',
+                      actor: SYSTEM_ACTOR,
+                      entityType: 'release',
+                      entityId: 'release',
+                      payload: {
+                        phase: 'downloading',
+                        downloadProgress: Math.max(0, Math.min(1, progress)),
+                      },
+                    },
+                    { dispatch: false },
+                  )
+                  .catch(() => {
+                    // Ignore transient progress commit errors during shutdown
+                  });
+              }
+            },
+          });
+
+          await this.kernel.commitEvent(
+            {
+              type: 'release.updated',
+              actor,
+              entityType: 'release',
+              entityId: 'release',
+              payload: {
+                phase: 'ready',
+                downloadProgress: 1,
+                downloadedPath: dl.downloadedPath,
+                error: null,
+              },
+            },
+            { dispatch: false },
+          );
+
+          const toast = '安装包下载并校验完成，正在准备更新';
+          return {
+            ok: true,
+            toast,
+            message: toast,
+            data: dl,
+          };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          await this.kernel.commitEvent(
+            {
+              type: 'release.updated',
+              actor,
+              entityType: 'release',
+              entityId: 'release',
+              payload: {
+                phase: 'error',
+                downloadProgress: 0,
+                downloadedPath: null,
+                error: msg,
+              },
+            },
+            { dispatch: false },
+          );
+          return { ok: false, error: msg, toast: msg };
+        }
       }
 
       case 'release.rollback': {
@@ -2999,7 +3292,6 @@ export class CommandHandler {
         provider: session.cliProvider ?? resolveProviderForModel(session.model, snapshot.models),
         prompt,
         systemPrompt: channelContext.systemPrompt,
-        ...(isSandboxEnabled(snapshot.settings) ? { sandboxMode: true } : {}),
       },
     };
 

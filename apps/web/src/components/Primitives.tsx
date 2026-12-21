@@ -364,6 +364,8 @@ export interface VendorModelPickerProps {
  * 2-column vendor-left / models-right hover menu (blue dot on active vendor),
  * matching docs/00 §3.6 and Prototype/app/core.js `modelPicker()`.
  */
+const EMPTY_CLI_MODELS_HINT = '尚未登录任何原生 CLI，请先前往「设置 → 账号与原生 CLI」登录';
+
 export const VendorModelPicker: React.FC<VendorModelPickerProps> = ({
   value,
   onSelect,
@@ -378,6 +380,8 @@ export const VendorModelPicker: React.FC<VendorModelPickerProps> = ({
   const [hoveredVendor, setHoveredVendor] = useState<string>(
     activeVendorId ?? vendors[0]?.id ?? '',
   );
+
+  const hasModels = vendors.length > 0 && models.length > 0;
 
   return (
     <>
@@ -399,53 +403,62 @@ export const VendorModelPicker: React.FC<VendorModelPickerProps> = ({
           <div className="menu-sep" />
         </>
       )}
-      <div className="mp">
-        <div className="mp-v">
-          {vendors.map((v) => (
-            <button
-              key={v.id}
-              type="button"
-              className={`mp-vend ${hoveredVendor === v.id ? 'on' : ''}`}
-              onMouseEnter={() => setHoveredVendor(v.id)}
-              onClick={() => setHoveredVendor(v.id)}
-            >
-              <span className="grow ellipsis">{v.name}</span>
-              {activeVendorId === v.id && <span className="mp-dot" />}
-              <span className="muted" style={{ display: 'grid' }}>
-                <Icon name="right" size="xs" />
-              </span>
-            </button>
-          ))}
+      {!hasModels ? (
+        <div
+          className="muted"
+          style={{ padding: '12px 10px', fontSize: 13, lineHeight: 1.55, maxWidth: 260 }}
+        >
+          {EMPTY_CLI_MODELS_HINT}
         </div>
-        <div className="mp-m">
-          {vendors.map((v) => {
-            const vendorModels = models.filter((m) => m.vendor === v.id);
-            return (
-              <div
+      ) : (
+        <div className="mp">
+          <div className="mp-v">
+            {vendors.map((v) => (
+              <button
                 key={v.id}
-                className={`mp-pane ${hoveredVendor === v.id ? 'on' : ''}`}
+                type="button"
+                className={`mp-vend ${hoveredVendor === v.id ? 'on' : ''}`}
+                onMouseEnter={() => setHoveredVendor(v.id)}
+                onClick={() => setHoveredVendor(v.id)}
               >
-                {vendorModels.map((m) => (
-                  <button
-                    key={m.id}
-                    type="button"
-                    className="menu-item"
-                    onClick={() => onSelect(m.id)}
-                  >
-                    <span className="grow ellipsis">{m.name}</span>
-                    {m.note && <span className="sub">{m.note}</span>}
-                    {value === m.id && (
-                      <span className="check">
-                        <Icon name="check" size="sm" />
-                      </span>
-                    )}
-                  </button>
-                ))}
-              </div>
-            );
-          })}
+                <span className="grow ellipsis">{v.name}</span>
+                {activeVendorId === v.id && <span className="mp-dot" />}
+                <span className="muted" style={{ display: 'grid' }}>
+                  <Icon name="right" size="xs" />
+                </span>
+              </button>
+            ))}
+          </div>
+          <div className="mp-m">
+            {vendors.map((v) => {
+              const vendorModels = models.filter((m) => m.vendor === v.id);
+              return (
+                <div
+                  key={v.id}
+                  className={`mp-pane ${hoveredVendor === v.id ? 'on' : ''}`}
+                >
+                  {vendorModels.map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      className="menu-item"
+                      onClick={() => onSelect(m.id)}
+                    >
+                      <span className="grow ellipsis">{m.name}</span>
+                      {m.note && <span className="sub">{m.note}</span>}
+                      {value === m.id && (
+                        <span className="check">
+                          <Icon name="check" size="sm" />
+                        </span>
+                      )}
+                    </button>
+                  ))}
+                </div>
+              );
+            })}
+          </div>
         </div>
-      </div>
+      )}
     </>
   );
 };
@@ -477,10 +490,23 @@ export const RankModelPicker: React.FC<RankModelPickerProps> = ({
   const frontier = rankData.par.filter((r) => r.layer === 1);
   const rest = rankData.par.filter((r) => r.layer > 1);
 
+  if (rankData.cap.length === 0 && rankData.par.length === 0) {
+    return (
+      <div
+        className="muted"
+        style={{ padding: '12px 10px', fontSize: 13, lineHeight: 1.55, maxWidth: 280 }}
+      >
+        {EMPTY_CLI_MODELS_HINT}
+      </div>
+    );
+  }
+
   return (
     <>
       <button type="button" className="menu-item" onClick={() => onSelect('auto')}>
-        <span className="grow ellipsis">自动 · {rankData.pick.modelName}</span>
+        <span className="grow ellipsis">
+          自动{rankData.pick?.modelName ? ` · ${rankData.pick.modelName}` : ''}
+        </span>
         <span className="sub">{isStrongest ? '能力第 1' : '前沿里最划算'}</span>
         {value === 'auto' && (
           <span className="check">

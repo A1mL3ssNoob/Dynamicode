@@ -69,6 +69,7 @@ function normalizeDesktopConfig(raw: Partial<DesktopRuntimeConfig> | null | unde
     homeDir: raw?.homeDir ?? '~/.dynamic',
     channel: raw?.channel ?? 'stable',
     version: raw?.version ?? '0.1.0',
+    buildTag: raw?.buildTag ?? null,
     mode,
     allowRemote: Boolean(raw?.allowRemote),
     remoteHubUrl,
@@ -242,6 +243,38 @@ export async function restartDesktopDaemon(): Promise<DesktopRuntimeConfig | nul
   return cfg;
 }
 
+/**
+ * Invokes Tauri v2 `apply_downloaded_update` to stop the managed sidecar,
+ * launch the SHA-256 verified platform installer, and exit the old desktop app.
+ */
+export async function applyDownloadedUpdate(
+  installerPath: string,
+  silent = false,
+): Promise<{ ok: boolean; message?: string; error?: string }> {
+  if (!isTauriRuntime()) {
+    return {
+      ok: false,
+      error: '仅桌面客户端支持自动启动安装程序，请手动打开已下载的安装包。',
+    };
+  }
+  const invoke = getTauriInternals()?.invoke;
+  if (!invoke) {
+    return { ok: false, error: '桌面更新接口不可用' };
+  }
+  try {
+    const message = await invoke<string>('apply_downloaded_update', {
+      installerPath,
+      silent,
+    });
+    return { ok: true, message };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 export function subscribeHubUrlChange(listener: (url: string) => void): () => void {
   hubUrlListeners.add(listener);
   return () => {
@@ -362,25 +395,6 @@ export const apiClient = {
       method: 'POST',
       body: JSON.stringify({ type, payload }),
     });
-  },
-
-  async seedWorkspace(): Promise<WorkspaceSnapshot> {
-    try {
-      const data = await requestJson<WorkspaceSnapshot | { snapshot: WorkspaceSnapshot }>(
-        '/api/workspace/seed',
-        { method: 'POST' },
-      );
-      return unwrapSnapshot(data);
-    } catch {
-      const data = await requestJson<WorkspaceSnapshot | { snapshot: WorkspaceSnapshot }>(
-        '/api/workspace/reset',
-        {
-          method: 'POST',
-          body: JSON.stringify({ mode: 'prototype' }),
-        },
-      );
-      return unwrapSnapshot(data);
-    }
   },
 
   async resetWorkspace(): Promise<WorkspaceSnapshot> {

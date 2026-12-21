@@ -344,7 +344,13 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
             <>
               <SelectButton
                 boxed
-                label={getModelName(session.model)}
+                label={
+                  session.model
+                    ? getModelName(session.model)
+                    : snapshot.models.length > 0
+                      ? '选择模型'
+                      : '未配置模型'
+                }
                 onClick={(e) => openMenu('sessModel', e.currentTarget, { id: session.id })}
               />
               <SelectButton

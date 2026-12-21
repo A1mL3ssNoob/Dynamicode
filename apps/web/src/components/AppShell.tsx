@@ -56,7 +56,6 @@ export const AppShell: React.FC<AppShellProps> = ({
     openModal,
     toast,
     dismissToast,
-    seedWorkspace,
     resetWorkspace,
     mobileListOpen,
     setMobileListOpen,
@@ -92,12 +91,22 @@ export const AppShell: React.FC<AppShellProps> = ({
       return pendingApproveReviews.has(r.pr);
     }).length;
 
+    const release = snapshot?.release;
+    const hasUpdate = Boolean(
+      release?.availableVersion &&
+        (release.availableVersion !== release.currentVersion ||
+          (release.availableTag &&
+            ctx.desktopConfig?.buildTag &&
+            release.availableTag !== ctx.desktopConfig.buildTag)),
+    );
+
     return {
       chat: chatUnread,
       tasks: triageCount,
       review: reviewNeedCount,
+      hasUpdate,
     };
-  }, [snapshot]);
+  }, [snapshot, ctx.desktopConfig?.buildTag]);
 
   const handleToastAction = () => {
     const act = toast?.action;
@@ -145,16 +154,8 @@ export const AppShell: React.FC<AppShellProps> = ({
         />
         <div className="menu-sep" />
         <PopoverMenuItem
-          icon="refresh"
-          label="恢复示例数据"
-          onClick={() => {
-            close();
-            void seedWorkspace();
-          }}
-        />
-        <PopoverMenuItem
           icon="trash"
-          label="清空为空白工作区"
+          label="清空工作区数据"
           danger
           onClick={() => {
             close();
@@ -235,11 +236,26 @@ export const AppShell: React.FC<AppShellProps> = ({
           <button
             type="button"
             className={`rail-btn ${activeRail === 'settings' ? 'on' : ''}`}
-            data-tip="设置"
-            aria-label="设置"
-            onClick={() => navigate('#/settings')}
+            data-tip={badges.hasUpdate ? '发现新版本 · 点击更新' : '设置'}
+            aria-label={badges.hasUpdate ? '设置（发现新版本）' : '设置'}
+            onClick={() => navigate(badges.hasUpdate ? '#/settings/release' : '#/settings')}
           >
             <Icon name="settings" size="lg" />
+            {badges.hasUpdate && (
+              <span
+                className="dot-badge"
+                data-tip="发现新版本 · 点击更新"
+                style={{
+                  top: 3,
+                  right: 3,
+                  width: 9,
+                  minWidth: 9,
+                  height: 9,
+                  padding: 0,
+                  background: 'var(--accent)',
+                }}
+              />
+            )}
           </button>
 
           <button

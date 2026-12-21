@@ -338,6 +338,9 @@ export function rankAllRoutingRules(params: {
   benchmarks: Record<string, ModelBenchmark>;
   prices: Record<string, ModelPrice>;
 }): Record<string, RouteRankingResult> {
+  if (params.models.length === 0) {
+    return {};
+  }
   const out: Record<string, RouteRankingResult> = {};
   for (const [id, rule] of Object.entries(params.routingRules)) {
     out[id] = rankModelsForRule({
@@ -435,6 +438,17 @@ export function refreshBenchmarks(params: {
     benchmarks: updatedBenchmarks,
     prices: params.prices,
   });
+
+  if (params.models.length === 0) {
+    return {
+      updatedBenchmarks,
+      updatedAt,
+      rankings: {},
+      changes: [],
+      changedCount: 0,
+      summary: '当前没有已认证的可用模型，暂无法计算排名',
+    };
+  }
 
   const changes: BenchmarkRefreshChange[] = Object.keys(params.routingRules).map((ruleId) => {
     const prev = before[ruleId];

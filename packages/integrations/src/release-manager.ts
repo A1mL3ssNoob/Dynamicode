@@ -1,7 +1,11 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { createReadStream } from 'node:fs';
+import { createReadStream, createWriteStream } from 'node:fs';
+import { mkdir, rename, rm } from 'node:fs/promises';
+import { basename, join } from 'node:path';
 import { z } from 'zod';
 import type { AppSettings, ReleaseEntry, ReleaseState } from '@dynamic/protocol';
+
+export const DEFAULT_RELEASE_REPO = 'A1mL3ssNoob/Dynamicode';
 
 export interface UpdateGateDecision {
   allowed: boolean;
@@ -10,13 +14,49 @@ export interface UpdateGateDecision {
   reason: string;
 }
 
+export interface ReleaseAssetInfo {
+  name: string;
+  size: number;
+  downloadUrl: string;
+  digest?: string | null;
+}
+
 export interface ReleaseCheckResult {
   online: boolean;
+  repo: string;
   updateAvailable: boolean;
   currentVersion: string;
   availableVersion: string | null;
+  availableTag?: string;
+  availableUrl?: string;
+  availableAssetName?: string;
+  availableAssetSize?: number;
+  availableDownloadUrl?: string;
+  availableSha256?: string;
+  notes: string[];
+  releases: ReleaseEntry[];
   latestEntry?: ReleaseEntry;
+  lastCheckedAt: string;
   error?: string;
+}
+
+export interface DownloadUpdateOptions {
+  downloadUrl?: string;
+  updatesDir: string;
+  tag?: string;
+  assetName?: string;
+  expectedSha256?: string;
+  expectedSize?: number;
+  token?: string;
+  timeoutMs?: number;
+  onProgress?: (progress: number, receivedBytes: number, totalBytes: number | null) => void;
+}
+
+export interface DownloadUpdateResult {
+  downloadedPath: string;
+  sha256: string;
+  bytes: number;
+  verified: boolean;
 }
 
 export interface ApplyUpdateResult {
@@ -43,27 +83,50 @@ export interface ChecksumVerificationResult {
   actual: string;
 }
 
-export type FetchLike = (
-  input: string | URL,
-  init?: RequestInit,
-) => Promise<{
+export interface FetchLikeHeaders {
+  get(name: string): string | null;
+}
+
+export interface FetchLikeResponse {
   ok: boolean;
   status: number;
   statusText: string;
+  headers?: FetchLikeHeaders;
+  body?: ReadableStream<Uint8Array> | null;
   json(): Promise<unknown>;
-}>;
+  text?(): Promise<string>;
+  arrayBuffer?(): Promise<ArrayBuffer>;
+}
+
+export type FetchLike = (
+  input: string | URL,
+  init?: RequestInit,
+) => Promise<FetchLikeResponse>;
 
 export interface ReleaseManagerOptions {
   initialState: ReleaseState;
   repo?: string;
+  currentBuildTag?: string;
   maxKeptVersions?: number;
   fetchImpl?: FetchLike;
   requestTimeoutMs?: number;
+  downloadTimeoutMs?: number;
+  platform?: NodeJS.Platform;
+  arch?: string;
+}
+
+export interface CheckForUpdatesOptions {
+  repo?: string;
+  token?: string;
+  currentBuildTag?: string;
+  platform?: NodeJS.Platform;
+  arch?: string;
 }
 
 const GitHubReleaseAssetSchema = z
   .object({
     name: z.string(),
+    size: z.number().int().nonnegative().optional(),
     browser_download_url: z.string().optional(),
     digest: z.string().nullable().optional(),
   })
@@ -73,6 +136,7 @@ const GitHubReleaseSchema = z
   .object({
     tag_name: z.string().min(1),
     name: z.string().nullable().optional(),
+    html_url: z.string().optional(),
     draft: z.boolean().default(false),
     prerelease: z.boolean().default(false),
     published_at: z.string().nullable().optional(),
@@ -81,8 +145,12 @@ const GitHubReleaseSchema = z
   })
   .passthrough();
 
+type GitHubReleaseRaw = z.infer<typeof GitHubReleaseSchema>;
+type GitHubReleaseAssetRaw = z.infer<typeof GitHubReleaseAssetSchema>;
+
 const DEFAULT_MAX_KEPT = 3;
 const DEFAULT_FETCH_TIMEOUT_MS = 10_000;
+const DEFAULT_DOWNLOAD_TIMEOUT_MS = 300_000;
 
 interface ParsedSemver {
   major: number;
@@ -91,8 +159,12 @@ interface ParsedSemver {
   prerelease: string[];
 }
 
+function isSemverLike(version: string): boolean {
+  return /^v?\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(version.trim());
+}
+
 function parseSemver(version: string): ParsedSemver {
-  const cleaned = version.trim().replace(/^v/i, '');
+  const cleaned = version.trim().replace(/^v/i, '').split('+', 1)[0];
   const [core, pre] = cleaned.split('-', 2);
   const parts = core.split('.').map((p) => Number.parseInt(p, 10));
   return {
@@ -137,6 +209,167 @@ export function compareSemver(a: string, b: string): number {
 }
 
 /**
+ * Determine whether a candidate GitHub Release tag is newer than the currently installed
+ * version and optional build tag (e.g. `v0.1.0-ci.12` > `v0.1.0-ci.11`).
+ */
+export function isReleaseNewer(
+  candidateTag: string,
+  currentVersion: string,
+  currentBuildTag?: string,
+): boolean {
+  const trimmedTag = candidateTag.trim();
+  const normalizedCandidate = trimmedTag.replace(/^v/i, '');
+  const trimmedBuild = currentBuildTag?.trim();
+
+  if (trimmedBuild) {
+    if (
+      trimmedTag === trimmedBuild ||
+      normalizedCandidate === trimmedBuild.replace(/^v/i, '')
+    ) {
+      return false;
+    }
+    if (isSemverLike(trimmedTag) && isSemverLike(trimmedBuild)) {
+      return compareSemver(trimmedTag, trimmedBuild) > 0;
+    }
+    if (isSemverLike(trimmedTag)) {
+      return compareSemver(normalizedCandidate, currentVersion) >= 0;
+    }
+    return true;
+  }
+
+  return compareSemver(normalizedCandidate, currentVersion) > 0;
+}
+
+/**
+ * Sanitize a release tag or filename segment for safe local filesystem storage.
+ */
+export function sanitizeTag(tag: string): string {
+  const cleaned = tag
+    .trim()
+    .replace(/[^a-zA-Z0-9._-]+/g, '_')
+    .replace(/\.{2,}/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return cleaned || 'latest';
+}
+
+function sanitizeAssetFilename(name: string): string {
+  const base = basename(name.trim());
+  const cleaned = base.replace(/[<>:"/\\|?*\x00-\x1f]+/g, '_').replace(/\.{2,}/g, '.');
+  if (!cleaned || cleaned === '.' || cleaned === '..') {
+    return 'update-installer.bin';
+  }
+  return cleaned;
+}
+
+/**
+ * Parse a `SHA256SUMS.txt` file into a map of filename -> lowercase 64-char hex digest.
+ * Supports `<hash>  <path>`, `<hash> *<path>`, and stores both full path and basename keys.
+ */
+export function parseSha256Sums(content: string): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const rawLine of content.replace(/\r\n/g, '\n').split('\n')) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const match = /^([a-fA-F0-9]{64})\s+\*?(.+)$/.exec(line);
+    if (!match) continue;
+    const digest = match[1].toLowerCase();
+    const rawName = match[2].trim().replace(/^\.\//, '');
+    if (!rawName) continue;
+    map.set(rawName, digest);
+    map.set(rawName.toLowerCase(), digest);
+    const base = basename(rawName);
+    map.set(base, digest);
+    map.set(base.toLowerCase(), digest);
+  }
+  return map;
+}
+
+function matchesArchTokens(filenameLower: string, arch: string): number {
+  const normArch = arch.toLowerCase();
+  const isArm64 = normArch === 'arm64' || normArch === 'aarch64';
+  const isX64 = normArch === 'x64' || normArch === 'x86_64' || normArch === 'amd64';
+
+  const hasArm64 = filenameLower.includes('arm64') || filenameLower.includes('aarch64');
+  const hasX64 =
+    filenameLower.includes('x64') ||
+    filenameLower.includes('x86_64') ||
+    filenameLower.includes('amd64');
+  const hasUniversal = filenameLower.includes('universal');
+
+  if (isArm64) {
+    if (hasArm64) return 3;
+    if (hasUniversal) return 2;
+    if (!hasX64) return 1;
+    return 0;
+  }
+  if (isX64) {
+    if (hasX64) return 3;
+    if (hasUniversal) return 2;
+    if (!hasArm64) return 1;
+    return 0;
+  }
+  return 1;
+}
+
+/**
+ * Select the best matching installer asset for the given platform and CPU architecture.
+ *
+ * - `win32`: prefer `*-setup.exe`, fallback `*.msi`
+ * - `darwin`: prefer `*.dmg` (matching `arm64`/`aarch64` vs `x64`/`x86_64`)
+ * - `linux`: prefer `*.AppImage`, fallback `*.deb`
+ */
+export function selectPlatformReleaseAsset(
+  assets: readonly GitHubReleaseAssetRaw[],
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): ReleaseAssetInfo | undefined {
+  const downloadable = assets.filter(
+    (a): a is GitHubReleaseAssetRaw & { browser_download_url: string } =>
+      typeof a.browser_download_url === 'string' && a.browser_download_url.length > 0,
+  );
+
+  const pickBest = (
+    candidates: Array<GitHubReleaseAssetRaw & { browser_download_url: string }>,
+  ): ReleaseAssetInfo | undefined => {
+    if (candidates.length === 0) return undefined;
+    const scored = candidates
+      .map((asset) => ({
+        asset,
+        score: matchesArchTokens(asset.name.toLowerCase(), arch),
+      }))
+      .sort((a, b) => b.score - a.score);
+    const chosen = scored[0].asset;
+    return {
+      name: chosen.name,
+      size: chosen.size ?? 0,
+      downloadUrl: chosen.browser_download_url,
+      digest: chosen.digest,
+    };
+  };
+
+  if (platform === 'win32') {
+    const setupExes = downloadable.filter((a) => a.name.toLowerCase().endsWith('-setup.exe'));
+    if (setupExes.length > 0) return pickBest(setupExes);
+    const msis = downloadable.filter((a) => a.name.toLowerCase().endsWith('.msi'));
+    return pickBest(msis);
+  }
+
+  if (platform === 'darwin') {
+    const dmgs = downloadable.filter((a) => a.name.toLowerCase().endsWith('.dmg'));
+    return pickBest(dmgs);
+  }
+
+  if (platform === 'linux') {
+    const appImages = downloadable.filter((a) => a.name.toLowerCase().endsWith('.appimage'));
+    if (appImages.length > 0) return pickBest(appImages);
+    const debs = downloadable.filter((a) => a.name.toLowerCase().endsWith('.deb'));
+    return pickBest(debs);
+  }
+
+  return undefined;
+}
+
+/**
  * Compute lowercase hex SHA-256 digest of a buffer or UTF-8 string.
  */
 export function computeSha256(input: string | Uint8Array | Buffer): string {
@@ -161,19 +394,29 @@ function normalizeSha256Hex(expectedHex: string): string {
 }
 
 /**
- * Timing-safe SHA-256 checksum verification for in-memory data.
+ * Timing-safe comparison of an already computed SHA-256 hex digest against an expected digest.
  */
-export function verifySha256(
-  input: string | Uint8Array | Buffer,
+export function verifySha256Digest(
+  actualHex: string,
   expectedHex: string,
 ): ChecksumVerificationResult {
-  const actual = computeSha256(input);
+  const actual = normalizeSha256Hex(actualHex);
   const expected = normalizeSha256Hex(expectedHex);
   const actualBuf = Buffer.from(actual, 'utf8');
   const expectedBuf = Buffer.from(expected, 'utf8');
   const valid =
     actualBuf.length === expectedBuf.length && timingSafeEqual(actualBuf, expectedBuf);
   return { valid, expected, actual };
+}
+
+/**
+ * Timing-safe SHA-256 checksum verification for in-memory data.
+ */
+export function verifySha256(
+  input: string | Uint8Array | Buffer,
+  expectedHex: string,
+): ChecksumVerificationResult {
+  return verifySha256Digest(computeSha256(input), expectedHex);
 }
 
 /**
@@ -184,12 +427,7 @@ export async function verifyFileSha256(
   expectedHex: string,
 ): Promise<ChecksumVerificationResult> {
   const actual = await computeFileSha256(filePath);
-  const expected = normalizeSha256Hex(expectedHex);
-  const actualBuf = Buffer.from(actual, 'utf8');
-  const expectedBuf = Buffer.from(expected, 'utf8');
-  const valid =
-    actualBuf.length === expectedBuf.length && timingSafeEqual(actualBuf, expectedBuf);
-  return { valid, expected, actual };
+  return verifySha256Digest(actual, expectedHex);
 }
 
 /**
@@ -267,22 +505,92 @@ function parseReleasePrs(body: string | null | undefined): number[] {
   return Array.from(prs);
 }
 
+function toReleaseEntry(rel: GitHubReleaseRaw): ReleaseEntry {
+  const ver = rel.tag_name.replace(/^v/i, '');
+  const notes = parseReleaseNotes(rel.body);
+  return {
+    ver,
+    date: rel.published_at ? rel.published_at.slice(0, 10) : '刚刚',
+    prs: parseReleasePrs(rel.body),
+    notes: notes.length > 0 ? notes : rel.name ? [rel.name] : [],
+  };
+}
+
+function compareGitHubReleasesDesc(a: GitHubReleaseRaw, b: GitHubReleaseRaw): number {
+  const aSem = isSemverLike(a.tag_name);
+  const bSem = isSemverLike(b.tag_name);
+  if (aSem && bSem) {
+    const cmp = compareSemver(b.tag_name, a.tag_name);
+    if (cmp !== 0) return cmp;
+  }
+  const ta = a.published_at ? Date.parse(a.published_at) : 0;
+  const tb = b.published_at ? Date.parse(b.published_at) : 0;
+  return tb - ta;
+}
+
+async function writeChunkToStream(
+  stream: ReturnType<typeof createWriteStream>,
+  chunk: Uint8Array,
+): Promise<void> {
+  if (stream.write(chunk)) return;
+  await new Promise<void>((resolve, reject) => {
+    const onDrain = () => {
+      stream.off('error', onError);
+      resolve();
+    };
+    const onError = (err: Error) => {
+      stream.off('drain', onDrain);
+      reject(err);
+    };
+    stream.once('drain', onDrain);
+    stream.once('error', onError);
+  });
+}
+
+async function closeWriteStream(stream: ReturnType<typeof createWriteStream>): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    stream.once('error', reject);
+    stream.end(() => {
+      stream.off('error', reject);
+      resolve();
+    });
+  });
+}
+
 /**
  * Self-Update & Rollback Manager (docs/04-dogfooding-and-release.md).
+ *
+ * Performs real GitHub Releases checks, platform installer asset matching,
+ * `SHA256SUMS.txt` checksum retrieval, streaming installer download with SHA-256
+ * verification, idle-session gating, and versioned rollback.
  */
 export class ReleaseManager {
   private state: ReleaseState;
-  private readonly repo?: string;
+  private readonly repo: string;
+  private readonly currentBuildTag?: string;
   private readonly maxKeptVersions: number;
   private readonly fetchImpl?: FetchLike;
   private readonly requestTimeoutMs: number;
+  private readonly downloadTimeoutMs: number;
+  private readonly platform: NodeJS.Platform;
+  private readonly arch: string;
 
   constructor(options: ReleaseManagerOptions) {
     this.state = structuredClone(options.initialState);
-    this.repo = options.repo;
+    this.repo =
+      options.repo ??
+      this.state.repo ??
+      process.env.DYNAMIC_RELEASE_REPO ??
+      DEFAULT_RELEASE_REPO;
+    this.state.repo = this.repo;
+    this.currentBuildTag = options.currentBuildTag ?? process.env.DYNAMIC_BUILD_TAG;
     this.maxKeptVersions = Math.max(1, options.maxKeptVersions ?? DEFAULT_MAX_KEPT);
-    this.fetchImpl = options.fetchImpl ?? (typeof fetch === 'function' ? fetch : undefined);
+    this.fetchImpl =
+      options.fetchImpl ?? (typeof fetch === 'function' ? (fetch as FetchLike) : undefined);
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
+    this.downloadTimeoutMs = options.downloadTimeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS;
+    this.platform = options.platform ?? process.platform;
+    this.arch = options.arch ?? process.arch;
   }
 
   getState(): ReleaseState {
@@ -297,22 +605,86 @@ export class ReleaseManager {
     return canUpdateNow(activeSessionsCount, settings, options);
   }
 
+  private async fetchExpectedSha256(
+    assets: readonly GitHubReleaseAssetRaw[],
+    matchedAsset: ReleaseAssetInfo | undefined,
+    headers: Record<string, string>,
+    signal: AbortSignal,
+  ): Promise<string | undefined> {
+    if (!matchedAsset) return undefined;
+
+    const sumsAsset = assets.find(
+      (a) =>
+        a.name.toLowerCase() === 'sha256sums.txt' &&
+        typeof a.browser_download_url === 'string' &&
+        a.browser_download_url.length > 0,
+    );
+
+    if (sumsAsset?.browser_download_url && this.fetchImpl) {
+      try {
+        const res = await this.fetchImpl(sumsAsset.browser_download_url, {
+          headers: {
+            ...headers,
+            Accept: 'application/octet-stream, text/plain, */*',
+          },
+          signal,
+        });
+        if (res.ok && typeof res.text === 'function') {
+          const text = await res.text();
+          const sums = parseSha256Sums(text);
+          const found =
+            sums.get(matchedAsset.name) ?? sums.get(matchedAsset.name.toLowerCase());
+          if (found) return found;
+        }
+      } catch {
+        // Fall through to asset digest if SHA256SUMS.txt fetch fails.
+      }
+    }
+
+    if (matchedAsset.digest) {
+      const normalized = normalizeSha256Hex(matchedAsset.digest);
+      if (/^[a-f0-9]{64}$/.test(normalized)) {
+        return normalized;
+      }
+    }
+
+    return undefined;
+  }
+
   /**
    * Check GitHub Releases for a newer version matching `settings.release.channel`,
-   * degrading gracefully offline without throwing.
+   * matching the current platform's installer asset and `SHA256SUMS.txt` checksum.
+   * Never fakes "up to date" on network/rate-limit errors.
    */
   async checkForUpdates(
     settings: AppSettings,
-    options?: { repo?: string; token?: string },
+    options?: CheckForUpdatesOptions,
   ): Promise<ReleaseCheckResult> {
     const repo = options?.repo ?? this.repo;
+    const nowIso = new Date().toISOString();
+    const buildTag = options?.currentBuildTag ?? this.currentBuildTag;
+    const platform = options?.platform ?? this.platform;
+    const arch = options?.arch ?? this.arch;
+
+    this.state.repo = repo;
+    this.state.phase = 'checking';
+    this.state.error = null;
+
     if (!repo || !this.fetchImpl) {
+      const error = !repo ? '未配置 GitHub 仓库' : '当前运行环境不支持 fetch';
+      this.state.lastCheckedAt = nowIso;
+      this.state.phase = 'error';
+      this.state.error = error;
       return {
         online: false,
-        updateAvailable: this.state.availableVersion !== null,
+        repo,
+        updateAvailable: false,
         currentVersion: this.state.currentVersion,
         availableVersion: this.state.availableVersion,
-        error: !repo ? '未配置 GitHub 仓库，使用本地发版元数据' : '当前运行环境不支持 fetch',
+        notes: [],
+        releases: structuredClone(this.state.releases),
+        lastCheckedAt: nowIso,
+        error,
       };
     }
 
@@ -322,14 +694,14 @@ export class ReleaseManager {
     try {
       const headers: Record<string, string> = {
         Accept: 'application/vnd.github+json',
-        'User-Agent': 'dynamic-ade-release-manager',
+        'User-Agent': 'Dynamicode-Updater',
       };
       if (options?.token) {
         headers.Authorization = `Bearer ${options.token}`;
       }
 
       const response = await this.fetchImpl(
-        `https://api.github.com/repos/${repo}/releases?per_page=10`,
+        `https://api.github.com/repos/${repo}/releases?per_page=15`,
         {
           headers,
           signal: controller.signal,
@@ -337,12 +709,22 @@ export class ReleaseManager {
       );
 
       if (!response.ok) {
+        const rateHint =
+          response.status === 403 || response.status === 429 ? '（可能触发 GitHub API 速率限制）' : '';
+        const error = `GitHub Releases 请求失败: HTTP ${response.status} ${response.statusText}${rateHint}`;
+        this.state.lastCheckedAt = nowIso;
+        this.state.phase = 'error';
+        this.state.error = error;
         return {
           online: false,
-          updateAvailable: this.state.availableVersion !== null,
+          repo,
+          updateAvailable: false,
           currentVersion: this.state.currentVersion,
           availableVersion: this.state.availableVersion,
-          error: `GitHub Releases 请求失败: HTTP ${response.status} ${response.statusText}`,
+          notes: [],
+          releases: structuredClone(this.state.releases),
+          lastCheckedAt: nowIso,
+          error,
         };
       }
 
@@ -355,48 +737,276 @@ export class ReleaseManager {
         return true;
       });
 
+      this.state.lastCheckedAt = nowIso;
+
       if (eligible.length === 0) {
         this.state.availableVersion = null;
+        this.state.availableTag = undefined;
+        this.state.availableUrl = undefined;
+        this.state.availableAssetName = undefined;
+        this.state.availableAssetSize = undefined;
+        this.state.availableDownloadUrl = undefined;
+        this.state.availableSha256 = undefined;
+        this.state.phase = null;
+        this.state.error = null;
+
         return {
           online: true,
+          repo,
           updateAvailable: false,
           currentVersion: this.state.currentVersion,
           availableVersion: null,
+          notes: [],
+          releases: [],
+          lastCheckedAt: nowIso,
         };
       }
 
-      eligible.sort((a, b) => compareSemver(b.tag_name, a.tag_name));
+      eligible.sort(compareGitHubReleasesDesc);
+      const releases = eligible.map(toReleaseEntry);
+      this.state.releases = releases;
+
       const latest = eligible[0];
-      const latestVer = latest.tag_name.replace(/^v/i, '');
-      const latestEntry: ReleaseEntry = {
-        ver: latestVer,
-        date: latest.published_at ? latest.published_at.slice(0, 10) : '刚刚',
-        prs: parseReleasePrs(latest.body),
-        notes: parseReleaseNotes(latest.body),
-      };
+      const latestEntry = releases[0];
+      const latestVer = latestEntry.ver;
+      const isNewer = isReleaseNewer(latest.tag_name, this.state.currentVersion, buildTag);
 
-      if (!this.state.releases.some((r) => r.ver === latestVer)) {
-        this.state.releases = [latestEntry, ...this.state.releases];
+      const matchedAsset = selectPlatformReleaseAsset(latest.assets ?? [], platform, arch);
+      const expectedSha256 = await this.fetchExpectedSha256(
+        latest.assets ?? [],
+        matchedAsset,
+        headers,
+        controller.signal,
+      );
+
+      if (isNewer) {
+        const sameTagAlreadyDownloaded =
+          this.state.availableTag === latest.tag_name &&
+          Boolean(this.state.downloadedPath);
+
+        this.state.availableVersion = latestVer;
+        this.state.availableTag = latest.tag_name;
+        this.state.availableUrl =
+          latest.html_url ?? `https://github.com/${repo}/releases/tag/${latest.tag_name}`;
+        this.state.availableAssetName = matchedAsset?.name;
+        this.state.availableAssetSize = matchedAsset?.size;
+        this.state.availableDownloadUrl = matchedAsset?.downloadUrl;
+        this.state.availableSha256 = expectedSha256;
+        if (!sameTagAlreadyDownloaded) {
+          this.state.downloadedPath = undefined;
+          this.state.downloadProgress = undefined;
+          this.state.phase = null;
+        } else {
+          this.state.phase = 'ready';
+        }
+      } else {
+        this.state.availableVersion = null;
+        this.state.availableTag = undefined;
+        this.state.availableUrl = undefined;
+        this.state.availableAssetName = undefined;
+        this.state.availableAssetSize = undefined;
+        this.state.availableDownloadUrl = undefined;
+        this.state.availableSha256 = undefined;
+        this.state.downloadedPath = undefined;
+        this.state.downloadProgress = undefined;
+        this.state.phase = null;
       }
-
-      const isNewer = compareSemver(latestVer, this.state.currentVersion) > 0;
-      this.state.availableVersion = isNewer ? latestVer : null;
+      this.state.error = null;
 
       return {
         online: true,
+        repo,
         updateAvailable: isNewer,
         currentVersion: this.state.currentVersion,
-        availableVersion: this.state.availableVersion,
+        availableVersion: isNewer ? latestVer : null,
+        ...(isNewer ? { availableTag: latest.tag_name } : {}),
+        ...(isNewer ? { availableUrl: this.state.availableUrl } : {}),
+        ...(isNewer && matchedAsset
+          ? {
+              availableAssetName: matchedAsset.name,
+              availableAssetSize: matchedAsset.size,
+              availableDownloadUrl: matchedAsset.downloadUrl,
+            }
+          : {}),
+        ...(isNewer && expectedSha256 ? { availableSha256: expectedSha256 } : {}),
+        notes: latestEntry.notes,
+        releases,
         latestEntry,
+        lastCheckedAt: nowIso,
       };
     } catch (err) {
+      const error = `检查更新失败（网络离线或超时）: ${err instanceof Error ? err.message : String(err)}`;
+      this.state.lastCheckedAt = nowIso;
+      this.state.phase = 'error';
+      this.state.error = error;
       return {
         online: false,
-        updateAvailable: this.state.availableVersion !== null,
+        repo,
+        updateAvailable: false,
         currentVersion: this.state.currentVersion,
         availableVersion: this.state.availableVersion,
-        error: `离线或网络异常，已降级为本地版本状态: ${err instanceof Error ? err.message : String(err)}`,
+        notes: [],
+        releases: structuredClone(this.state.releases),
+        lastCheckedAt: nowIso,
+        error,
       };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Stream-download a release installer into `<updatesDir>/<sanitizedTag>/<assetName>`,
+   * report download progress `0..1`, and verify its SHA-256 digest if provided.
+   *
+   * On SHA-256 mismatch, deletes the downloaded file and throws an explicit integrity error.
+   */
+  async downloadUpdate(options: DownloadUpdateOptions): Promise<DownloadUpdateResult> {
+    if (!this.fetchImpl) {
+      throw new Error('当前运行环境不支持 fetch，无法下载更新包');
+    }
+
+    const downloadUrl = options.downloadUrl ?? this.state.availableDownloadUrl;
+    if (!downloadUrl) {
+      throw new Error('缺少更新包下载地址 (downloadUrl)');
+    }
+
+    const rawTag = options.tag ?? this.state.availableTag ?? this.state.availableVersion ?? 'latest';
+    const safeTag = sanitizeTag(rawTag);
+
+    let inferredAssetName = options.assetName ?? this.state.availableAssetName;
+    if (!inferredAssetName) {
+      try {
+        inferredAssetName = basename(new URL(downloadUrl).pathname);
+      } catch {
+        inferredAssetName = 'update-installer.bin';
+      }
+    }
+    const safeAssetName = sanitizeAssetFilename(inferredAssetName);
+    const expectedSha256 = options.expectedSha256 ?? this.state.availableSha256;
+
+    const targetDir = join(options.updatesDir, safeTag);
+    await mkdir(targetDir, { recursive: true });
+    const targetPath = join(targetDir, safeAssetName);
+    const partPath = `${targetPath}.part`;
+
+    this.state.phase = 'downloading';
+    this.state.downloadProgress = 0;
+    this.state.downloadedPath = undefined;
+    this.state.error = null;
+
+    const controller = new AbortController();
+    const timeoutMs = options.timeoutMs ?? this.downloadTimeoutMs;
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+    let writeStream: ReturnType<typeof createWriteStream> | null = null;
+
+    try {
+      const headers: Record<string, string> = {
+        Accept: 'application/octet-stream, */*',
+        'User-Agent': 'Dynamicode-Updater',
+      };
+      if (options.token) {
+        headers.Authorization = `Bearer ${options.token}`;
+      }
+
+      const response = await this.fetchImpl(downloadUrl, {
+        headers,
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        throw new Error(`下载更新包失败: HTTP ${response.status} ${response.statusText}`);
+      }
+
+      const headerLenRaw = response.headers?.get('content-length');
+      const headerLen = headerLenRaw ? Number.parseInt(headerLenRaw, 10) : Number.NaN;
+      const fallbackSize = options.expectedSize ?? this.state.availableAssetSize;
+      const totalBytes =
+        Number.isFinite(headerLen) && headerLen > 0
+          ? headerLen
+          : typeof fallbackSize === 'number' && fallbackSize > 0
+            ? fallbackSize
+            : null;
+
+      writeStream = createWriteStream(partPath);
+      let receivedBytes = 0;
+
+      if (response.body && typeof response.body.getReader === 'function') {
+        const reader = response.body.getReader();
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value || value.byteLength === 0) continue;
+
+            await writeChunkToStream(writeStream, value);
+            receivedBytes += value.byteLength;
+
+            const progress =
+              totalBytes !== null && totalBytes > 0
+                ? Math.min(1, receivedBytes / totalBytes)
+                : 0;
+            this.state.downloadProgress = progress;
+            options.onProgress?.(progress, receivedBytes, totalBytes);
+          }
+        } finally {
+          reader.releaseLock();
+        }
+      } else if (typeof response.arrayBuffer === 'function') {
+        const buf = Buffer.from(await response.arrayBuffer());
+        await writeChunkToStream(writeStream, buf);
+        receivedBytes = buf.byteLength;
+        this.state.downloadProgress = 1;
+        options.onProgress?.(1, receivedBytes, totalBytes ?? receivedBytes);
+      } else {
+        throw new Error('下载响应缺少可读字节流 (body / arrayBuffer)');
+      }
+
+      await closeWriteStream(writeStream);
+      writeStream = null;
+
+      const sha256 = await computeFileSha256(partPath);
+      let verified = false;
+
+      if (expectedSha256) {
+        const check = verifySha256Digest(sha256, expectedSha256);
+        if (!check.valid) {
+          await rm(partPath, { force: true });
+          throw new Error(
+            `更新包 SHA-256 校验失败 (${safeAssetName}): 期望 ${check.expected}，实际 ${check.actual}`,
+          );
+        }
+        verified = true;
+      }
+
+      await rm(targetPath, { force: true });
+      await rename(partPath, targetPath);
+
+      this.state.downloadedPath = targetPath;
+      this.state.downloadProgress = 1;
+      this.state.phase = 'ready';
+      this.state.error = null;
+      options.onProgress?.(1, receivedBytes, totalBytes ?? receivedBytes);
+
+      return {
+        downloadedPath: targetPath,
+        sha256,
+        bytes: receivedBytes,
+        verified,
+      };
+    } catch (err) {
+      if (writeStream) {
+        writeStream.destroy();
+        writeStream = null;
+      }
+      await rm(partPath, { force: true }).catch(() => undefined);
+      const message = err instanceof Error ? err.message : String(err);
+      this.state.phase = 'error';
+      this.state.error = message;
+      this.state.downloadedPath = undefined;
+      this.state.downloadProgress = undefined;
+      throw err instanceof Error ? err : new Error(message);
     } finally {
       clearTimeout(timer);
     }
@@ -429,12 +1039,21 @@ export class ReleaseManager {
     this.state.keptVersions = updatedKept;
     this.state.currentVersion = nextVersion;
     this.state.phase = null;
+    this.state.downloadedPath = undefined;
+    this.state.downloadProgress = undefined;
+    this.state.error = null;
 
     if (
       this.state.availableVersion &&
       compareSemver(nextVersion, this.state.availableVersion) >= 0
     ) {
       this.state.availableVersion = null;
+      this.state.availableTag = undefined;
+      this.state.availableUrl = undefined;
+      this.state.availableAssetName = undefined;
+      this.state.availableAssetSize = undefined;
+      this.state.availableDownloadUrl = undefined;
+      this.state.availableSha256 = undefined;
     }
 
     return {
@@ -493,6 +1112,9 @@ export class ReleaseManager {
     this.state.keptVersions = updatedKept;
     this.state.currentVersion = targetVersion;
     this.state.phase = null;
+    this.state.downloadedPath = undefined;
+    this.state.downloadProgress = undefined;
+    this.state.error = null;
 
     // Determine newest known version so user can see an update is available again later.
     const latestKnown = this.state.releases

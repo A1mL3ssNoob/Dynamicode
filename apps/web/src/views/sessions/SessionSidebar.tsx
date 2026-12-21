@@ -100,7 +100,9 @@ const SessionRow: React.FC<{
         <div className="row">
           <StatusBadge status={statusKind} label={statusLabel} />
           <span className="grow" />
-          <span className="muted ellipsis sess-model">{getModelName(session.model)}</span>
+          <span className="muted ellipsis sess-model">
+            {session.model ? getModelName(session.model) : '未配置模型'}
+          </span>
         </div>
       </div>
 

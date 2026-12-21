@@ -1,6 +1,5 @@
 import {
-  createEmptySeedState,
-  createPrototypeSeedState,
+  createInitialWorkspaceState,
   type ApprovalLevel,
   type AskCard,
   type BotConfig,
@@ -101,8 +100,8 @@ export interface KernelHostOptions {
   ) => void;
 }
 
-function buildSeedState(mode: SeedMode): WorkspaceSnapshot {
-  return mode === 'empty' ? createEmptySeedState() : createPrototypeSeedState();
+function buildSeedState(): WorkspaceSnapshot {
+  return createInitialWorkspaceState();
 }
 
 const DEFAULT_SYSTEM_ACTOR: EventActor = {
@@ -168,17 +167,16 @@ export class KernelHost {
     this.kernelContextImpl = this.createKernelContext();
   }
 
-  private getInitialSeedMode(): SeedMode {
+  private ensureInitialSeedMeta(): SeedMode {
     const stored = this.eventStore.getMeta(INITIAL_SEED_MODE_META_KEY);
-    if (stored === 'prototype' || stored === 'empty') {
-      return stored;
+    if (stored !== 'empty') {
+      this.eventStore.setMeta(INITIAL_SEED_MODE_META_KEY, 'empty');
     }
-    this.eventStore.setMeta(INITIAL_SEED_MODE_META_KEY, this.config.seedMode);
-    return this.config.seedMode;
+    return 'empty';
   }
 
   private bootstrapState(): WorkspaceSnapshot {
-    const seedMode = this.getInitialSeedMode();
+    this.ensureInitialSeedMeta();
     const cached = this.eventStore.loadSnapshot();
 
     if (cached) {
@@ -191,7 +189,7 @@ export class KernelHost {
       return caughtUp;
     }
 
-    const base = buildSeedState(seedMode);
+    const base = buildSeedState();
     const allEvents = this.eventStore.listAll();
     const rebuilt = rebuildProjection(base, allEvents);
     this.eventStore.saveSnapshot(rebuilt.lastEventSeq, rebuilt);
@@ -207,12 +205,12 @@ export class KernelHost {
 
   /**
    * Drops the cached projection snapshot and deterministically rebuilds the
-   * entire `WorkspaceSnapshot` from the initial seed and append-only `events` ledger.
+   * entire `WorkspaceSnapshot` from the initial clean state and append-only `events` ledger.
    */
   rebuildFromEventLog(): WorkspaceSnapshot {
     this.eventStore.deleteSnapshot();
-    const seedMode = this.getInitialSeedMode();
-    const base = buildSeedState(seedMode);
+    this.ensureInitialSeedMeta();
+    const base = buildSeedState();
     const allEvents = this.eventStore.listAll();
     const rebuilt = rebuildProjection(base, allEvents);
     this.state = rebuilt;
@@ -325,21 +323,25 @@ export class KernelHost {
   }
 
   /**
-   * Resets the workspace state to either the rich `'prototype'` seed or an
-   * `'empty'` workspace via a canonical `workspace.reset` event, preserving the
-   * append-only audit trail and notifying UI subscribers to refresh.
+   * Resets the workspace state to a clean empty workspace (`mode: 'empty'`) via
+   * a canonical `workspace.reset` event, preserving the append-only audit trail
+   * and notifying UI subscribers to refresh.
    */
   async resetWorkspace(
-    mode: SeedMode,
-    actor: EventActor = DEFAULT_SYSTEM_ACTOR,
+    actorOrMode?: EventActor | SeedMode,
+    maybeActor?: EventActor,
   ): Promise<CanonicalEvent> {
+    const actor: EventActor =
+      actorOrMode && typeof actorOrMode === 'object'
+        ? actorOrMode
+        : (maybeActor ?? DEFAULT_SYSTEM_ACTOR);
     const event = await this.commitEvent(
       {
         type: 'workspace.reset',
         actor,
         entityType: 'workspace',
         entityId: 'workspace',
-        payload: { mode },
+        payload: { mode: 'empty' },
       },
       { dispatch: false },
     );

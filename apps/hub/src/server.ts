@@ -5,7 +5,9 @@ import { fileURLToPath } from 'node:url';
 import { WebSocketServer, type WebSocket } from 'ws';
 import {
   createIntegrationsGateway,
+  DEFAULT_RELEASE_REPO,
   type DefaultIntegrationsGateway,
+  type FetchLike,
 } from '@dynamic/integrations';
 import {
   EventStore,
@@ -16,11 +18,16 @@ import {
 } from '@dynamic/kernel';
 import {
   detectAllClis,
+  detectCliAccounts,
+  fetchLiveModelsForProviders,
   ModelGatewayRegistry,
   type CliDetectionResult,
+  type ModelCliProvider,
 } from '@dynamic/model-gateway';
 import {
   WsClientMessageSchema,
+  type CliAccountStatus,
+  type EventActor,
   type WsServerMessage,
 } from '@dynamic/protocol';
 import {
@@ -28,7 +35,7 @@ import {
   type RouterBotV1Engine,
   type ScheduleExecutor,
 } from '@dynamic/router-bot-v1';
-import { CommandHandler } from './command-handler.js';
+import { CommandHandler, type LiveCatalogSyncSummary } from './command-handler.js';
 import { WorkerHub, type ConnectedWorkerInfo } from './worker-hub.js';
 
 export const HUB_VERSION = '0.1.0';
@@ -82,10 +89,18 @@ export interface HubServerOptions {
   scheduleTickIntervalMs?: number;
   /** Optional custom schedule executor */
   scheduleExecutor?: ScheduleExecutor;
-  /** Whether to auto-dispatch `cli.turn` jobs from RouterBot on chat messages (defaults to `false` unless explicitly enabled or sandbox/worker is ready) */
+  /** Background GitHub Releases check interval in ms (defaults to 30 min; `0` disables) */
+  releaseCheckIntervalMs?: number;
+  /** Whether to auto-dispatch `cli.turn` jobs from RouterBot on chat messages (defaults to `true`) */
   autoDispatchJobs?: boolean;
   /** Optional pre-detected CLI list override (speeds up unit tests) */
   detectedClisOverride?: CliDetectionResult[];
+  /** Optional pre-detected CLI auth accounts override (for unit tests) */
+  detectedCliAccountsOverride?: CliAccountStatus[];
+  /** Optional injectable `fetch` for live OpenRouter / SWE-bench requests */
+  fetchImpl?: typeof fetch;
+  /** Disable automatic background live catalog fetch on startup / register (for offline unit tests) */
+  disableLiveCatalogFetch?: boolean;
 }
 
 export interface HubServerInstance {
@@ -103,16 +118,19 @@ export interface HubServerInstance {
   readonly wsUrl: string;
   readonly workerWsUrl: string;
   getDetectedClis(forceRefresh?: boolean): Promise<CliDetectionResult[]>;
+  syncLiveCatalog(forceRefresh?: boolean): Promise<LiveCatalogSyncSummary>;
   getConnectedWorkers(): ConnectedWorkerInfo[];
   broadcastToWeb(message: WsServerMessage): void;
   close(): Promise<void>;
 }
 
-function isSandboxEnabled(settings: unknown): boolean {
-  if (!settings || typeof settings !== 'object') return false;
-  const sb = (settings as { sandbox?: { enabled?: unknown } }).sandbox;
-  return sb?.enabled === true;
-}
+const CATALOG_ACTOR: EventActor = {
+  kind: 'system',
+  id: 'hub-catalog',
+  name: 'Dynamicode Catalog',
+};
+
+const AI_MODEL_PROVIDERS = new Set<string>(['claude', 'codex', 'gemini']);
 
 const ALLOWED_CORS_ORIGIN_PATTERNS: RegExp[] = [
   /^https?:\/\/tauri\.localhost$/i,
@@ -278,7 +296,6 @@ export async function createHubServer(
   const gatewayRegistry =
     options.gatewayRegistry ??
     new ModelGatewayRegistry({
-      sandboxMode: isSandboxEnabled(initialSnapshot.settings),
       prices: initialSnapshot.modelPrices,
     });
 
@@ -286,6 +303,16 @@ export async function createHubServer(
     settings: initialSnapshot.settings,
     integrations: initialSnapshot.integrations,
     releaseState: initialSnapshot.release,
+    releaseManager: {
+      repo:
+        env.DYNAMIC_RELEASE_REPO ||
+        initialSnapshot.release.repo ||
+        DEFAULT_RELEASE_REPO,
+      currentBuildTag: env.DYNAMIC_BUILD_TAG,
+      ...(options.fetchImpl
+        ? { fetchImpl: options.fetchImpl as unknown as FetchLike }
+        : {}),
+    },
   });
   kernel.setIntegrationsGateway(integrationsGateway);
 
@@ -301,6 +328,84 @@ export async function createHubServer(
         } catch {
           // ignore broken socket
         }
+      }
+    }
+  };
+
+  let closed = false;
+  let catalogSyncInFlight: Promise<LiveCatalogSyncSummary> | null = null;
+
+  const syncLiveCatalog = async (forceRefresh = false): Promise<LiveCatalogSyncSummary> => {
+    if (catalogSyncInFlight && !forceRefresh) {
+      return catalogSyncInFlight;
+    }
+
+    const run = (async (): Promise<LiveCatalogSyncSummary> => {
+      if (closed) {
+        return {
+          cliAccounts: [],
+          authenticatedProviders: [],
+          modelsCount: 0,
+          warnings: [],
+        };
+      }
+
+      let cliAccounts: CliAccountStatus[];
+      const workerAccounts = workerHub.collectConnectedCliAccounts();
+
+      if (!forceRefresh && workerAccounts.length > 0) {
+        cliAccounts = workerAccounts;
+      } else if (options.detectedCliAccountsOverride) {
+        cliAccounts = structuredClone(options.detectedCliAccountsOverride);
+      } else {
+        cliAccounts = await detectCliAccounts();
+      }
+
+      const authenticatedProviders = Array.from(
+        new Set(
+          cliAccounts
+            .filter((a) => a.authenticated === true && AI_MODEL_PROVIDERS.has(a.provider))
+            .map((a) => a.provider as ModelCliProvider),
+        ),
+      );
+
+      const catalog = await fetchLiveModelsForProviders(authenticatedProviders, {
+        fetchImpl: options.fetchImpl,
+      });
+
+      if (!closed) {
+        await kernel.commitEvent(
+          {
+            type: 'catalog.synced',
+            actor: CATALOG_ACTOR,
+            entityType: 'catalog',
+            entityId: 'catalog',
+            payload: {
+              vendors: catalog.vendors,
+              models: catalog.models,
+              modelPrices: catalog.modelPrices,
+              cliAccounts,
+              fetchedAt: catalog.fetchedAt,
+            },
+          },
+          { dispatch: false },
+        );
+      }
+
+      return {
+        cliAccounts,
+        authenticatedProviders,
+        modelsCount: catalog.models.length,
+        warnings: catalog.warnings,
+      };
+    })();
+
+    catalogSyncInFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (catalogSyncInFlight === run) {
+        catalogSyncInFlight = null;
       }
     }
   };
@@ -326,6 +431,14 @@ export async function createHubServer(
         exitCode: ev.exitCode,
       });
     },
+    onWorkerRegistered: async () => {
+      if (options.disableLiveCatalogFetch === true) return;
+      try {
+        await syncLiveCatalog(false);
+      } catch {
+        // Keep worker registration resilient if catalog network fetch fails
+      }
+    },
   });
 
   kernel.setJobDispatcher((deviceId, job) => workerHub.dispatchJob(deviceId, job));
@@ -346,6 +459,8 @@ export async function createHubServer(
     integrationsGateway,
     routerBot,
     autoDispatchJobs: options.autoDispatchJobs ?? true,
+    fetchImpl: options.fetchImpl,
+    syncLiveCatalog,
   });
 
   // Subscribe Kernel EventBus -> Web `/ws` realtime broadcast
@@ -472,37 +587,21 @@ export async function createHubServer(
       return;
     }
 
-    if (pathname === '/api/workspace/seed' && method === 'POST') {
-      await kernel.resetWorkspace('prototype');
-      await workerHub.reannounceConnectedWorkers();
-      const snapshot = kernel.getSnapshot();
-      const headSeq = kernel.eventStore.getHeadSeq();
-      gatewayRegistry.setSandboxMode(isSandboxEnabled(snapshot.settings));
-      integrationsGateway.updateSettings(snapshot.settings);
-      broadcastToWeb({ type: 'ws:snapshot', snapshot });
-      sendJson(req, res, 200, { ok: true, mode: 'prototype', snapshot, headSeq });
-      return;
-    }
-
     if (pathname === '/api/workspace/reset' && method === 'POST') {
-      let mode: 'prototype' | 'empty' = 'empty';
-      try {
-        const body = await readJsonBody(req);
-        if (body.mode === 'prototype' || body.mode === 'empty') {
-          mode = body.mode;
-        }
-      } catch {
-        // default to empty
-      }
-
-      await kernel.resetWorkspace(mode);
+      await kernel.resetWorkspace();
       await workerHub.reannounceConnectedWorkers();
+      if (options.disableLiveCatalogFetch !== true) {
+        try {
+          await syncLiveCatalog(false);
+        } catch {
+          // Keep workspace reset resilient if offline
+        }
+      }
       const snapshot = kernel.getSnapshot();
       const headSeq = kernel.eventStore.getHeadSeq();
-      gatewayRegistry.setSandboxMode(isSandboxEnabled(snapshot.settings));
       integrationsGateway.updateSettings(snapshot.settings);
       broadcastToWeb({ type: 'ws:snapshot', snapshot });
-      sendJson(req, res, 200, { ok: true, mode, snapshot, headSeq });
+      sendJson(req, res, 200, { ok: true, mode: snapshot.mode, snapshot, headSeq });
       return;
     }
 
@@ -753,7 +852,56 @@ export async function createHubServer(
     scheduleTimer.unref?.();
   }
 
-  let closed = false;
+  // Background GitHub Releases auto-check (lights up subtle rail update dot over /ws)
+  const releaseIntervalMs = options.releaseCheckIntervalMs ?? 30 * 60 * 1000;
+  let releaseStartupTimer: ReturnType<typeof setTimeout> | null = null;
+  let releaseIntervalTimer: ReturnType<typeof setInterval> | null = null;
+  let releaseCheckRunning = false;
+
+  const runBackgroundReleaseCheck = async (): Promise<void> => {
+    if (closed || releaseCheckRunning) return;
+    const snap = kernel.getSnapshot();
+    if (!snap.settings.release.auto) return;
+    if (
+      snap.release.phase === 'downloading' ||
+      snap.release.phase === 'installing' ||
+      snap.release.phase === 'ready'
+    ) {
+      return;
+    }
+    releaseCheckRunning = true;
+    try {
+      await commandHandler.execute({
+        type: 'release.check',
+        payload: {},
+      });
+    } catch {
+      // Non-fatal background check failure
+    } finally {
+      releaseCheckRunning = false;
+    }
+  };
+
+  if (releaseIntervalMs > 0 && options.disableLiveCatalogFetch !== true) {
+    releaseStartupTimer = setTimeout(() => {
+      releaseStartupTimer = null;
+      void runBackgroundReleaseCheck();
+    }, 8_000);
+    releaseStartupTimer.unref?.();
+
+    releaseIntervalTimer = setInterval(() => {
+      void runBackgroundReleaseCheck();
+    }, releaseIntervalMs);
+    releaseIntervalTimer.unref?.();
+  }
+
+  // Initial live CLI account & model catalog sync on Hub startup (non-blocking)
+  if (options.disableLiveCatalogFetch !== true) {
+    void syncLiveCatalog(false).catch(() => {
+      // Non-fatal on startup; user can trigger rescan in Settings -> Account / Devices
+    });
+  }
+
   const close = async (): Promise<void> => {
     if (closed) return;
     closed = true;
@@ -761,6 +909,14 @@ export async function createHubServer(
     if (scheduleTimer) {
       clearInterval(scheduleTimer);
       scheduleTimer = null;
+    }
+    if (releaseStartupTimer) {
+      clearTimeout(releaseStartupTimer);
+      releaseStartupTimer = null;
+    }
+    if (releaseIntervalTimer) {
+      clearInterval(releaseIntervalTimer);
+      releaseIntervalTimer = null;
     }
 
     unsubEvent();
@@ -834,6 +990,7 @@ export async function createHubServer(
     wsUrl: `${baseWsUrl}/ws`,
     workerWsUrl: `${baseWsUrl}/ws/worker`,
     getDetectedClis,
+    syncLiveCatalog,
     getConnectedWorkers: () => workerHub.listConnectedWorkers(),
     broadcastToWeb,
     close,

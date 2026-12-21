@@ -59,6 +59,7 @@ pub struct RuntimeConfig {
     pub home_dir: String,
     pub channel: String,
     pub version: String,
+    pub build_tag: Option<String>,
     pub mode: String,
     pub allow_remote: bool,
     pub remote_hub_url: String,
@@ -87,6 +88,15 @@ pub struct DaemonState {
 
 fn env_var(key: &str) -> Option<String> {
     std::env::var(key).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+fn resolve_build_tag() -> Option<String> {
+    env_var("DYNAMIC_BUILD_TAG").or_else(|| {
+        option_env!("DYNAMIC_BUILD_TAG")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    })
 }
 
 fn resolve_user_home() -> PathBuf {
@@ -169,6 +179,7 @@ fn build_runtime_config(inner: &DaemonInner) -> RuntimeConfig {
         home_dir: inner.home_dir.to_string_lossy().to_string(),
         channel: inner.channel.clone(),
         version: env!("CARGO_PKG_VERSION").into(),
+        build_tag: resolve_build_tag(),
         mode: cfg.mode.clone(),
         allow_remote: cfg.allow_remote,
         remote_hub_url: cfg.remote_hub_url.clone(),
@@ -462,6 +473,118 @@ async fn restart_daemon(app: tauri::AppHandle) -> Result<RuntimeConfig, String> 
     .map_err(|e| format!("Failed to restart daemon: {e}"))?
 }
 
+#[cfg(target_os = "windows")]
+fn launch_platform_installer(path: &Path, lower_name: &str, silent: bool) -> Result<(), String> {
+    let mut cmd = if lower_name.ends_with(".msi") {
+        let mut c = std::process::Command::new("msiexec");
+        c.arg("/i").arg(path);
+        if silent {
+            c.arg("/passive");
+        }
+        c
+    } else if lower_name.ends_with(".exe") {
+        let mut c = std::process::Command::new(path);
+        if silent {
+            c.arg("/S");
+        }
+        c
+    } else {
+        return Err(format!("Unsupported Windows installer: {lower_name}"));
+    };
+    cmd.spawn()
+        .map_err(|e| format!("Failed to launch Windows installer: {e}"))?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn launch_platform_installer(path: &Path, lower_name: &str, _silent: bool) -> Result<(), String> {
+    if !lower_name.ends_with(".dmg") {
+        return Err(format!("Unsupported macOS installer: {lower_name}"));
+    }
+    std::process::Command::new("open")
+        .arg(path)
+        .spawn()
+        .map_err(|e| format!("Failed to open macOS disk image: {e}"))?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn launch_platform_installer(path: &Path, lower_name: &str, _silent: bool) -> Result<(), String> {
+    if lower_name.ends_with(".appimage") {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::metadata(path) {
+            let mut perms = meta.permissions();
+            perms.set_mode(perms.mode() | 0o755);
+            let _ = fs::set_permissions(path, perms);
+        }
+        std::process::Command::new(path)
+            .spawn()
+            .map_err(|e| format!("Failed to launch AppImage: {e}"))?;
+        Ok(())
+    } else if lower_name.ends_with(".deb") {
+        std::process::Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map_err(|e| format!("Failed to open .deb package: {e}"))?;
+        Ok(())
+    } else {
+        Err(format!("Unsupported Linux installer: {lower_name}"))
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+fn launch_platform_installer(_path: &Path, _lower_name: &str, _silent: bool) -> Result<(), String> {
+    Err("Self-update installer launch is only supported on desktop platforms".into())
+}
+
+#[tauri::command]
+fn apply_downloaded_update(
+    app: tauri::AppHandle,
+    installer_path: String,
+    silent: Option<bool>,
+) -> Result<String, String> {
+    let trimmed = installer_path.trim();
+    if trimmed.is_empty() {
+        return Err("installerPath is required".into());
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_file() {
+        return Err(format!("Installer file not found: {trimmed}"));
+    }
+
+    let lower = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let allowed = lower.ends_with(".exe")
+        || lower.ends_with(".msi")
+        || lower.ends_with(".dmg")
+        || lower.ends_with(".appimage")
+        || lower.ends_with(".deb");
+    if !allowed {
+        return Err(
+            "Unsupported installer format (expected .exe, .msi, .dmg, .AppImage, or .deb)".into(),
+        );
+    }
+
+    stop_daemon(&app);
+    std::thread::sleep(Duration::from_millis(250));
+
+    launch_platform_installer(&path, &lower, silent.unwrap_or(false))?;
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        let app_handle = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(600));
+            app_handle.exit(0);
+        });
+    }
+
+    Ok(format!("Launched installer: {}", path.display()))
+}
+
 fn focus_main(app: &tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
@@ -507,7 +630,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_runtime_config,
             set_desktop_mode,
-            restart_daemon
+            restart_daemon,
+            apply_downloaded_update
         ])
         .setup(move |app| {
             #[cfg(desktop)]

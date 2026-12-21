@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
-  createPrototypeSeedState,
+  createEmptySeedState,
   type CanonicalEvent,
   type CliProviderAdapter,
   type CliStreamChunk,
@@ -32,6 +32,751 @@ import {
   selectWorkerDevice,
 } from '../src/index.js';
 
+/**
+ * Clean inline real-model fixture built purely on top of `createEmptySeedState()`.
+ * Uses real model catalogs (Anthropic Claude, OpenAI GPT/o3, Google Gemini) and real `cliAccounts`.
+ */
+function createRealWorkspaceFixture(): WorkspaceSnapshot {
+  const snap = createEmptySeedState();
+  const checkedAt = '2026-12-21T10:00:00.000Z';
+
+  snap.mode = 'live';
+  snap.vendors = [
+    { id: 'anthropic', name: 'Anthropic' },
+    { id: 'openai', name: 'OpenAI' },
+    { id: 'google', name: 'Google' },
+  ];
+  snap.models = [
+    {
+      id: 'anthropic/claude-opus-4.6',
+      vendor: 'anthropic',
+      name: 'Claude Opus 4.6',
+      note: 'Anthropic 旗舰编码',
+      cliModelId: 'claude-opus-4-6',
+      contextWindow: 200000,
+      source: 'openrouter',
+    },
+    {
+      id: 'anthropic/claude-sonnet-4.6',
+      vendor: 'anthropic',
+      name: 'Claude Sonnet 4.6',
+      note: 'Anthropic 均衡编码',
+      cliModelId: 'claude-sonnet-4-6',
+      contextWindow: 200000,
+      source: 'openrouter',
+    },
+    {
+      id: 'openai/o3',
+      vendor: 'openai',
+      name: 'OpenAI o3',
+      note: 'OpenAI 深度推理与排查',
+      cliModelId: 'o3',
+      contextWindow: 200000,
+      source: 'openrouter',
+    },
+    {
+      id: 'openai/gpt-4.1',
+      vendor: 'openai',
+      name: 'GPT-4.1',
+      note: 'OpenAI 通用编程',
+      cliModelId: 'gpt-4.1',
+      contextWindow: 1000000,
+      source: 'openrouter',
+    },
+    {
+      id: 'google/gemini-2.5-pro',
+      vendor: 'google',
+      name: 'Gemini 2.5 Pro',
+      note: 'Google 长上下文',
+      cliModelId: 'gemini-2.5-pro',
+      contextWindow: 1000000,
+      source: 'openrouter',
+    },
+    {
+      id: 'google/gemini-2.5-flash',
+      vendor: 'google',
+      name: 'Gemini 2.5 Flash',
+      note: 'Google 高性价比长上下文',
+      cliModelId: 'gemini-2.5-flash',
+      contextWindow: 1000000,
+      source: 'openrouter',
+    },
+  ];
+  snap.modelPrices = {
+    'anthropic/claude-opus-4.6': {
+      modelId: 'anthropic/claude-opus-4.6',
+      inputPerM: 5,
+      cacheReadPerM: 0.5,
+      outputPerM: 25,
+    },
+    'anthropic/claude-sonnet-4.6': {
+      modelId: 'anthropic/claude-sonnet-4.6',
+      inputPerM: 3,
+      cacheReadPerM: 0.3,
+      outputPerM: 15,
+    },
+    'openai/o3': {
+      modelId: 'openai/o3',
+      inputPerM: 2,
+      cacheReadPerM: 0.5,
+      outputPerM: 8,
+    },
+    'openai/gpt-4.1': {
+      modelId: 'openai/gpt-4.1',
+      inputPerM: 2,
+      cacheReadPerM: 0.5,
+      outputPerM: 8,
+    },
+    'google/gemini-2.5-pro': {
+      modelId: 'google/gemini-2.5-pro',
+      inputPerM: 1.25,
+      cacheReadPerM: 0.31,
+      outputPerM: 10,
+    },
+    'google/gemini-2.5-flash': {
+      modelId: 'google/gemini-2.5-flash',
+      inputPerM: 0.3,
+      cacheReadPerM: 0.075,
+      outputPerM: 2.5,
+    },
+  };
+
+  snap.benchmarks = {
+    swe: {
+      id: 'swe',
+      name: 'SWE-bench Verified',
+      what: '真实仓库修 issue',
+      src: 'SWE-bench Official',
+      sourceUrl: 'https://www.swebench.com/',
+      fetchedAt: checkedAt,
+      verified: true,
+      unit: '%',
+      scores: {
+        'anthropic/claude-opus-4.6': 79.2,
+        'anthropic/claude-sonnet-4.6': 74.5,
+        'openai/o3': 71.7,
+        'openai/gpt-4.1': 69.1,
+        'google/gemini-2.5-pro': 63.8,
+        'google/gemini-2.5-flash': 54.0,
+      },
+    },
+    tb: {
+      id: 'tb',
+      name: 'Terminal-Bench 2.0',
+      what: '终端多步工程任务',
+      src: 'SWE-bench Official',
+      sourceUrl: 'https://www.swebench.com/',
+      fetchedAt: checkedAt,
+      verified: true,
+      unit: '%',
+      scores: {
+        'openai/o3': 64.1,
+        'anthropic/claude-opus-4.6': 61.3,
+        'anthropic/claude-sonnet-4.6': 55.0,
+        'openai/gpt-4.1': 53.2,
+        'google/gemini-2.5-pro': 47.6,
+        'google/gemini-2.5-flash': 40.0,
+      },
+    },
+    lcb: {
+      id: 'lcb',
+      name: 'LiveCodeBench',
+      what: '新编程题评测',
+      src: 'SWE-bench Official',
+      sourceUrl: 'https://www.swebench.com/',
+      fetchedAt: checkedAt,
+      verified: true,
+      unit: '%',
+      scores: {
+        'anthropic/claude-opus-4.6': 85.2,
+        'openai/o3': 84.7,
+        'anthropic/claude-sonnet-4.6': 74.0,
+        'openai/gpt-4.1': 72.1,
+        'google/gemini-2.5-pro': 79.1,
+        'google/gemini-2.5-flash': 68.0,
+      },
+    },
+    webdev: {
+      id: 'webdev',
+      name: 'WebDev Arena',
+      what: '前端网页盲评',
+      src: 'LMArena',
+      fetchedAt: checkedAt,
+      verified: true,
+      unit: 'Elo',
+      scores: {
+        'anthropic/claude-opus-4.6': 1512,
+        'anthropic/claude-sonnet-4.6': 1465,
+        'openai/gpt-4.1': 1448,
+        'openai/o3': 1420,
+        'google/gemini-2.5-pro': 1468,
+        'google/gemini-2.5-flash': 1390,
+      },
+    },
+    screenspot: {
+      id: 'screenspot',
+      name: 'ScreenSpot-Pro',
+      what: '界面视觉定位',
+      src: 'Official',
+      fetchedAt: checkedAt,
+      verified: true,
+      unit: '%',
+      scores: {
+        'openai/o3': 71.3,
+        'anthropic/claude-opus-4.6': 66.8,
+        'anthropic/claude-sonnet-4.6': 58.1,
+        'openai/gpt-4.1': 55.0,
+        'google/gemini-2.5-pro': 49.5,
+        'google/gemini-2.5-flash': 41.0,
+      },
+    },
+    mmmu: {
+      id: 'mmmu',
+      name: 'MMMU',
+      what: '图文多模态推理',
+      src: 'Official',
+      fetchedAt: checkedAt,
+      verified: true,
+      unit: '%',
+      scores: {
+        'openai/o3': 84.6,
+        'anthropic/claude-opus-4.6': 81.2,
+        'anthropic/claude-sonnet-4.6': 76.4,
+        'openai/gpt-4.1': 75.0,
+        'google/gemini-2.5-pro': 78.9,
+        'google/gemini-2.5-flash': 71.2,
+      },
+    },
+    browse: {
+      id: 'browse',
+      name: 'BrowseComp',
+      what: '深度事实检索',
+      src: 'Official',
+      fetchedAt: checkedAt,
+      verified: true,
+      unit: '%',
+      scores: {
+        'openai/o3': 71.4,
+        'anthropic/claude-opus-4.6': 57.8,
+        'google/gemini-2.5-pro': 66.5,
+        'google/gemini-2.5-flash': 62.0,
+        'anthropic/claude-sonnet-4.6': 44.6,
+        'openai/gpt-4.1': 52.0,
+      },
+    },
+    mrcr: {
+      id: 'mrcr',
+      name: 'MRCR',
+      what: '超长上下文召回',
+      src: 'Official',
+      fetchedAt: checkedAt,
+      verified: true,
+      unit: '%',
+      scores: {
+        'google/gemini-2.5-pro': 83.5,
+        'google/gemini-2.5-flash': 78.2,
+        'openai/o3': 76.2,
+        'anthropic/claude-opus-4.6': 71.0,
+        'anthropic/claude-sonnet-4.6': 60.8,
+        'openai/gpt-4.1': 74.0,
+      },
+    },
+    simpleqa: {
+      id: 'simpleqa',
+      name: 'SimpleQA',
+      what: '短事实准确性',
+      src: 'Official',
+      fetchedAt: checkedAt,
+      verified: true,
+      unit: '%',
+      scores: {
+        'openai/o3': 62.1,
+        'google/gemini-2.5-pro': 59.4,
+        'google/gemini-2.5-flash': 54.0,
+        'anthropic/claude-opus-4.6': 49.0,
+        'openai/gpt-4.1': 48.0,
+        'anthropic/claude-sonnet-4.6': 38.2,
+      },
+    },
+  };
+
+  snap.routingRules.backend.weights = { swe: 50, lcb: 30, tb: 20 };
+  snap.routingRules.front.weights = { webdev: 60, screenspot: 20, swe: 20 };
+  snap.routingRules.debug.weights = { tb: 60, swe: 40 };
+  snap.routingRules.vision.weights = { mmmu: 50, screenspot: 50 };
+  snap.routingRules.research.weights = { browse: 40, mrcr: 35, simpleqa: 25 };
+
+  snap.settings.mainModel = 'anthropic/claude-opus-4.6';
+  snap.settings.review.model = 'openai/o3';
+  snap.settings.defaultDevice = 'win-desk';
+  snap.settings.xcodeDevice = 'mac-mini';
+  snap.settings.androidDevice = 'win-desk';
+  snap.settings.accounts = {
+    claude: true,
+    chatgpt: true,
+    gemini: true,
+    github: true,
+  };
+
+  snap.cliAccounts = [
+    {
+      provider: 'claude',
+      cliName: 'claude',
+      installed: true,
+      authenticated: true,
+      accountLabel: 'dev@example.com',
+      planTier: 'max_5x',
+      checkedAt,
+    },
+    {
+      provider: 'codex',
+      cliName: 'codex',
+      installed: true,
+      authenticated: true,
+      accountLabel: 'dev@example.com',
+      checkedAt,
+    },
+    {
+      provider: 'gemini',
+      cliName: 'gemini',
+      installed: true,
+      authenticated: true,
+      accountLabel: 'dev@example.com',
+      checkedAt,
+    },
+  ];
+
+  snap.devices = [
+    {
+      id: 'mac-mini',
+      name: 'mac-mini',
+      role: 'Hub',
+      icon: 'server',
+      os: 'macos',
+      osVersion: 'macOS 15.2',
+      arch: 'arm64',
+      status: 'online',
+      tailscaleIp: '100.64.0.12',
+      latency: '2 ms',
+      cpu: 32,
+      mem: [11.2, 16],
+      disk: [212, 512],
+      capabilities: ['Xcode 16', 'iOS 模拟器', 'Docker', 'Node 22'],
+      tools: ['xcode', 'ios-sim', 'docker', 'node', 'gh', 'git'],
+      cliProviders: ['claude', 'codex'],
+      cliAccounts: [
+        {
+          provider: 'claude',
+          cliName: 'claude',
+          installed: true,
+          authenticated: true,
+          checkedAt,
+        },
+        {
+          provider: 'codex',
+          cliName: 'codex',
+          installed: true,
+          authenticated: true,
+          checkedAt,
+        },
+      ],
+      repos: ['you/shop-app', 'you/shop-admin', 'you/dynamic'],
+      uptime: '18 天',
+    },
+    {
+      id: 'win-desk',
+      name: 'win-desk',
+      role: 'Worker',
+      icon: 'monitor',
+      os: 'windows',
+      osVersion: 'Windows 11',
+      arch: 'x64',
+      status: 'online',
+      tailscaleIp: '100.64.0.21',
+      latency: '8 ms',
+      cpu: 57,
+      mem: [21.4, 32],
+      disk: [604, 1024],
+      capabilities: ['Android Studio', 'adb', 'Docker', 'Node 22', 'Playwright'],
+      tools: ['android-studio', 'adb', 'docker', 'node', 'gh', 'git', 'playwright'],
+      cliProviders: ['gemini', 'codex', 'claude'],
+      cliAccounts: [
+        {
+          provider: 'claude',
+          cliName: 'claude',
+          installed: true,
+          authenticated: true,
+          checkedAt,
+        },
+        {
+          provider: 'codex',
+          cliName: 'codex',
+          installed: true,
+          authenticated: true,
+          checkedAt,
+        },
+        {
+          provider: 'gemini',
+          cliName: 'gemini',
+          installed: true,
+          authenticated: true,
+          checkedAt,
+        },
+      ],
+      repos: ['you/shop-app', 'you/shop-admin', 'you/dynamic'],
+      uptime: '3 天',
+    },
+    {
+      id: 'win-book',
+      name: 'win-book',
+      role: 'Worker',
+      icon: 'laptop',
+      os: 'windows',
+      osVersion: 'Windows 11',
+      arch: 'x64',
+      status: 'sleep',
+      tailscaleIp: '100.64.0.27',
+      latency: '—',
+      cpu: 0,
+      mem: [0, 16],
+      disk: [188, 512],
+      capabilities: ['Node 22'],
+      tools: ['node', 'gh', 'git'],
+      cliProviders: ['claude'],
+      repos: ['you/shop-app'],
+      uptime: '休眠',
+    },
+    {
+      id: 'linux-server',
+      name: 'linux-server',
+      role: 'Worker',
+      icon: 'server',
+      os: 'linux',
+      osVersion: 'Ubuntu 24.04',
+      arch: 'x64',
+      status: 'offline',
+      tailscaleIp: '100.64.0.40',
+      latency: '—',
+      cpu: 0,
+      mem: [0, 64],
+      disk: [0, 2048],
+      capabilities: ['Docker', 'GPU · RTX 4090', 'Ollama'],
+      tools: ['docker', 'ollama', 'git'],
+      cliProviders: ['acp'],
+      repos: ['you/infra'],
+      uptime: '离线',
+    },
+  ];
+
+  snap.projects = [
+    {
+      id: 'shop',
+      name: '移动商城 App',
+      repo: 'you/shop-app',
+      ds: 'ds-shop',
+      frame: 'phone',
+      features: [
+        { id: 'auth', name: '登录注册' },
+        { id: 'order', name: '订单' },
+      ],
+    },
+    {
+      id: 'admin',
+      name: '运营后台',
+      repo: 'you/shop-admin',
+      ds: null,
+      frame: 'web',
+      features: [{ id: 'board', name: '数据看板' }],
+    },
+    {
+      id: 'ade',
+      name: 'Dynamicode',
+      repo: 'you/dynamic',
+      ds: null,
+      frame: 'web',
+      features: [],
+    },
+    {
+      id: 'infra',
+      name: '基础设施',
+      repo: 'you/infra',
+      ds: null,
+      frame: 'web',
+      features: [],
+    },
+    {
+      id: 'research',
+      name: '行业调研',
+      repo: null,
+      ds: null,
+      frame: 'web',
+      features: [],
+    },
+  ];
+
+  snap.channels.push(
+    {
+      id: 'backend',
+      name: '后端频道',
+      kind: 'ch',
+      project: 'shop',
+      time: '10:00',
+      preview: '订单接口分页',
+      unread: 0,
+    },
+    {
+      id: 'ade',
+      name: 'Dynamicode 频道',
+      kind: 'ch',
+      project: 'ade',
+      time: '09:50',
+      preview: '设计规范',
+      unread: 0,
+    },
+  );
+
+  snap.bots.backend = {
+    id: 'backend',
+    name: '后端 Bot',
+    color: 'purple',
+    workStyle: { report: 'result', tone: 'brief', model: 'anthropic/claude-opus-4.6' },
+    context: {
+      alwaysIncludeRules: true,
+      alwaysIncludePrefsAndDecisions: true,
+      fetchProjectMemoryOnDemand: true,
+      isolateOtherProjects: true,
+    },
+    presets: ['dev'],
+    rules: ['接口改动先确认调用方', '分页一律用 cursor'],
+    memories: [
+      { id: 'mem-backend-1', kind: 'proj', text: '订单列表每页最多 100 条', meta: '你 · 今天' },
+    ],
+  };
+  snap.bots.ade = {
+    id: 'ade',
+    name: 'Dynamicode Bot',
+    color: 'blue',
+    workStyle: { report: 'key', tone: 'detail', model: 'anthropic/claude-opus-4.6' },
+    context: {
+      alwaysIncludeRules: true,
+      alwaysIncludePrefsAndDecisions: true,
+      fetchProjectMemoryOnDemand: true,
+      isolateOtherProjects: true,
+    },
+    presets: ['dev'],
+    rules: ['按钮圆角统一 8'],
+    memories: [
+      { id: 'mem-ade-1', kind: 'pref', text: '按钮圆角统一 8，开关除外', meta: '你 · 昨天' },
+    ],
+  };
+
+  snap.threads = [
+    {
+      id: 'T-139',
+      title: '重构登录页',
+      channel: 'main',
+      project: 'shop',
+      status: 'wait',
+      model: 'anthropic/claude-opus-4.6',
+      device: 'mac-mini',
+      progress: 0.9,
+      tokens: '18.4K',
+      cache: '91%',
+      started: '10:02',
+      branch: 'agent/t-139-login',
+      pr: 128,
+      sessions: ['S-201'],
+    },
+    {
+      id: 'T-140',
+      title: '订单接口分页',
+      channel: 'backend',
+      project: 'shop',
+      status: 'run',
+      model: 'google/gemini-2.5-pro',
+      device: 'win-desk',
+      progress: 0.62,
+      tokens: '41.0K',
+      cache: '72%',
+      started: '09:31',
+      branch: 'agent/t-140-paging',
+      pr: 129,
+      sessions: ['S-196', 'S-198'],
+    },
+    {
+      id: 'T-136',
+      title: 'CI 缓存清理脚本',
+      channel: 'main',
+      project: 'infra',
+      status: 'done',
+      model: 'anthropic/claude-sonnet-4.6',
+      device: 'win-desk',
+      progress: 1,
+      tokens: '6.3K',
+      cache: '80%',
+      started: '昨天',
+      sessions: [],
+    },
+  ];
+
+  snap.dispatchBriefs['T-140'] = {
+    taskId: 'T-140',
+    quote: '订单列表接口加分页，默认每页 20 条，前端列表也一起改。',
+    reason: '后端先改接口，前端再接入',
+    summary: ['目标：订单列表接口 cursor 分页'],
+  };
+
+  snap.sessions = [
+    {
+      id: 'S-201',
+      thread: 'T-139',
+      title: 'S-201 重构登录页',
+      model: 'anthropic/claude-opus-4.6',
+      device: 'mac-mini',
+      status: 'wait',
+      time: '10:21',
+      state: '等你批准合并',
+      cliProvider: 'claude',
+      sandbox: 'workspace-write',
+    },
+    {
+      id: 'S-196',
+      thread: 'T-140',
+      title: 'S-196 订单分页后端',
+      model: 'anthropic/claude-opus-4.6',
+      device: 'win-desk',
+      status: 'done',
+      time: '10:05',
+      state: '已交接给 S-198',
+      cliProvider: 'claude',
+      sandbox: 'workspace-write',
+    },
+    {
+      id: 'S-198',
+      thread: 'T-140',
+      title: 'S-198 订单列表前端',
+      model: 'google/gemini-2.5-pro',
+      device: 'win-desk',
+      status: 'run',
+      time: '10:24',
+      state: '改前端列表',
+      cliProvider: 'gemini',
+      sandbox: 'workspace-write',
+    },
+  ];
+
+  snap.transcripts['S-196'] = [
+    {
+      id: 'tr-196-1',
+      k: 'user',
+      via: true,
+      text: '订单列表接口加分页，默认每页 20 条，前端列表也一起改。',
+    },
+    {
+      id: 'tr-196-2',
+      k: 'tool',
+      verb: 'Edit',
+      arg: 'apps/api/src/order/order.service.ts',
+      meta: '+38 -6',
+    },
+    {
+      id: 'tr-196-3',
+      k: 'assistant',
+      text: '后端已改为 cursor 分页，上限 100，24 项接口测试通过。',
+    },
+  ];
+
+  snap.ciRuns['128'] = {
+    pr: 128,
+    provider: 'GitHub Actions',
+    runs: [
+      {
+        n: 1,
+        time: '10:21',
+        result: 'ok',
+        dur: '1m 12s',
+        checks: [
+          { name: 'typecheck', status: 'ok', dur: '18s' },
+          { name: 'test', status: 'ok', dur: '54s' },
+        ],
+      },
+    ],
+  };
+  snap.reviews['128'] = {
+    pr: 128,
+    title: '重构登录页',
+    thread: 'T-139',
+    project: 'shop',
+    repo: 'you/shop-app',
+    branch: 'agent/t-139-login',
+    author: 'Bot',
+    model: 'openai/o3',
+    time: '10:16',
+    dur: '9s',
+    tokens: '4.2K',
+    files: [{ path: 'src/auth/Login.tsx', add: 42, del: 18 }],
+    add: 42,
+    del: 18,
+    state: 'done',
+    verdict: 'ok',
+    risk: 'low',
+    round: 1,
+    summary: '可以合并',
+    findings: [],
+  };
+
+  snap.ciRuns['129'] = {
+    pr: 129,
+    provider: 'GitHub Actions',
+    runs: [
+      {
+        n: 1,
+        time: '10:02',
+        result: 'fail',
+        dur: '44s',
+        checks: [{ name: 'test', status: 'fail', dur: '44s' }],
+      },
+    ],
+  };
+  snap.reviews['129'] = {
+    pr: 129,
+    title: '订单分页后端',
+    thread: 'T-140',
+    project: 'shop',
+    repo: 'you/shop-app',
+    branch: 'agent/t-140-paging',
+    author: 'Bot',
+    model: 'openai/o3',
+    time: '10:01',
+    dur: '11s',
+    tokens: '5.1K',
+    files: [{ path: 'src/order/query.ts', add: 20, del: 4 }],
+    add: 20,
+    del: 4,
+    state: 'done',
+    verdict: 'block',
+    risk: 'high',
+    round: 1,
+    summary: '游标未校验',
+    findings: [
+      {
+        id: 'rc-129-1',
+        sev: 'P0',
+        file: 'src/order/query.ts',
+        line: 14,
+        title: 'SQL 注入风险',
+        body: '直接拼接游标',
+        code: [{ line: '14', sign: '+', code: 'query(`SELECT * FROM orders WHERE id < ${cursor}`)' }],
+        fix: '改用参数化查询',
+        state: 'open',
+      },
+    ],
+  };
+
+  snap.counters = { nextThread: 143, nextSession: 205, nextIssue: 19 };
+  return snap;
+}
+
 function createMockKernelContext(initialSnapshot: WorkspaceSnapshot): {
   ctx: KernelContext;
   emittedEvents: CanonicalEvent[];
@@ -40,7 +785,7 @@ function createMockKernelContext(initialSnapshot: WorkspaceSnapshot): {
   savedHandoffs: HandoffPacket[];
   setJobResult: (result: WorkerJobResult) => void;
 } {
-  let snapshot = structuredClone(initialSnapshot);
+  const snapshot = structuredClone(initialSnapshot);
   let seq = snapshot.lastEventSeq;
   const emittedEvents: CanonicalEvent[] = [];
   const uiEmissions: UiEmission[] = [];
@@ -129,7 +874,7 @@ function createMockKernelContext(initialSnapshot: WorkspaceSnapshot): {
 }
 
 describe('1. Intent Router (docs/00 §2.1)', () => {
-  const snapshot = createPrototypeSeedState();
+  const snapshot = createRealWorkspaceFixture();
 
   it('classifies small talk and answers directly without opening a thread', () => {
     const res = classifyIntent('今天天气怎么样？', 'main', snapshot);
@@ -184,7 +929,6 @@ describe('1. Intent Router (docs/00 §2.1)', () => {
       expect(demand.projectBadge).toContain('运营后台');
       expect(demand.workCategory).toBe('front');
 
-      // Verify determinism against @dynamic/model-gateway rankModelsForRule
       const expectedRanking = rankModelsForRule({
         rule: snapshot.routingRules.front,
         models: snapshot.models,
@@ -218,15 +962,13 @@ describe('1. Intent Router (docs/00 §2.1)', () => {
 
 describe('2. Context & Handoff Manager (docs/00 §2.3 & docs/03 §3.2)', () => {
   it('strictly isolates channel/project context and never leaks other projects memories or secrets', () => {
-    const snapshot = createPrototypeSeedState();
-    // Inject a sensitive secret and private memory into another project's channel (`ade`)
+    const snapshot = createRealWorkspaceFixture();
     snapshot.bots.ade.memories.push({
       id: 'mem-ade-secret',
       kind: 'proj',
-      text: 'ADE 内部部署密钥 sk-supersecret1234567890abcdef 不能泄露',
+      text: 'Dynamicode 内部部署密钥 sk-supersecret1234567890abcdef 不能泄露',
       meta: 'test',
     });
-    // Also inject an inline secret into current channel to confirm redaction
     snapshot.bots.backend.memories.push({
       id: 'mem-be-token',
       kind: 'proj',
@@ -246,46 +988,43 @@ describe('2. Context & Handoff Manager (docs/00 §2.3 & docs/03 §3.2)', () => {
     expect(ctx.excludedProjectIds).toContain('admin');
     expect(ctx.excludedChannelIds).toContain('ade');
 
-    // Must include own project's rule & memory (with secret redacted)
     expect(ctx.rules).toContain('分页一律用 cursor');
     expect(ctx.systemPrompt).toContain('订单列表每页最多 100 条');
     expect(ctx.systemPrompt).toContain('[REDACTED_SECRET]');
     expect(ctx.systemPrompt).not.toContain('ghp_1234567890abcdef1234');
 
-    // Must NEVER leak other projects' memories, rules, threads, or secrets
-    expect(ctx.systemPrompt).not.toContain('ADE 内部部署密钥');
+    expect(ctx.systemPrompt).not.toContain('Dynamicode 内部部署密钥');
     expect(ctx.systemPrompt).not.toContain('sk-supersecret1234567890abcdef');
     expect(ctx.systemPrompt).not.toContain('按钮圆角统一 8');
-    expect(ctx.systemPrompt).not.toContain('报告存在 reports/ 下');
-    expect(ctx.relatedThreadIds).not.toContain('T-136'); // infra project thread
+    expect(ctx.relatedThreadIds).not.toContain('T-136');
   });
 
   it('builds a Zod-validated HandoffPacket with switch cost and transcript item on stage switch', () => {
-    const snapshot = createPrototypeSeedState();
+    const snapshot = createRealWorkspaceFixture();
     const res = createStageHandoff({
       snapshot,
       threadId: 'T-140',
       fromSessionId: 'S-196',
-      fromModelId: 'opus',
-      toModelId: 'gemini',
+      fromModelId: 'anthropic/claude-opus-4.6',
+      toModelId: 'google/gemini-2.5-pro',
       currentPhase: '后端 cursor 分页完成，转入前端列表接入',
       nextObjective: '将 OrderList 改为 cursor 无限滚动加载，遵守每页最多 100 条',
     });
 
     expect(res.packet.taskId).toBe('T-140');
-    expect(res.packet.fromModel).toBe('opus');
-    expect(res.packet.toModel).toBe('gemini');
+    expect(res.packet.fromModel).toBe('anthropic/claude-opus-4.6');
+    expect(res.packet.toModel).toBe('google/gemini-2.5-pro');
     expect(res.packet.artifacts.length).toBeGreaterThan(0);
     expect(res.packet.recentVerbatimTurns?.length).toBeGreaterThan(0);
     expect(res.preparedContext.injectedTokens).toBeLessThanOrEqual(3500);
     expect(res.switchCost.totalSwitchCostUsd).toBeGreaterThanOrEqual(0);
     expect(res.transcriptItem.k).toBe('handoff');
-    expect(res.transcriptItem.toModel).toBe('gemini');
+    expect(res.transcriptItem.toModel).toBe('google/gemini-2.5-pro');
   });
 });
 
-describe('3. Planner & Node Scheduler', () => {
-  const snapshot = createPrototypeSeedState();
+describe('3. Planner & Node Scheduler (Honest Empty / Authenticated-CLI Routing)', () => {
+  const snapshot = createRealWorkspaceFixture();
 
   it('routes Xcode/iOS tasks to online macOS node, default tasks to win-desk, and skips offline/sleep nodes', () => {
     const iosPick = selectWorkerDevice(snapshot, {
@@ -306,7 +1045,6 @@ describe('3. Planner & Node Scheduler', () => {
     expect(defaultPick.online).toBe(true);
     expect(defaultPick.deviceId).toBe('win-desk');
 
-    // Even a Linux/GPU prompt must skip offline `linux-server` and pick an online node
     const gpuPick = selectWorkerDevice(snapshot, {
       prompt: '跑一下 Docker 容器里的 Ollama 推理脚本',
     });
@@ -327,12 +1065,164 @@ describe('3. Planner & Node Scheduler', () => {
     expect(rewritten.rule.strategy).toBe('balanced');
     expect(rewritten.rule.tolerancePct).toBe(15);
     expect(rewritten.rule.weights.tb).toBeGreaterThan(20);
-    expect(rewritten.ranking.selectedModelId).toBeTruthy();
+    expect(rewritten.ranking?.selectedModelId).toBeTruthy();
+  });
+
+  it('handles 0 models (clean empty state) and 0 benchmarks honestly without crashing', async () => {
+    // 1. Clean empty workspace: 0 models, 0 benchmarks
+    const emptySnap = createEmptySeedState();
+    const emptyPick = selectModelForTask({ snapshot: emptySnap, ruleId: 'backend' });
+    expect(emptyPick.modelId).toBe('');
+    expect(emptyPick.modelName).toBe('');
+    expect(emptyPick.ranking).toBeNull();
+    expect(emptyPick.reason).toBe('尚未登录任何原生 CLI，请先前往「设置 → 账号与原生 CLI」登录');
+
+    const emptyIntent = classifyIntent('帮我写一个订单导出接口', 'main', emptySnap);
+    expect(emptyIntent.kind).toBe('new_demand');
+    if (emptyIntent.kind === 'new_demand') {
+      expect(emptyIntent.modelId).toBe('');
+      expect(emptyIntent.ranking).toBeNull();
+      expect(emptyIntent.modelRationale).toContain('尚未登录任何原生 CLI');
+    }
+
+    const emptyRewrite = rewriteRoutingRuleFromGuide({
+      snapshot: emptySnap,
+      ruleId: 'backend',
+      instruction: '更看重终端能力',
+    });
+    expect(emptyRewrite.ranking).toBeNull();
+    expect(Object.values(emptyRewrite.rule.weights).reduce((a, b) => a + b, 0)).toBe(100);
+
+    // Engine replies honestly in chat instead of spawning a broken thread when 0 models exist
+    const engine = createRouterBotV1Engine();
+    const emptyMock = createMockKernelContext(emptySnap);
+    await engine.onEvent(
+      {
+        id: 'evt-empty-1',
+        seq: 1,
+        ts: '2026-12-21T16:30:00.000Z',
+        type: 'chat.message.created',
+        actor: { kind: 'user', id: 'u1', name: '你' },
+        entityType: 'chat',
+        entityId: 'main',
+        payload: { channelId: 'main', k: 'user', text: '帮我写一个订单导出接口' },
+      },
+      emptyMock.ctx,
+    );
+    expect(emptyMock.emittedEvents.some((e) => e.type === 'thread.created')).toBe(false);
+    expect(emptyMock.dispatchedJobs.length).toBe(0);
+    const botMsg = emptyMock.emittedEvents.find((e) => e.type === 'chat.message.created');
+    expect(String(botMsg?.payload.text)).toContain('尚未登录任何原生 CLI');
+
+    // 2. Authenticated models present, 0 benchmarks fetched yet
+    const noBenchSnap = createRealWorkspaceFixture();
+    noBenchSnap.benchmarks = {};
+    noBenchSnap.settings.mainModel = 'anthropic/claude-sonnet-4.6';
+
+    const noBenchPick = selectModelForTask({ snapshot: noBenchSnap, ruleId: 'debug' });
+    expect(noBenchPick.modelId).toBe('anthropic/claude-sonnet-4.6');
+    expect(noBenchPick.ranking).toBeNull();
+    expect(noBenchPick.reason).toBe('尚未拉取评测数据，先使用已登录 CLI 的可用模型');
+    expect(noBenchPick.rationale).toBe('尚未拉取评测数据，先使用已登录 CLI 的可用模型');
+
+    // When mainModel is empty, falls back to first authenticated model
+    noBenchSnap.settings.mainModel = '';
+    const firstAvailPick = selectModelForTask({ snapshot: noBenchSnap, ruleId: 'backend' });
+    expect(firstAvailPick.modelId).toBe('anthropic/claude-opus-4.6');
+    expect(firstAvailPick.rationale).toBe('尚未拉取评测数据，先使用已登录 CLI 的可用模型');
+  });
+
+  it('filters auto-routing strictly to cliAccounts with authenticated === true (excluding installed-but-unauthenticated CLIs)', () => {
+    const snap = createRealWorkspaceFixture();
+    const checkedAt = '2026-12-21T16:25:00.000Z';
+
+    // Online device has BOTH claude and codex installed, but ONLY claude is authenticated!
+    snap.devices = [
+      {
+        ...snap.devices[1],
+        id: 'win-auth-check',
+        name: 'win-auth-check',
+        status: 'online',
+        cliProviders: ['claude', 'codex'],
+        cliAccounts: [
+          {
+            provider: 'claude',
+            cliName: 'claude',
+            installed: true,
+            authenticated: true,
+            accountLabel: 'dev@example.com',
+            checkedAt,
+          },
+          {
+            provider: 'codex',
+            cliName: 'codex',
+            installed: true,
+            authenticated: false,
+            checkedAt,
+            error: 'not logged in',
+          },
+          {
+            provider: 'github',
+            cliName: 'gh',
+            installed: true,
+            authenticated: true,
+            accountLabel: 'dev',
+            checkedAt,
+          },
+        ],
+      },
+    ];
+    snap.cliAccounts = snap.devices[0].cliAccounts;
+
+    // Globally `vision` ranks `openai/o3` #1 (100.0),
+    // but codex has `authenticated: false` -> MUST pick authenticated Claude model!
+    const visionPick = selectModelForTask({ snapshot: snap, ruleId: 'vision' });
+    expect(visionPick.cliProvider).toBe('claude');
+    expect(visionPick.modelId).toBe('anthropic/claude-opus-4.6');
+    expect(visionPick.filteredByInstalledClis).toBe(true);
+    expect(visionPick.installedCliProviders).toEqual(['claude']);
+    expect(visionPick.rationale).toContain('claude');
+
+    const intent = classifyIntent('帮我看一下这张设计稿截图里的布局问题', 'main', snap);
+    expect(intent.kind).toBe('new_demand');
+    if (intent.kind === 'new_demand') {
+      expect(intent.workCategory).toBe('vision');
+      expect(intent.modelId).toBe('anthropic/claude-opus-4.6');
+    }
+
+    // If ALL model CLIs on online devices have authenticated === false -> honest empty pick!
+    snap.devices[0].cliAccounts = [
+      {
+        provider: 'claude',
+        cliName: 'claude',
+        installed: true,
+        authenticated: false,
+        checkedAt,
+      },
+      {
+        provider: 'codex',
+        cliName: 'codex',
+        installed: true,
+        authenticated: false,
+        checkedAt,
+      },
+    ];
+    const unauthPick = selectModelForTask({ snapshot: snap, ruleId: 'vision' });
+    expect(unauthPick.modelId).toBe('');
+    expect(unauthPick.reason).toBe('尚未登录任何原生 CLI，请先前往「设置 → 账号与原生 CLI」登录');
+
+    // Legacy device without cliAccounts and empty cliProviders falls back cleanly to global ranking (#1 = openai/o3)
+    snap.devices[0].cliAccounts = undefined;
+    snap.devices[0].cliProviders = [];
+    snap.cliAccounts = [];
+    const fallbackPick = selectModelForTask({ snapshot: snap, ruleId: 'vision' });
+    expect(fallbackPick.filteredByInstalledClis).toBe(false);
+    expect(fallbackPick.modelId).toBe('openai/o3');
   });
 });
 
 describe('4. Policy & Approval Gate', () => {
-  const snapshot = createPrototypeSeedState();
+  const snapshot = createRealWorkspaceFixture();
 
   it('intercepts L2 actions and human-only actions into attention-first AskCards', () => {
     const gate = new PolicyGate(snapshot.settings);
@@ -376,13 +1266,11 @@ describe('4. Policy & Approval Gate', () => {
   it('enforces CI + Review dual merge gate before enabling merge approval', () => {
     const gate = new PolicyGate(snapshot.settings);
 
-    // PR #128 in seed has passing CI + approved Review -> canMerge = true
     const green = gate.checkMergeGate(snapshot.ciRuns['128'], snapshot.reviews['128']);
     expect(green.canMerge).toBe(true);
     expect(green.buttonLabel).toBe('批准合并');
     expect(green.actions[0].disabled).toBe(false);
 
-    // PR #129 in seed has failing CI + blocking P0 review -> canMerge = false
     const blocked = gate.checkMergeGate(snapshot.ciRuns['129'], snapshot.reviews['129']);
     expect(blocked.canMerge).toBe(false);
     expect(blocked.buttonLabel).toBe('等 CI 和审查');
@@ -421,20 +1309,17 @@ describe('5. Output Projection & Noise Filter (docs/00 §1.1 & docs/03 §4.2)', 
       time: '10:30',
     });
 
-    // Developer transcript retains full raw detail
     expect(projected.transcriptItems.some((it) => it.k === 'think')).toBe(true);
     expect(projected.transcriptItems.some((it) => it.k === 'tool')).toBe(true);
     expect(projected.transcriptItems.some((it) => it.k === 'diff')).toBe(true);
     expect(projected.transcriptItems.some((it) => it.k === 'cmd')).toBe(true);
 
-    // Thread timeline gets clean coalesced plain-language milestones
     expect(projected.timelineItems.length).toBe(3);
     expect(projected.timelineItems[0].title).toContain('已检索');
     expect(projected.timelineItems[0].tools).toBe(2);
     expect(projected.timelineItems[1].title).toContain('apps/api/order.service.ts');
     expect(projected.timelineItems[2].title).toContain('测试已通过');
 
-    // Main Bot chat gets ONLY 1 clean summary message — ZERO raw tool stdout, thinking, or diff noise!
     expect(projected.chatMessages.length).toBe(1);
     const chatMsg = projected.chatMessages[0];
     expect(chatMsg.k).toBe('bot');
@@ -479,7 +1364,7 @@ describe('6. Independent Diff-Only Review Agent (docs/00 §2.4)', () => {
 
   it('generates structured P0-P3 findings in isolated diff-only context and respects blocking threshold', async () => {
     const agent = new DiffReviewAgent();
-    const baseSettings = createPrototypeSeedState().settings.review;
+    const baseSettings = createRealWorkspaceFixture().settings.review;
 
     const dangerousRes = await agent.reviewDiff({
       pr: 201,
@@ -506,7 +1391,6 @@ describe('6. Independent Diff-Only Review Agent (docs/00 §2.4)', () => {
       expect(f.fix.length).toBeGreaterThan(4);
     }
 
-    // With threshold P1, a diff with only P2/P3 findings is APPROVED
     const approvedUnderP1 = await agent.reviewDiff({
       pr: 202,
       title: 'Minor button logging',
@@ -520,7 +1404,6 @@ describe('6. Independent Diff-Only Review Agent (docs/00 §2.4)', () => {
     expect(approvedUnderP1.verdict).toBe('approve');
     expect(approvedUnderP1.risk).toBe('low');
 
-    // Tightening threshold to P2 causes the exact same diff to BLOCK
     const blockedUnderP2 = await agent.reviewDiff({
       pr: 202,
       title: 'Minor button logging',
@@ -566,7 +1449,7 @@ describe('6. Independent Diff-Only Review Agent (docs/00 §2.4)', () => {
 
     const registry = new ModelGatewayRegistry({ drivers: { codex: mockDriver } });
     const agent = new DiffReviewAgent({ gatewayRegistry: registry });
-    const baseSettings = createPrototypeSeedState().settings.review;
+    const baseSettings = createRealWorkspaceFixture().settings.review;
 
     const cliRes = await agent.reviewDiff({
       pr: 203,
@@ -576,7 +1459,7 @@ describe('6. Independent Diff-Only Review Agent (docs/00 §2.4)', () => {
       repo: 'you/shop-app',
       branch: 'agent/t-139-cli',
       diff: sampleMinorDiff,
-      reviewSettings: { ...baseSettings, model: 'codex', block: 'P1' },
+      reviewSettings: { ...baseSettings, model: 'openai/o3', block: 'P1' },
       useModelDriver: true,
     });
 
@@ -584,7 +1467,6 @@ describe('6. Independent Diff-Only Review Agent (docs/00 §2.4)', () => {
     expect(cliRes.verdict).toBe('block');
     expect(cliRes.findings[0].sev).toBe('P1');
 
-    // Huge diff gets truncated strictly within 12K budget
     const hugeLines = Array.from({ length: 4000 }, (_, i) => `+const x${i} = "payload_${i}_abcdef";`).join('\n');
     const hugeDiff = `diff --git a/big.ts b/big.ts\n--- a/big.ts\n+++ b/big.ts\n@@ -1,1 +1,4000 @@\n${hugeLines}`;
     const budgetRes = await agent.reviewDiff({
@@ -642,7 +1524,7 @@ describe('7. Schedule Runner (Natural-Language Parser & Stop-When-Achieved)', ()
         every: '30m',
         time: '30m',
         channel: 'main',
-        model: 'opus',
+        model: 'anthropic/claude-opus-4.6',
         device: 'mac-mini',
         notify: 'found',
         until: 'goal',
@@ -656,7 +1538,7 @@ describe('7. Schedule Runner (Natural-Language Parser & Stop-When-Achieved)', ()
         freq: 'daily',
         time: '09:00',
         channel: 'main',
-        model: 'codex',
+        model: 'openai/o3',
         device: 'win-desk',
         notify: 'fail',
         until: 'never',
@@ -692,7 +1574,6 @@ describe('7. Schedule Runner (Natural-Language Parser & Stop-When-Achieved)', ()
     expect(ciRes1.shouldNotify).toBe(true);
     expect(ciRes1.shouldOpenThread).toBe(true);
 
-    // 35 minutes later: appstore interval is due again and achieves goal -> stops automatically!
     const t2 = new Date('2026-12-21T09:40:00');
     const tick2 = await runner.evaluateTick(schedules, t2, () => ({
       status: 'ok',
@@ -718,7 +1599,7 @@ describe('8. RouterBotV1Engine End-to-End Orchestration', () => {
     expect(engine.version).toBe('1.0.0');
 
     // A) Small talk
-    const mock1 = createMockKernelContext(createPrototypeSeedState());
+    const mock1 = createMockKernelContext(createRealWorkspaceFixture());
     await engine.onEvent(
       {
         id: 'evt-in-1',
@@ -738,7 +1619,7 @@ describe('8. RouterBotV1Engine End-to-End Orchestration', () => {
     expect(mock1.dispatchedJobs.length).toBe(0);
 
     // B) New demand
-    const mock2 = createMockKernelContext(createPrototypeSeedState());
+    const mock2 = createMockKernelContext(createRealWorkspaceFixture());
     await engine.onEvent(
       {
         id: 'evt-in-2',
@@ -767,7 +1648,6 @@ describe('8. RouterBotV1Engine End-to-End Orchestration', () => {
     ).toBe(true);
     expect(mock2.dispatchedJobs.length).toBe(1);
 
-    // Raw tool outputs landed in transcript, NOT in chat
     const transcriptEvents = mock2.emittedEvents.filter(
       (e) => e.type === 'transcript.entry.appended',
     );
@@ -782,7 +1662,7 @@ describe('8. RouterBotV1Engine End-to-End Orchestration', () => {
     expect(chatTexts).toContain('已完成接口改造并通过 12 项测试');
 
     // C) Schedule tick opens thread and disables achieved goal schedule
-    const mock3 = createMockKernelContext(createPrototypeSeedState());
+    const mock3 = createMockKernelContext(createRealWorkspaceFixture());
     const snap3 = mock3.ctx.contextStore.getSnapshot();
     snap3.schedules = [
       {
@@ -793,7 +1673,7 @@ describe('8. RouterBotV1Engine End-to-End Orchestration', () => {
         every: '15m',
         time: '15m',
         channel: 'main',
-        model: 'opus',
+        model: 'anthropic/claude-opus-4.6',
         device: 'mac-mini',
         notify: 'found',
         until: 'goal',
@@ -825,66 +1705,11 @@ describe('8. RouterBotV1Engine End-to-End Orchestration', () => {
     ).toBe(true);
   });
 
-  it('filters auto-routing candidates by online Worker installed CLIs and falls back cleanly', () => {
-    const claudeOnlySnap = createPrototypeSeedState();
-    // Simulate a Windows workstation where ONLY claude CLI is installed on online workers
-    claudeOnlySnap.devices = [
-      {
-        ...claudeOnlySnap.devices[1],
-        id: 'win-only-claude',
-        name: 'win-only-claude',
-        status: 'online',
-        cliProviders: ['claude'],
-      },
-      {
-        ...claudeOnlySnap.devices[0],
-        status: 'offline',
-        cliProviders: ['claude', 'codex'],
-      },
-    ];
-    claudeOnlySnap.settings.sandbox = { enabled: false };
-
-    // Normally `debug` picks `codex` and `vision` picks `astra` (codex CLI),
-    // but with only `claude` installed online, selectModelForTask MUST pick a Claude model!
-    const debugPick = selectModelForTask({ snapshot: claudeOnlySnap, ruleId: 'debug' });
-    expect(debugPick.cliProvider).toBe('claude');
-    expect(['opus', 'sonnet', 'haiku']).toContain(debugPick.modelId);
-    expect(debugPick.filteredByInstalledClis).toBe(true);
-    expect(debugPick.installedCliProviders).toEqual(['claude']);
-    expect(debugPick.rationale).toContain('已结合本机已安装的 claude CLI 按评测择优');
-
-    const visionPick = selectModelForTask({ snapshot: claudeOnlySnap, ruleId: 'vision' });
-    expect(visionPick.cliProvider).toBe('claude');
-    expect(['opus', 'sonnet', 'haiku']).toContain(visionPick.modelId);
-
-    // classifyIntent must also pick Claude on a Claude-only machine
-    const intent = classifyIntent('帮我排查一个崩溃报错的 bug', 'main', claudeOnlySnap);
-    expect(intent.kind).toBe('new_demand');
-    if (intent.kind === 'new_demand') {
-      expect(['opus', 'sonnet', 'haiku']).toContain(intent.modelId);
-      expect(intent.modelRationale).toContain('已结合本机已安装的 claude CLI');
-    }
-
-    // When sandbox.enabled === true, global ranking is used without filtering out uninstalled CLIs
-    const sandboxSnap = structuredClone(claudeOnlySnap);
-    sandboxSnap.settings.sandbox = { enabled: true };
-    const sandboxDebug = selectModelForTask({ snapshot: sandboxSnap, ruleId: 'debug' });
-    expect(sandboxDebug.filteredByInstalledClis).toBe(false);
-    expect(sandboxDebug.modelId).toBe('codex');
-
-    // When NO online device has any matching CLI installed, fall back cleanly to global ranking
-    const noCliSnap = structuredClone(claudeOnlySnap);
-    noCliSnap.devices[0].cliProviders = [];
-    const fallbackDebug = selectModelForTask({ snapshot: noCliSnap, ruleId: 'debug' });
-    expect(fallbackDebug.filteredByInstalledClis).toBe(false);
-    expect(fallbackDebug.modelId).toBe('codex');
-  });
-
   it('emits terminal session.updated, thread.updated, and usage.logged after dispatchSessionTurn (success & fail)', async () => {
     const engine = createRouterBotV1Engine();
 
     // 1) Success turn with usage payload
-    const mockOk = createMockKernelContext(createPrototypeSeedState());
+    const mockOk = createMockKernelContext(createRealWorkspaceFixture());
     mockOk.setJobResult({
       jobId: 'job-ok',
       deviceId: 'win-desk',
@@ -943,10 +1768,10 @@ describe('8. RouterBotV1Engine End-to-End Orchestration', () => {
     expect(usageEvt?.payload.output).toBe(800);
     expect(usageEvt?.payload.ok).toBe(true);
     expect(typeof usageEvt?.payload.cost).toBe('number');
-    expect((usageEvt?.payload.cost as number)).toBeGreaterThan(0);
+    expect(usageEvt?.payload.cost as number).toBeGreaterThan(0);
 
     // 2) Failed turn must NOT leave session/thread stuck in `run`
-    const mockFail = createMockKernelContext(createPrototypeSeedState());
+    const mockFail = createMockKernelContext(createRealWorkspaceFixture());
     mockFail.setJobResult({
       jobId: 'job-fail',
       deviceId: 'win-desk',

@@ -71,7 +71,7 @@
     "updater": {
       "pubkey": "",
       "endpoints": [
-        "https://github.com/OWNER/REPO/releases/latest/download/latest.json"
+        "https://github.com/A1mL3ssNoob/Dynamicode/releases/latest/download/latest.json"
       ],
       "windows": {
         "installMode": "passive"

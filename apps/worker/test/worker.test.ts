@@ -302,11 +302,11 @@ describe('primitives/exec: cross-platform execRun', () => {
 });
 
 describe('capabilities: node discovery', () => {
-  it('discovers OS, arch, host metrics, and local CLIs cleanly without throwing', async () => {
+  it('discovers OS, arch, host metrics, local CLIs, and real CLI auth status cleanly without throwing', async () => {
     const discovered = await discoverNodeCapabilities({
       workerId: 'test-node-1',
       workerName: 'Test Node',
-      cliTimeoutMs: 1500,
+      cliTimeoutMs: 2500,
       skipTailscale: true,
     });
 
@@ -319,7 +319,24 @@ describe('capabilities: node discovery', () => {
     expect(discovered.device.capabilities).toContain('exec');
     expect(discovered.device.mem[1]).toBeGreaterThan(0);
     expect(discovered.device.disk[1]).toBeGreaterThan(0);
-  }, 15_000);
+
+    // Real CLI account status attached onto DeviceNode
+    expect(Array.isArray(discovered.cliAccounts)).toBe(true);
+    expect(discovered.device.cliAccounts).toEqual(discovered.cliAccounts);
+    const probedProviders = discovered.cliAccounts.map((a) => a.provider);
+    expect(probedProviders).toEqual(expect.arrayContaining(['claude', 'codex', 'gemini', 'github']));
+
+    // Unauthenticated probed AI CLIs must never be reported in cliProviders
+    for (const acc of discovered.cliAccounts) {
+      if (acc.provider === 'claude' || acc.provider === 'codex' || acc.provider === 'gemini') {
+        if (acc.authenticated) {
+          expect(discovered.device.cliProviders).toContain(acc.provider);
+        } else {
+          expect(discovered.device.cliProviders).not.toContain(acc.provider);
+        }
+      }
+    }
+  }, 20_000);
 });
 
 describe('WorkerDaemon: WebSocket RPC dispatch, explicit sandbox opt-in, reconnect & env config', () => {
@@ -380,6 +397,7 @@ describe('WorkerDaemon: WebSocket RPC dispatch, explicit sandbox opt-in, reconne
       cliRunner,
       capabilitiesOptions: {
         skipTailscale: true,
+        skipCliAccounts: true,
         cliTimeoutMs: 1000,
       },
       transportFactory: () => {
@@ -536,7 +554,7 @@ describe('WorkerDaemon: WebSocket RPC dispatch, explicit sandbox opt-in, reconne
       hubUrl: 'ws://127.0.0.1:5173/ws/worker',
       workerId: 'worker-term-node',
       defaultCwd: root,
-      capabilitiesOptions: { skipTailscale: true, cliTimeoutMs: 1000 },
+      capabilitiesOptions: { skipTailscale: true, skipCliAccounts: true, cliTimeoutMs: 1000 },
       transportFactory: () => {
         const sock = new MockWorkerSocket();
         sockets.push(sock);

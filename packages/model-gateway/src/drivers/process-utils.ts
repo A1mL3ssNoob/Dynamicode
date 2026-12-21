@@ -29,23 +29,41 @@ const DEFAULT_MODEL_ALIASES: Record<CliProviderKind, Record<string, string>> = {
     sonnet: 'sonnet',
     haiku: 'haiku',
   },
-  codex: {
-    codex: 'gpt-5-codex',
-    astra: 'gpt-5',
-    gpt6: 'gpt-5',
-    gptmini: 'gpt-5-mini',
-  },
-  gemini: {
-    gemini: 'gemini-2.5-pro',
-    flash: 'gemini-2.5-flash',
-    flashlite: 'gemini-2.5-flash-lite',
-  },
+  codex: {},
+  gemini: {},
   acp: {},
 };
 
 export function mapModelAliasToCliModel(provider: CliProviderKind, model: string): string {
+  const trimmed = model.trim();
+  if (!trimmed) return trimmed;
+
   const aliases = DEFAULT_MODEL_ALIASES[provider];
-  return aliases[model] ?? model;
+  if (trimmed in aliases) {
+    return aliases[trimmed];
+  }
+
+  // Strip vendor namespace prefix (e.g. "anthropic/claude-opus-5.5:thinking" -> "claude-opus-5.5:thinking")
+  const slashIdx = trimmed.indexOf('/');
+  const withoutVendor = slashIdx >= 0 ? trimmed.slice(slashIdx + 1) : trimmed;
+
+  // Strip any OpenRouter ":variant" suffix (e.g. ":thinking", ":beta", ":free", ":batch")
+  const colonIdx = withoutVendor.indexOf(':');
+  const bare = (colonIdx >= 0 ? withoutVendor.slice(0, colonIdx) : withoutVendor).trim();
+
+  if (provider === 'claude') {
+    if (bare in aliases) return aliases[bare];
+    // Official Claude CLI requires hyphenated version numbers (e.g. "claude-haiku-5-5", "claude-3-7-sonnet")
+    return bare.replace(/(?<=\d)\.(?=\d)/g, '-');
+  }
+
+  if (provider === 'codex' || provider === 'gemini') {
+    return bare;
+  }
+
+  // ACP accepts full IDs; still strip trailing ":variant" if present
+  const fullColonIdx = trimmed.indexOf(':');
+  return fullColonIdx >= 0 ? trimmed.slice(0, fullColonIdx).trim() : trimmed;
 }
 
 export function composePromptWithContext(

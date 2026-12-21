@@ -15,6 +15,9 @@ export const ModelDefinitionSchema = z.object({
   vendor: z.string().min(1),
   name: z.string().min(1),
   note: z.string(),
+  cliModelId: z.string().optional(),
+  contextWindow: z.number().int().positive().optional(),
+  source: z.string().optional(),
 });
 export type ModelDefinition = z.infer<typeof ModelDefinitionSchema>;
 
@@ -116,7 +119,7 @@ export type BotPreset = z.infer<typeof BotPresetSchema>;
 export const BotWorkStyleSchema = z.object({
   report: BotReportStyleSchema,
   tone: BotToneSchema,
-  model: z.string().min(1),
+  model: z.string(),
 });
 export type BotWorkStyle = z.infer<typeof BotWorkStyleSchema>;
 
@@ -832,6 +835,23 @@ export type DeviceRole = z.infer<typeof DeviceRoleSchema>;
 export const DeviceIconSchema = z.enum(['server', 'monitor', 'laptop']);
 export type DeviceIcon = z.infer<typeof DeviceIconSchema>;
 
+export const CliAccountProviderSchema = z.enum(['claude', 'codex', 'gemini', 'github', 'acp']);
+export type CliAccountProvider = z.infer<typeof CliAccountProviderSchema>;
+
+export const CliAccountStatusSchema = z.object({
+  provider: CliAccountProviderSchema,
+  cliName: z.string().min(1),
+  installed: z.boolean(),
+  authenticated: z.boolean(),
+  accountLabel: z.string().optional(),
+  planTier: z.string().optional(),
+  version: z.string().optional(),
+  binaryPath: z.string().optional(),
+  checkedAt: z.string(),
+  error: z.string().optional(),
+});
+export type CliAccountStatus = z.infer<typeof CliAccountStatusSchema>;
+
 export const DeviceNodeSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
@@ -849,6 +869,7 @@ export const DeviceNodeSchema = z.object({
   capabilities: z.array(z.string()),
   tools: z.array(z.string()),
   cliProviders: z.array(DeviceCliProviderSchema),
+  cliAccounts: z.array(CliAccountStatusSchema).optional(),
   repos: z.array(z.string()),
   uptime: z.string(),
 });
@@ -901,6 +922,9 @@ export const ModelBenchmarkSchema = z.object({
   src: z.string(),
   unit: BenchmarkUnitSchema,
   scores: z.record(z.string(), z.number()),
+  sourceUrl: z.string().optional(),
+  fetchedAt: z.string().optional(),
+  verified: z.boolean().optional(),
 });
 export type ModelBenchmark = z.infer<typeof ModelBenchmarkSchema>;
 
@@ -1011,7 +1035,9 @@ export const DevBuildInfoSchema = z.object({
 });
 export type DevBuildInfo = z.infer<typeof DevBuildInfoSchema>;
 
-export const ReleasePhaseSchema = z.enum(['downloading', 'installing']).nullable();
+export const ReleasePhaseSchema = z
+  .enum(['checking', 'downloading', 'installing', 'ready', 'error'])
+  .nullable();
 export type ReleasePhase = z.infer<typeof ReleasePhaseSchema>;
 
 export const ReleaseStateSchema = z.object({
@@ -1021,6 +1047,17 @@ export const ReleaseStateSchema = z.object({
   keptVersions: z.array(z.string()),
   releases: z.array(ReleaseEntrySchema),
   devBuild: DevBuildInfoSchema,
+  repo: z.string().optional(),
+  lastCheckedAt: z.string().optional(),
+  availableTag: z.string().optional(),
+  availableUrl: z.string().optional(),
+  availableAssetName: z.string().optional(),
+  availableAssetSize: z.number().optional(),
+  availableDownloadUrl: z.string().optional(),
+  availableSha256: z.string().optional(),
+  downloadedPath: z.string().optional(),
+  downloadProgress: z.number().min(0).max(1).optional(),
+  error: z.string().nullable().optional(),
 });
 export type ReleaseState = z.infer<typeof ReleaseStateSchema>;
 
@@ -1029,7 +1066,7 @@ export const AppSettingsSchema = z.object({
   font: z.enum(['sans', 'serif']),
   sessView: SessionViewModeSchema,
   lang: z.enum(['简体中文', 'English']),
-  mainModel: z.string().min(1),
+  mainModel: z.string(),
   handoffMode: z.enum(['packet', 'anchor', 'replay']),
   packetLimit: z.enum(['2K', '3.5K', '5K']),
   autoSwitch: z.boolean(),
@@ -1099,11 +1136,6 @@ export const AppSettingsSchema = z.object({
     gemini: z.boolean(),
     github: z.boolean(),
   }),
-  sandbox: z
-    .object({
-      enabled: z.boolean(),
-    })
-    .optional(),
   showDevMetrics: z.boolean(),
 });
 export type AppSettings = z.infer<typeof AppSettingsSchema>;
@@ -1115,9 +1147,12 @@ export const WorkspaceCountersSchema = z.object({
 });
 export type WorkspaceCounters = z.infer<typeof WorkspaceCountersSchema>;
 
+export const WorkspaceModeSchema = z.enum(['empty', 'live']);
+export type WorkspaceMode = z.infer<typeof WorkspaceModeSchema>;
+
 export const WorkspaceSnapshotSchema = z.object({
   schemaVersion: z.number().int().positive(),
-  mode: z.enum(['prototype', 'empty']),
+  mode: WorkspaceModeSchema,
   lastEventSeq: z.number().int().nonnegative(),
   vendors: z.array(VendorSchema),
   models: z.array(ModelDefinitionSchema),
@@ -1145,6 +1180,7 @@ export const WorkspaceSnapshotSchema = z.object({
   designSystems: z.array(DesignSystemSchema),
   protoPages: z.array(ProtoPageSchema),
   devices: z.array(DeviceNodeSchema),
+  cliAccounts: z.array(CliAccountStatusSchema).optional(),
   integrations: z.array(IntegrationItemSchema),
   quotas: z.array(QuotaSubscriptionSchema),
   hourlyTokensK: z.array(z.number().nonnegative()),

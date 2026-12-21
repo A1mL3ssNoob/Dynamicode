@@ -1,5 +1,10 @@
 import React, { useState } from 'react';
-import type { ApprovalLevel, WorkspaceSnapshot } from '@dynamic/protocol';
+import type {
+  ApprovalLevel,
+  CliAccountProvider,
+  CliAccountStatus,
+  WorkspaceSnapshot,
+} from '@dynamic/protocol';
 import { Icon } from '../../components/Icons';
 import {
   MainHeader,
@@ -741,7 +746,7 @@ export const ApprovalView: React.FC<{
                   <SelectButton
                     boxed
                     label={
-                      rv.model === 'other'
+                      !rv.model || rv.model === 'other'
                         ? '自动：和写代码的不同'
                         : getModelName(rv.model)
                     }
@@ -1009,41 +1014,19 @@ export const AppearanceView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
     setTheme,
     openMenu,
     dispatchAction,
-    seedWorkspace,
     resetWorkspace,
-    showToast,
     setMobileListOpen,
     mobileListOpen,
   } = useApp();
 
-  const sandboxEnabled = Boolean(snapshot.settings?.sandbox?.enabled);
   const [confirmReset, setConfirmReset] = useState(false);
-  const [wsBusy, setWsBusy] = useState<'seed' | 'reset' | null>(null);
-
-  const handleSandboxToggle = async (next: boolean) => {
-    const res = await dispatchAction('settings.update', {
-      sandbox: { enabled: next },
-    });
-    if (res.ok && !res.toast) {
-      showToast(
-        next
-          ? '已开启演示 / 沙箱模式：所有执行均在隔离沙箱内模拟'
-          : '已切换为原生 CLI 模式：直接调用本机官方 CLI',
-      );
-    }
-  };
-
-  const handleSeed = async () => {
-    setWsBusy('seed');
-    await seedWorkspace();
-    setWsBusy(null);
-  };
+  const [wsBusy, setWsBusy] = useState(false);
 
   const handleReset = async () => {
-    setWsBusy('reset');
+    setWsBusy(true);
     setConfirmReset(false);
     await resetWorkspace();
-    setWsBusy(null);
+    setWsBusy(false);
   };
 
   return (
@@ -1132,68 +1115,20 @@ export const AppearanceView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
             </div>
           </div>
 
-          {/* 显式演示/沙箱模式开关 */}
-          <div className="section">
-            <div className="section-head">
-              <span className="section-title">执行模式（原生 CLI vs 演示/沙箱）</span>
-            </div>
-            <div className="rows">
-              <div className="r" style={{ paddingTop: 12, paddingBottom: 12 }}>
-                <div className="col grow" style={{ gap: 4 }}>
-                  <div className="row" style={{ gap: 8 }}>
-                    <span className="lbl" style={{ flex: 'none', fontWeight: 600 }}>
-                      演示 / 沙箱模式 (sandbox.enabled)
-                    </span>
-                    <span className={`tag ${sandboxEnabled ? 'mod' : 'add'}`}>
-                      {sandboxEnabled ? '沙箱模拟中' : '原生 CLI 模式'}
-                    </span>
-                  </div>
-                  <span className="muted" style={{ fontSize: 13, lineHeight: 1.5 }}>
-                    {sandboxEnabled
-                      ? '当前开启演示 / 沙箱模式：Bot 调度与会话运行在隔离沙箱内模拟响应，不会修改你的真实代码仓库，也不会消耗真实订阅额度。'
-                      : '当前为原生 CLI 模式：通过本机已安装的官方 CLI（Claude Code / Codex CLI / Gemini CLI）在真实 worktree 中执行任务。'}
-                  </span>
-                </div>
-                <ToggleSwitch
-                  checked={sandboxEnabled}
-                  ariaLabel="演示/沙箱模式开关"
-                  onChange={(next) => void handleSandboxToggle(next)}
-                />
-              </div>
-            </div>
-          </div>
-
           {/* 工作区数据管理 */}
           <div className="section">
             <div className="section-head">
               <span className="section-title">工作区数据管理</span>
               <span className="tag">
-                当前：{snapshot.mode === 'prototype' ? '原型演示数据' : '空白工作区'}
+                当前：{snapshot.mode === 'live' ? '活跃工作区' : '空白工作区'}
               </span>
             </div>
             <div className="rows">
               <div className="r">
                 <div className="col grow">
-                  <span className="lbl">重置为原型演示数据</span>
+                  <span className="lbl">清空工作区数据</span>
                   <span className="muted" style={{ fontSize: 12.5 }}>
-                    恢复完整的示例项目、频道、线程、原型、审查与用量数据
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={wsBusy !== null}
-                  onClick={() => void handleSeed()}
-                >
-                  <Icon name="refresh" size="sm" />
-                  {wsBusy === 'seed' ? '正在恢复…' : '重置为原型演示数据'}
-                </button>
-              </div>
-              <div className="r">
-                <div className="col grow">
-                  <span className="lbl">清空进入空白工作区</span>
-                  <span className="muted" style={{ fontSize: 12.5 }}>
-                    清除示例项目、会话与历史记录，保留模型评测与主 Bot
+                    清除当前项目、频道、会话与历史记录，保留已连接的设备与原生 CLI 账号检测
                   </span>
                 </div>
                 {confirmReset ? (
@@ -1208,21 +1143,21 @@ export const AppearanceView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
                     <button
                       type="button"
                       className="btn danger-fill"
-                      disabled={wsBusy !== null}
+                      disabled={wsBusy}
                       onClick={() => void handleReset()}
                     >
-                      {wsBusy === 'reset' ? '清空中…' : '确认清空'}
+                      {wsBusy ? '清空中…' : '确认清空'}
                     </button>
                   </div>
                 ) : (
                   <button
                     type="button"
                     className="btn danger"
-                    disabled={wsBusy !== null}
+                    disabled={wsBusy}
                     onClick={() => setConfirmReset(true)}
                   >
                     <Icon name="trash" size="sm" />
-                    清空进入空白工作区
+                    清空工作区数据
                   </button>
                 )}
               </div>
@@ -1260,43 +1195,122 @@ export const AppearanceView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
  * ========================================================================== */
 interface NativeCliRowSpec {
   accountKey: keyof WorkspaceSnapshot['settings']['accounts'];
+  provider: CliAccountProvider;
+  vendorId?: string;
   name: string;
   cliName: string;
-  provider?: 'claude' | 'codex' | 'gemini';
+  deviceProvider?: 'claude' | 'codex' | 'gemini';
   tool?: string;
   loginCmd: string;
+  installHint: string;
 }
 
 const NATIVE_CLI_SPECS: NativeCliRowSpec[] = [
   {
     accountKey: 'claude',
-    name: 'Claude Max',
-    cliName: 'claude (Claude Code)',
     provider: 'claude',
-    loginCmd: 'claude login',
+    vendorId: 'anthropic',
+    name: 'Claude Code',
+    cliName: 'claude',
+    deviceProvider: 'claude',
+    loginCmd: 'claude auth login',
+    installHint: 'npm install -g @anthropic-ai/claude-code',
   },
   {
     accountKey: 'chatgpt',
-    name: 'ChatGPT Pro',
-    cliName: 'codex (Codex CLI)',
     provider: 'codex',
+    vendorId: 'openai',
+    name: 'OpenAI Codex',
+    cliName: 'codex',
+    deviceProvider: 'codex',
     loginCmd: 'codex login',
+    installHint: 'npm install -g @openai/codex',
   },
   {
     accountKey: 'gemini',
-    name: 'Gemini',
-    cliName: 'gemini (Gemini CLI)',
     provider: 'gemini',
+    vendorId: 'google',
+    name: 'Google Gemini',
+    cliName: 'gemini',
+    deviceProvider: 'gemini',
     loginCmd: 'gemini auth login',
+    installHint: 'npm install -g @google/gemini-cli',
   },
   {
     accountKey: 'github',
+    provider: 'github',
     name: 'GitHub',
-    cliName: 'gh (GitHub CLI)',
+    cliName: 'gh',
     tool: 'gh',
     loginCmd: 'gh auth login',
+    installHint: 'winget install GitHub.cli / brew install gh',
   },
 ];
+
+function resolveCliAccountStatus(
+  snapshot: WorkspaceSnapshot,
+  spec: NativeCliRowSpec,
+): {
+  installed: boolean;
+  authenticated: boolean;
+  accountLabel?: string;
+  planTier?: string;
+  version?: string;
+  hosts: string[];
+  error?: string;
+} {
+  const onlineDevices = snapshot.devices.filter((d) => d.status !== 'offline');
+  const allStatuses: Array<{ status: CliAccountStatus; host?: string }> = [];
+
+  for (const s of snapshot.cliAccounts ?? []) {
+    if (s.provider === spec.provider) {
+      allStatuses.push({ status: s });
+    }
+  }
+  for (const d of onlineDevices) {
+    for (const s of d.cliAccounts ?? []) {
+      if (s.provider === spec.provider) {
+        allStatuses.push({ status: s, host: d.name });
+      }
+    }
+  }
+
+  const hosts = Array.from(
+    new Set([
+      ...allStatuses
+        .filter((x) => x.status.installed && x.host)
+        .map((x) => x.host as string),
+      ...onlineDevices
+        .filter((d) =>
+          spec.deviceProvider
+            ? d.cliProviders.includes(spec.deviceProvider)
+            : spec.tool
+              ? d.tools.includes(spec.tool)
+              : false,
+        )
+        .map((d) => d.name),
+    ]),
+  );
+
+  // Prefer an authenticated record, otherwise an installed record, otherwise first record
+  const best =
+    allStatuses.find((x) => x.status.authenticated)?.status ??
+    allStatuses.find((x) => x.status.installed)?.status ??
+    allStatuses[0]?.status;
+
+  const installed = Boolean(best?.installed || hosts.length > 0);
+  const authenticated = Boolean(best?.authenticated);
+
+  return {
+    installed,
+    authenticated,
+    accountLabel: best?.accountLabel,
+    planTier: best?.planTier,
+    version: best?.version,
+    hosts,
+    error: best?.error,
+  };
+}
 
 export const AccountView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
   snapshot,
@@ -1311,19 +1325,19 @@ export const AccountView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
     mobileListOpen,
   } = useApp();
 
+  const [rescanning, setRescanning] = useState(false);
   const acc = snapshot.settings.accounts;
 
-  const detectedDevicesFor = (spec: NativeCliRowSpec): string[] => {
-    return snapshot.devices
-      .filter((d) => d.status !== 'offline')
-      .filter((d) =>
-        spec.provider
-          ? d.cliProviders.includes(spec.provider)
-          : spec.tool
-            ? d.tools.includes(spec.tool)
-            : false,
-      )
-      .map((d) => d.name);
+  const handleRescan = async () => {
+    if (rescanning) return;
+    setRescanning(true);
+    const targetDevice =
+      snapshot.devices.find((d) => d.status === 'online')?.id ?? 'auto';
+    const res = await dispatchAction('device.rescan', { id: targetDevice });
+    setRescanning(false);
+    if (res.ok && !res.toast) {
+      showToast('已重新检测本机原生 CLI 账号与可用模型');
+    }
   };
 
   const toggleAccount = async (
@@ -1334,7 +1348,7 @@ export const AccountView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
       accounts: { [key]: next },
     });
     if (res.ok && !res.toast) {
-      showToast(next ? '已启用该原生 CLI 订阅' : '已断开该原生 CLI 订阅');
+      showToast(next ? '已启用该原生 CLI 账号' : '已停用该原生 CLI 账号');
     }
   };
 
@@ -1347,14 +1361,34 @@ export const AccountView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
         onMobileListToggle={() => setMobileListOpen(!mobileListOpen)}
         left={<span className="head-title">账号与原生 CLI</span>}
         right={
-          <button
-            type="button"
-            className="btn"
-            onClick={() => navigate('#/settings/usage/quota')}
-          >
-            <Icon name="gauge" size="sm" />
-            查看订阅额度
-          </button>
+          <>
+            <button
+              type="button"
+              className="btn primary"
+              disabled={rescanning}
+              onClick={() => void handleRescan()}
+            >
+              {rescanning ? (
+                <>
+                  <span className="spinner" />
+                  正在检测…
+                </>
+              ) : (
+                <>
+                  <Icon name="refresh" size="sm" />
+                  重新检测账号与可用模型
+                </>
+              )}
+            </button>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => navigate('#/settings/usage/quota')}
+            >
+              <Icon name="gauge" size="sm" />
+              查看用量
+            </button>
+          </>
         }
       />
 
@@ -1372,7 +1406,7 @@ export const AccountView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
                 </span>
               </div>
               <p className="muted" style={{ margin: 0, fontSize: 13.5, lineHeight: 1.6 }}>
-                Dynamicode 直接调用你本机已安装并登录的官方命令行工具（<span className="mono">claude</span>、<span className="mono">codex</span>、<span className="mono">gemini</span>、<span className="mono">gh</span>），不经第三方中转、不抓包、不读取或转发你的登录凭证。
+                Dynamicode 直接调用你本机已安装并登录的官方命令行工具（<span className="mono">claude</span>、<span className="mono">codex</span>、<span className="mono">gemini</span>、<span className="mono">gh</span>），不经第三方中转、不抓包、不读取或转发你的登录凭证。只有检测到「已登录」的 CLI 才会同步对应厂商的真实模型。
               </p>
             </div>
           </div>
@@ -1380,60 +1414,107 @@ export const AccountView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
           {/* Native CLI Subscription & Auth Rows */}
           <div className="section">
             <div className="section-head">
-              <span className="section-title">本机官方 CLI 与订阅状态</span>
+              <span className="section-title">本机官方 CLI 与实测登录状态</span>
             </div>
             <div className="rows">
               {NATIVE_CLI_SPECS.map((spec) => {
+                const status = resolveCliAccountStatus(snapshot, spec);
                 const enabled = acc[spec.accountKey];
-                const hosts = detectedDevicesFor(spec);
-                const installed = hosts.length > 0;
+                const syncedModelsCount = spec.vendorId
+                  ? snapshot.models.filter((m) => m.vendor === spec.vendorId).length
+                  : 0;
+
                 return (
                   <div
                     key={spec.accountKey}
                     className="r"
-                    style={{ paddingTop: 10, paddingBottom: 10 }}
+                    style={{ paddingTop: 12, paddingBottom: 12 }}
                   >
-                    <div className="col grow" style={{ gap: 4 }}>
-                      <div className="row" style={{ gap: 8 }}>
+                    <div className="col grow" style={{ gap: 6 }}>
+                      <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
                         <span className="lbl" style={{ flex: 'none', fontWeight: 600 }}>
                           {spec.name}
                         </span>
                         <span className="mono muted" style={{ fontSize: 12.5 }}>
                           {spec.cliName}
                         </span>
+                        {status.version && (
+                          <span className="tag mono" style={{ fontSize: 12 }}>
+                            {status.version}
+                          </span>
+                        )}
+                        {status.authenticated && status.planTier && (
+                          <span className="tag blue mono" style={{ fontSize: 12 }}>
+                            {status.planTier}
+                          </span>
+                        )}
                       </div>
-                      <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
-                        <StatusBadge
-                          status={installed ? 'done' : 'idle'}
-                          label={
-                            installed
-                              ? `已检测 (${hosts.join(', ')})`
-                              : '本机未检测到 CLI'
-                          }
-                        />
-                        <button
-                          type="button"
-                          className="text-btn mono"
-                          style={{ fontSize: 12 }}
-                          data-tip="复制官方登录命令"
-                          onClick={() => {
-                            navigator.clipboard?.writeText(spec.loginCmd).catch(() => {});
-                            showToast(`已复制登录命令：${spec.loginCmd}`);
-                          }}
-                        >
-                          $ {spec.loginCmd}
-                          <Icon name="copy" size="xs" />
-                        </button>
-                      </div>
+
+                      {status.authenticated ? (
+                        <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                          {status.accountLabel && (
+                            <span style={{ fontSize: 13.5, fontWeight: 500 }}>
+                              {status.accountLabel}
+                            </span>
+                          )}
+                          {status.hosts.length > 0 && (
+                            <span className="muted" style={{ fontSize: 12.5 }}>
+                              · {status.hosts.join(', ')}
+                            </span>
+                          )}
+                          {spec.vendorId && (
+                            <span className="tag add" style={{ fontSize: 12 }}>
+                              已同步 {syncedModelsCount} 个真实模型
+                            </span>
+                          )}
+                        </div>
+                      ) : status.installed ? (
+                        <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                          <span className="muted" style={{ fontSize: 12.5 }}>
+                            {status.hosts.length > 0
+                              ? `已在 ${status.hosts.join(', ')} 检测到，请先在终端完成官方登录：`
+                              : '已安装，请先在终端完成官方登录：'}
+                          </span>
+                          <button
+                            type="button"
+                            className="text-btn mono"
+                            style={{ fontSize: 12 }}
+                            data-tip="复制官方登录命令"
+                            onClick={() => {
+                              navigator.clipboard?.writeText(spec.loginCmd).catch(() => {});
+                              showToast(`已复制登录命令：${spec.loginCmd}`);
+                            }}
+                          >
+                            $ {spec.loginCmd}
+                            <Icon name="copy" size="xs" />
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                          <span className="muted" style={{ fontSize: 12.5 }}>
+                            安装提示：
+                          </span>
+                          <button
+                            type="button"
+                            className="text-btn mono"
+                            style={{ fontSize: 12 }}
+                            data-tip="复制安装命令"
+                            onClick={() => {
+                              navigator.clipboard?.writeText(spec.installHint).catch(() => {});
+                              showToast(`已复制安装命令：${spec.installHint}`);
+                            }}
+                          >
+                            {spec.installHint}
+                            <Icon name="copy" size="xs" />
+                          </button>
+                        </div>
+                      )}
                     </div>
 
                     <div className="row" style={{ gap: 10 }}>
-                      {installed ? (
+                      {status.authenticated ? (
                         <>
-                          <StatusBadge
-                            status={enabled ? 'done' : 'idle'}
-                            label={enabled ? '已就绪' : '已停用'}
-                          />
+                          <StatusBadge status="done" label="已登录" />
                           <ToggleSwitch
                             checked={enabled}
                             ariaLabel={`切换 ${spec.name}`}
@@ -1442,12 +1523,19 @@ export const AccountView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
                             }
                           />
                         </>
+                      ) : status.installed ? (
+                        <>
+                          <StatusBadge status="wait" label="已安装 · 未登录" />
+                          <ToggleSwitch
+                            checked={false}
+                            disabled
+                            ariaLabel={`${spec.name}（未登录）`}
+                            onChange={() => {}}
+                          />
+                        </>
                       ) : (
                         <>
                           <StatusBadge status="idle" label="未安装" />
-                          <span className="tag" style={{ fontSize: 12 }}>
-                            安装并登录后自动识别
-                          </span>
                           <ToggleSwitch
                             checked={false}
                             disabled

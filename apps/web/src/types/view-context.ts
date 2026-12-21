@@ -25,6 +25,7 @@ export interface DesktopRuntimeConfig {
   homeDir: string;
   channel: string;
   version: string;
+  buildTag?: string | null;
   mode: DesktopMode;
   allowRemote: boolean;
   remoteHubUrl: string;
@@ -186,7 +187,6 @@ export interface AppContextValue {
     type: string,
     payload?: Record<string, unknown>,
   ) => Promise<CommandResult<T>>;
-  seedWorkspace: () => Promise<void>;
   resetWorkspace: () => Promise<void>;
 
   // Navigation & history stack

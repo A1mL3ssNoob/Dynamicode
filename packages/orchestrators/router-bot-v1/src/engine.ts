@@ -399,6 +399,23 @@ export class RouterBotV1Engine implements OrchestratorEngine {
       project,
     });
 
+    // Honest guard: if no authenticated CLI model is available yet, inform the user cleanly instead of spawning a broken run
+    if (!plan.model.modelId) {
+      await ctx.contextStore.appendEvent({
+        type: 'chat.message.created',
+        actor: BOT_ACTOR,
+        entityType: 'chat',
+        entityId: channelId,
+        payload: {
+          channelId,
+          k: 'bot',
+          time: nowTime,
+          text: plan.model.reason,
+        },
+      });
+      return;
+    }
+
     const branchSlug = intent.workCategory;
     const branch = project?.repo ? `agent/${threadId.toLowerCase()}-${branchSlug}` : undefined;
 

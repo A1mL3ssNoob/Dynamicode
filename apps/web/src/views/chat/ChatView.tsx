@@ -239,7 +239,9 @@ const DispatchMessageCard: React.FC<{
 
   const workerDesc =
     thread && thread.sessions.length > 0
-      ? `${getModelName(thread.model)} · ${thread.device}`
+      ? [thread.model ? getModelName(thread.model) : '', thread.device]
+          .filter(Boolean)
+          .join(' · ')
       : '主 Bot 直接处理';
   const metaLine = [project?.name, workerDesc, brief?.reason].filter(Boolean).join(' · ');
 

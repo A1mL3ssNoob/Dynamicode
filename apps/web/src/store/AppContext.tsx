@@ -46,25 +46,6 @@ import type {
 
 const THEME_STORAGE_KEY = 'dade-theme';
 
-export const DEFAULT_VENDORS: VendorDescriptor[] = [
-  { id: 'anthropic', name: 'Anthropic' },
-  { id: 'openai', name: 'OpenAI' },
-  { id: 'google', name: 'Google' },
-];
-
-export const DEFAULT_MODELS: ModelDescriptor[] = [
-  { id: 'opus', vendor: 'anthropic', name: 'Claude Opus', note: '主 Bot 默认' },
-  { id: 'sonnet', vendor: 'anthropic', name: 'Claude Sonnet', note: '日常编码' },
-  { id: 'haiku', vendor: 'anthropic', name: 'Claude Haiku', note: '快、便宜' },
-  { id: 'astra', vendor: 'openai', name: 'GPT-6.3 Astra', note: '视觉与推理' },
-  { id: 'gpt6', vendor: 'openai', name: 'GPT-6.3', note: '通用' },
-  { id: 'codex', vendor: 'openai', name: 'GPT-5 Codex', note: '排查与重构' },
-  { id: 'gptmini', vendor: 'openai', name: 'GPT-6.3 mini', note: '快、便宜' },
-  { id: 'gemini', vendor: 'google', name: 'Gemini Pro', note: '长上下文' },
-  { id: 'flash', vendor: 'google', name: 'Gemini Flash', note: '快' },
-  { id: 'flashlite', vendor: 'google', name: 'Gemini Flash-Lite', note: '最便宜' },
-];
-
 export function parseHashRoute(hash: string): RouteState {
   const clean = (hash || '#/chat').replace(/^#\/?/, '');
   const parts = clean.split('/').filter((s) => s.length > 0).map((s) => {
@@ -533,21 +514,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [refreshSnapshot, showToast],
   );
 
-  const seedWorkspace = useCallback(async () => {
-    try {
-      const snap = await apiClient.seedWorkspace();
-      setSnapshot(snap);
-      showToast('已恢复示例工作区数据');
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : '重置示例数据失败');
-    }
-  }, [showToast]);
-
   const resetWorkspace = useCallback(async () => {
     try {
       const snap = await apiClient.resetWorkspace();
       setSnapshot(snap);
-      showToast('已重置为空白工作区');
+      showToast('已清空工作区数据');
     } catch (err) {
       showToast(err instanceof Error ? err.message : '清空工作区失败');
     }
@@ -671,9 +642,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, [menu, modal, mobileListOpen, openModal, route.a, stepNav]);
 
-  // Vendors & models from snapshot or default
-  const vendors = snapshot?.vendors?.length ? snapshot.vendors : DEFAULT_VENDORS;
-  const models = snapshot?.models?.length ? snapshot.models : DEFAULT_MODELS;
+  // Only real authenticated CLI vendors & models from snapshot — never fictional defaults
+  const vendors = snapshot?.vendors ?? [];
+  const models = snapshot?.models ?? [];
 
   const getModelName = useCallback(
     (id: string) => models.find((m) => m.id === id)?.name ?? id,
@@ -688,7 +659,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       connectionStatus,
       refreshSnapshot,
       dispatchAction,
-      seedWorkspace,
       resetWorkspace,
       route,
       navigate,
@@ -740,7 +710,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       connectionStatus,
       refreshSnapshot,
       dispatchAction,
-      seedWorkspace,
       resetWorkspace,
       route,
       navigate,

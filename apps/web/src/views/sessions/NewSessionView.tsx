@@ -61,10 +61,20 @@ export const NewSessionView: React.FC<NewSessionViewProps> = ({ snapshot }) => {
     onlineDevices.find((d) => d.id === ui.newSessionDevice) ??
     onlineDevices[0] ??
     snapshot.devices[0];
-  const selectedModelId = ui.newSessionModel || models[0]?.id || 'sonnet';
+  const availableModels = snapshot.models;
+  const hasModels = availableModels.length > 0;
+  const fallbackModelId =
+    (snapshot.settings.mainModel &&
+      availableModels.some((m) => m.id === snapshot.settings.mainModel)
+      ? snapshot.settings.mainModel
+      : availableModels[0]?.id) || '';
+  const selectedModelId =
+    ui.newSessionModel && availableModels.some((m) => m.id === ui.newSessionModel)
+      ? ui.newSessionModel
+      : fallbackModelId;
 
   const handleLaunch = async (prompt: string) => {
-    if (submitting) return;
+    if (submitting || !hasModels || !selectedModelId) return;
     setSubmitting(true);
     const res = await dispatchAction<{ id?: string; sessionId?: string }>('session.create', {
       prompt,
@@ -148,17 +158,31 @@ export const NewSessionView: React.FC<NewSessionViewProps> = ({ snapshot }) => {
   };
 
   const openModelPicker = (el: HTMLElement) => {
-    openMenu('nsModel', el, undefined, (close) => (
-      <VendorModelPicker
-        value={selectedModelId}
-        vendors={vendors}
-        models={models}
-        onSelect={(modelId) => {
-          patchSessionUiState({ newSessionModel: modelId });
-          close();
-        }}
-      />
-    ));
+    openMenu('nsModel', el, undefined, (close) =>
+      hasModels ? (
+        <VendorModelPicker
+          value={selectedModelId}
+          vendors={vendors}
+          models={availableModels}
+          onSelect={(modelId) => {
+            patchSessionUiState({ newSessionModel: modelId });
+            close();
+          }}
+        />
+      ) : (
+        <>
+          <div className="menu-label">暂无可用模型</div>
+          <PopoverMenuItem
+            icon="user"
+            label="请先登录至少一个原生 CLI"
+            onClick={() => {
+              close();
+              navigate('#/settings/account');
+            }}
+          />
+        </>
+      ),
+    );
   };
 
   return (
@@ -180,12 +204,42 @@ export const NewSessionView: React.FC<NewSessionViewProps> = ({ snapshot }) => {
           {timeGreeting()}，今天想做什么？
         </h1>
 
+        {!hasModels && (
+          <div
+            className="card row"
+            style={{
+              maxWidth: 760,
+              width: '100%',
+              padding: '10px 14px',
+              gap: 10,
+            }}
+          >
+            <span style={{ color: 'var(--warn)', display: 'grid' }}>
+              <Icon name="alert" size="sm" />
+            </span>
+            <span className="grow" style={{ fontSize: 14 }}>
+              尚未检测到已登录的原生 CLI 模型，请先登录至少一个原生 CLI。
+            </span>
+            <button
+              type="button"
+              className="btn primary"
+              onClick={() => navigate('#/settings/account')}
+            >
+              前往账号设置
+            </button>
+          </div>
+        )}
+
         <ChatComposer
           draftKey="newsess"
           inputId="cmp-newsess"
           rows={2}
-          disabled={submitting}
-          placeholder="描述要做的事，会直接开一个会话"
+          disabled={submitting || !hasModels || !selectedModelId}
+          placeholder={
+            hasModels
+              ? '描述要做的事，会直接开一个会话'
+              : '请先在账号设置中登录至少一个原生 CLI'
+          }
           onSend={handleLaunch}
           barLeft={
             <>
@@ -211,7 +265,11 @@ export const NewSessionView: React.FC<NewSessionViewProps> = ({ snapshot }) => {
                 onClick={(e) => openDevicePicker(e.currentTarget)}
               />
               <SelectButton
-                label={getModelName(selectedModelId)}
+                label={
+                  selectedModelId
+                    ? getModelName(selectedModelId)
+                    : '未检测到可用模型'
+                }
                 onClick={(e) => openModelPicker(e.currentTarget)}
               />
             </>
@@ -262,12 +320,26 @@ export const NewSessionModal: React.FC<{ modal: ModalState; ctx: AppContextValue
   const [deviceId, setDeviceId] = useState(
     String(modal.data?.device ?? (ui.newSessionDevice || snapshot?.devices[0]?.id || 'local')),
   );
-  const [modelId, setModelId] = useState(
-    String(modal.data?.model ?? ui.newSessionModel ?? 'sonnet'),
+  const availableModels = snapshot?.models ?? [];
+  const hasModels = availableModels.length > 0;
+  const fallbackModalModel =
+    (snapshot?.settings.mainModel &&
+      availableModels.some((m) => m.id === snapshot.settings.mainModel)
+      ? snapshot.settings.mainModel
+      : availableModels[0]?.id) || '';
+  const initialModalModel = String(
+    modal.data?.model ??
+      (ui.newSessionModel && availableModels.some((m) => m.id === ui.newSessionModel)
+        ? ui.newSessionModel
+        : fallbackModalModel),
   );
+  const [modelId, setModelId] = useState(initialModalModel);
   const [submitting, setSubmitting] = useState(false);
 
   if (!snapshot) return null;
+
+  const activeModelId =
+    modelId && availableModels.some((m) => m.id === modelId) ? modelId : fallbackModalModel;
 
   const selectedProj = projectId ? getProjectById(projectId, snapshot) : undefined;
   const onlineDevices = snapshot.devices.filter((d) => d.status !== 'offline');
@@ -275,11 +347,11 @@ export const NewSessionModal: React.FC<{ modal: ModalState; ctx: AppContextValue
 
   const handleSubmit = async () => {
     const trimmed = prompt.trim();
-    if (!trimmed || submitting) return;
+    if (!trimmed || submitting || !hasModels || !activeModelId) return;
     setSubmitting(true);
     const res = await dispatchAction<{ id?: string; sessionId?: string }>('session.create', {
       prompt: trimmed,
-      model: modelId,
+      model: activeModelId,
       device: selectedDev?.id ?? deviceId,
       project: selectedProj?.id,
     });
@@ -305,7 +377,7 @@ export const NewSessionModal: React.FC<{ modal: ModalState; ctx: AppContextValue
           <button
             type="button"
             className="btn primary"
-            disabled={!prompt.trim() || submitting}
+            disabled={!prompt.trim() || submitting || !hasModels || !activeModelId}
             onClick={() => void handleSubmit()}
           >
             直接开启会话
@@ -313,6 +385,29 @@ export const NewSessionModal: React.FC<{ modal: ModalState; ctx: AppContextValue
         </>
       }
     >
+      {!hasModels && (
+        <div
+          className="card row"
+          style={{ padding: '10px 12px', gap: 8, marginBottom: 12 }}
+        >
+          <span style={{ color: 'var(--warn)', display: 'grid' }}>
+            <Icon name="alert" size="sm" />
+          </span>
+          <span className="grow" style={{ fontSize: 13.5 }}>
+            请先登录至少一个原生 CLI
+          </span>
+          <button
+            type="button"
+            className="btn primary"
+            onClick={() => {
+              closeModal();
+              navigate('#/settings/account');
+            }}
+          >
+            前往登录
+          </button>
+        </div>
+      )}
       <div className="field">
         <label htmlFor="ns-modal-prompt">任务描述（绕过主 Bot 直接启动 CLI 会话）</label>
         <textarea
@@ -396,19 +491,31 @@ export const NewSessionModal: React.FC<{ modal: ModalState; ctx: AppContextValue
 
         <SelectButton
           boxed
-          label={getModelName(modelId)}
+          label={activeModelId ? getModelName(activeModelId) : '未检测到可用模型'}
           onClick={(e) =>
-            openMenu('nsModalModel', e.currentTarget, undefined, (close) => (
-              <VendorModelPicker
-                value={modelId}
-                vendors={vendors}
-                models={models}
-                onSelect={(nextModel) => {
-                  setModelId(nextModel);
-                  close();
-                }}
-              />
-            ))
+            openMenu('nsModalModel', e.currentTarget, undefined, (close) =>
+              hasModels ? (
+                <VendorModelPicker
+                  value={activeModelId}
+                  vendors={vendors}
+                  models={availableModels}
+                  onSelect={(nextModel) => {
+                    setModelId(nextModel);
+                    close();
+                  }}
+                />
+              ) : (
+                <PopoverMenuItem
+                  icon="user"
+                  label="请先登录至少一个原生 CLI"
+                  onClick={() => {
+                    close();
+                    closeModal();
+                    navigate('#/settings/account');
+                  }}
+                />
+              ),
+            )
           }
         />
       </div>

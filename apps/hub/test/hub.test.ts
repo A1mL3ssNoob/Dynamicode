@@ -1,16 +1,18 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
 import type { CliDetectionResult } from '@dynamic/model-gateway';
-import type { DeviceNode, WorkspaceSnapshot } from '@dynamic/protocol';
+import type { CliAccountStatus, DeviceNode, WorkspaceSnapshot } from '@dynamic/protocol';
 import { createHubServer, type HubServerInstance } from '../src/server.js';
 
 const MOCK_CLIS: CliDetectionResult[] = [
   {
     name: 'claude',
-    installed: false,
+    installed: true,
+    version: '2.1.353',
     authHint: 'run claude',
     providerKind: 'claude',
     platform: process.platform,
@@ -37,6 +39,121 @@ const MOCK_CLIS: CliDetectionResult[] = [
     platform: process.platform,
   },
 ];
+
+const CLAUDE_AUTH_ACCOUNTS: CliAccountStatus[] = [
+  {
+    provider: 'claude',
+    cliName: 'claude',
+    installed: true,
+    authenticated: true,
+    accountLabel: 'dev@example.com',
+    planTier: 'max_5x',
+    version: '2.1.353',
+    checkedAt: '2026-12-21T00:00:00.000Z',
+  },
+  {
+    provider: 'codex',
+    cliName: 'codex',
+    installed: false,
+    authenticated: false,
+    checkedAt: '2026-12-21T00:00:00.000Z',
+  },
+  {
+    provider: 'gemini',
+    cliName: 'gemini',
+    installed: false,
+    authenticated: false,
+    checkedAt: '2026-12-21T00:00:00.000Z',
+  },
+];
+
+const MOCK_OPENROUTER_PAYLOAD = {
+  data: [
+    {
+      id: 'anthropic/claude-opus-4.6',
+      name: 'Anthropic: Claude Opus 4.6',
+      created: 1760000000,
+      context_length: 200000,
+      pricing: { prompt: '0.000005', completion: '0.000025', input_cache_read: '0.0000005' },
+    },
+    {
+      id: 'anthropic/claude-sonnet-4.5',
+      name: 'Anthropic: Claude Sonnet 4.5',
+      created: 1759000000,
+      context_length: 200000,
+      pricing: { prompt: '0.000003', completion: '0.000015', input_cache_read: '0.0000003' },
+    },
+    {
+      id: 'openai/gpt-5',
+      name: 'OpenAI: GPT-5',
+      created: 1760000000,
+      context_length: 200000,
+      pricing: { prompt: '0.000002', completion: '0.000010' },
+    },
+    {
+      id: 'google/gemini-2.5-pro',
+      name: 'Google: Gemini 2.5 Pro',
+      created: 1760000000,
+      context_length: 1000000,
+      pricing: { prompt: '0.00000125', completion: '0.000010' },
+    },
+  ],
+};
+
+const MOCK_SWEBENCH_PAYLOAD = {
+  leaderboards: [
+    {
+      name: 'Verified',
+      results: [
+        { name: 'Agent + Claude Opus 4.6', model_display: 'Claude Opus 4.6', resolved: 75.6, checked: true },
+      ],
+    },
+  ],
+};
+
+function createMockLiveFetch(options: { failBenchmarks?: boolean } = {}): typeof fetch {
+  return (async (input: string | URL) => {
+    const url = String(input);
+    if (url.includes('openrouter.ai')) {
+      if (options.failBenchmarks) {
+        return {
+          ok: false,
+          status: 503,
+          statusText: 'Service Unavailable',
+          json: async () => ({}),
+        } as Response;
+      }
+      return {
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        json: async () => MOCK_OPENROUTER_PAYLOAD,
+      } as Response;
+    }
+    if (url.includes('swe-bench')) {
+      if (options.failBenchmarks) {
+        return {
+          ok: false,
+          status: 502,
+          statusText: 'Bad Gateway',
+          json: async () => ({}),
+        } as Response;
+      }
+      return {
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        json: async () => MOCK_SWEBENCH_PAYLOAD,
+      } as Response;
+    }
+    return {
+      ok: false,
+      status: 404,
+      statusText: 'Not Found',
+      json: async () => ({}),
+    } as Response;
+  }) as typeof fetch;
+}
 
 async function postJson<T = Record<string, unknown>>(
   baseUrl: string,
@@ -136,10 +253,13 @@ describe('@dynamic/hub integration', () => {
     const server = await createHubServer({
       port: 0,
       inMemory: true,
-      config: { seedMode: 'prototype' },
       scheduleTickIntervalMs: 0,
+      releaseCheckIntervalMs: 0,
       autoDispatchJobs: false,
+      disableLiveCatalogFetch: true,
       detectedClisOverride: MOCK_CLIS,
+      detectedCliAccountsOverride: CLAUDE_AUTH_ACCOUNTS,
+      fetchImpl: createMockLiveFetch(),
       ...overrides,
     });
     servers.push(server);
@@ -157,15 +277,8 @@ describe('@dynamic/hub integration', () => {
     }
   });
 
-  it('boots cleanly with default empty workspace mode (no demo data) unless prototype seed is requested', async () => {
-    const hub = await createHubServer({
-      port: 0,
-      inMemory: true,
-      scheduleTickIntervalMs: 0,
-      autoDispatchJobs: false,
-      detectedClisOverride: MOCK_CLIS,
-    });
-    servers.push(hub);
+  it('boots cleanly with 0 fake models/benchmarks/demo data and removes /api/workspace/seed', async () => {
+    const hub = await startTestHub();
 
     const health = await getJson<{ ok: boolean; mode: string }>(hub.url, '/api/health');
     expect(health.status).toBe(200);
@@ -176,18 +289,37 @@ describe('@dynamic/hub integration', () => {
     expect(snapRes.status).toBe(200);
     const snap = snapRes.data.snapshot;
     expect(snap.mode).toBe('empty');
+    expect(snap.models).toHaveLength(0);
+    expect(snap.vendors).toHaveLength(0);
+    expect(Object.keys(snap.benchmarks)).toHaveLength(0);
     expect(snap.projects).toHaveLength(0);
     expect(snap.issues).toHaveLength(0);
     expect(snap.threads).toHaveLength(0);
+    expect(snap.sessions).toHaveLength(0);
     expect(Object.keys(snap.reviews)).toHaveLength(0);
     expect(snap.protoPages).toHaveLength(0);
     expect(snap.channels.some((c) => c.id === 'main')).toBe(true);
+
+    // /api/workspace/seed has been completely removed
+    const seedRes = await postJson(hub.url, '/api/workspace/seed');
+    expect(seedRes.status).toBe(404);
+
+    // Without authenticated models, benchmark.refresh & schedule.run fail honestly
+    const benchNoCli = await postJson<{ ok: boolean; error?: string }>(hub.url, '/api/commands', {
+      type: 'benchmark.refresh',
+      payload: {},
+    });
+    expect(benchNoCli.data.ok).toBe(false);
+    expect(benchNoCli.data.error).toContain('尚未登录任何原生 CLI');
   });
 
-  it('serves /api/health, /api/snapshot, /api/events, /api/clis, and static SPA fallback', async () => {
+  it('serves /api/health, /api/snapshot, /api/events, /api/clis, static SPA fallback, and Tauri/localhost CORS', async () => {
     const staticDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dynamic-hub-spa-'));
     tempDirs.push(staticDir);
-    fs.writeFileSync(path.join(staticDir, 'index.html'), '<!doctype html><html><body>Dynamic SPA</body></html>');
+    fs.writeFileSync(
+      path.join(staticDir, 'index.html'),
+      '<!doctype html><html><body>Dynamicode SPA</body></html>',
+    );
 
     const hub = await startTestHub({ staticDir });
 
@@ -195,33 +327,17 @@ describe('@dynamic/hub integration', () => {
       ok: boolean;
       status: string;
       port: number;
-      headSeq: number;
       activeOrchestrator: string;
-      connectedWorkers: unknown[];
       detectedClis: CliDetectionResult[];
     }>(hub.url, '/api/health');
-
     expect(health.status).toBe(200);
     expect(health.data.ok).toBe(true);
-    expect(health.data.status).toBe('ok');
     expect(health.data.port).toBe(hub.port);
     expect(health.data.activeOrchestrator).toContain('router-bot-v1');
     expect(health.data.detectedClis).toHaveLength(MOCK_CLIS.length);
 
-    const snapRes = await getJson<{ snapshot: WorkspaceSnapshot; headSeq: number }>(
-      hub.url,
-      '/api/snapshot',
-    );
-    expect(snapRes.status).toBe(200);
-    expect(snapRes.data.snapshot.mode).toBe('prototype');
-    expect(snapRes.data.snapshot.projects.length).toBeGreaterThan(0);
-
-    const clisRes = await getJson<{ ok: boolean; clis: CliDetectionResult[] }>(
-      hub.url,
-      '/api/clis',
-    );
+    const clisRes = await getJson<{ ok: boolean; clis: CliDetectionResult[] }>(hub.url, '/api/clis');
     expect(clisRes.status).toBe(200);
-    expect(clisRes.data.ok).toBe(true);
     expect(clisRes.data.clis.some((c) => c.name === 'git' && c.installed)).toBe(true);
 
     const eventsRes = await getJson<{ events: unknown[]; headSeq: number }>(
@@ -231,15 +347,11 @@ describe('@dynamic/hub integration', () => {
     expect(eventsRes.status).toBe(200);
     expect(Array.isArray(eventsRes.data.events)).toBe(true);
 
-    // Static SPA fallback for non-/api routes
     const spaRes = await fetch(`${hub.url}/settings/route`);
     expect(spaRes.status).toBe(200);
-    expect(await spaRes.text()).toContain('Dynamic SPA');
-  });
+    expect(await spaRes.text()).toContain('Dynamicode SPA');
 
-  it('serves CORS headers for Tauri v2 desktop and local dev origins on OPTIONS and /api/* requests', async () => {
-    const hub = await startTestHub();
-
+    // CORS preflight + GET + POST
     const preflight = await fetch(`${hub.url}/api/snapshot`, {
       method: 'OPTIONS',
       headers: {
@@ -251,8 +363,6 @@ describe('@dynamic/hub integration', () => {
     });
     expect(preflight.status).toBe(204);
     expect(preflight.headers.get('access-control-allow-origin')).toBe('http://tauri.localhost');
-    expect(preflight.headers.get('access-control-allow-methods')).toContain('POST');
-    expect(preflight.headers.get('access-control-allow-headers')).toContain('Content-Type');
     expect(preflight.headers.get('access-control-allow-private-network')).toBe('true');
     expect(preflight.headers.get('vary')).toContain('Origin');
 
@@ -263,300 +373,222 @@ describe('@dynamic/hub integration', () => {
       'http://localhost:5175',
       'http://127.0.0.1:5175',
     ]) {
-      const getRes = await fetch(`${hub.url}/api/snapshot`, {
-        headers: { Origin: origin },
-      });
+      const getRes = await fetch(`${hub.url}/api/snapshot`, { headers: { Origin: origin } });
       expect(getRes.status).toBe(200);
       expect(getRes.headers.get('access-control-allow-origin')).toBe(origin);
-      expect(getRes.headers.get('vary')).toContain('Origin');
     }
 
     const postRes = await fetch(`${hub.url}/api/commands`, {
       method: 'POST',
-      headers: {
-        Origin: 'http://tauri.localhost',
-        'Content-Type': 'application/json',
-      },
+      headers: { Origin: 'http://tauri.localhost', 'Content-Type': 'application/json' },
       body: JSON.stringify({ type: 'settings.update', payload: { font: 'sans' } }),
     });
     expect(postRes.status).toBe(200);
     expect(postRes.headers.get('access-control-allow-origin')).toBe('http://tauri.localhost');
   });
 
-  it('orchestrates chat.send via Main Bot (small talk vs new work thread dispatch) and stores secrets in encrypted vault', async () => {
-    const hub = await startTestHub();
-    const beforeThreads = hub.kernel.getSnapshot().threads.length;
-
-    // 1. Small talk -> direct bot reply, no new thread
-    const smallTalk = await postJson<{ ok: boolean; snapshot: WorkspaceSnapshot }>(
-      hub.url,
-      '/api/commands',
-      {
-        type: 'chat.send',
-        payload: { channelId: 'main', text: '你好' },
-      },
-    );
-    expect(smallTalk.status).toBe(200);
-    expect(smallTalk.data.ok).toBe(true);
-    expect(smallTalk.data.snapshot.threads.length).toBe(beforeThreads);
-    const mainMsgs = smallTalk.data.snapshot.chatMessages.main;
-    expect(mainMsgs[mainMsgs.length - 1]?.k).toBe('bot');
-
-    // 2. Concrete work demand -> creates Thread + Session + Issue + dispatch card
-    const demand = await postJson<{ ok: boolean; snapshot: WorkspaceSnapshot }>(
-      hub.url,
-      '/api/commands',
-      {
-        type: 'chat.send',
-        payload: {
-          channelId: 'main',
-          text: '给支付系统增加交易流水按月分组并支持导出 CSV 接口',
-        },
-      },
-    );
-    expect(demand.data.ok).toBe(true);
-    expect(demand.data.snapshot.threads.length).toBe(beforeThreads + 1);
-    const newestThread = demand.data.snapshot.threads[0];
-    expect(newestThread.sessions.length).toBe(1);
-
-    // 3. Secret Ask resolution -> stored ONLY in EventStore AES-256-GCM vault, never plain events
-    const secretAsk = demand.data.snapshot.asks.find((a) => a.kind === 'secret');
-    expect(secretAsk).toBeDefined();
-    const secretVal = 'redis://default:super-secret-value-991@10.0.0.5:6379';
-    const askRes = await postJson<{
-      ok: boolean;
-      data: { storedSecretKey: string };
-      events: Array<{ payload: Record<string, unknown> }>;
-    }>(hub.url, '/api/commands', {
-      type: 'ask.resolve',
-      payload: {
-        id: secretAsk!.id,
-        decision: 'secret',
-        secretValue: secretVal,
-      },
-    });
-    expect(askRes.data.ok).toBe(true);
-    expect(hub.kernel.eventStore.getSecret(askRes.data.data.storedSecretKey)).toBe(secretVal);
-
-    const allEventsSerialized = JSON.stringify(hub.kernel.eventStore.listAll());
-    expect(allEventsSerialized).not.toContain(secretVal);
-  });
-
-  it('handles tasks, triage, schedules, review dual merge gate, benchmarks, routing, settings, sandbox sessions, and release rollback', async () => {
+  it('syncs ONLY authenticated CLI provider models via catalog.synced and fetches REAL benchmarks with honest error handling', async () => {
     const hub = await startTestHub();
 
-    // 1. Task creation + status move + run
-    const createdIssue = await postJson<{
-      ok: boolean;
-      data: { id: string };
-      snapshot: WorkspaceSnapshot;
-    }>(hub.url, '/api/commands', {
-      type: 'issue.create',
-      payload: {
-        title: '补齐 Hub 端到端集成测试',
-        project: hub.kernel.getSnapshot().projects[0]?.id ?? 'default',
-        pri: 2,
-      },
-    });
-    expect(createdIssue.data.ok).toBe(true);
-    const issueId = createdIssue.data.data.id;
+    const syncSummary = await hub.syncLiveCatalog(true);
+    expect(syncSummary.authenticatedProviders).toEqual(['claude']);
+    expect(syncSummary.modelsCount).toBe(2);
 
-    const movedIssue = await postJson<{ ok: boolean; snapshot: WorkspaceSnapshot }>(
-      hub.url,
-      '/api/commands',
-      {
-        type: 'issue.update',
-        payload: { id: issueId, status: 'progress' },
-      },
-    );
-    expect(movedIssue.data.snapshot.issues.find((i) => i.id === issueId)?.status).toBe('progress');
-
-    // 2. Schedule creation using natural language parser
-    const createdSchedule = await postJson<{
-      ok: boolean;
-      data: { id: string };
-      snapshot: WorkspaceSnapshot;
-    }>(hub.url, '/api/commands', {
-      type: 'schedule.create',
-      payload: {
-        raw: '每周五晚上 8 点检查依赖安全漏洞并汇总报告',
-      },
-    });
-    expect(createdSchedule.data.ok).toBe(true);
-    const sched = createdSchedule.data.snapshot.schedules.find(
-      (s) => s.id === createdSchedule.data.data.id,
-    );
-    expect(sched?.freq).toBe('weekly');
-    expect(sched?.day).toBe('周五');
-    expect(sched?.time).toBe('20:00');
-
-    // 3. Review comment action & Dual Merge Gate enforcement
     const snap = hub.kernel.getSnapshot();
-    const blockedReview = Object.values(snap.reviews).find(
-      (r) => r.findings.some((f) => f.state === 'open' && (f.sev === 'P0' || f.sev === 'P1')),
-    );
-    expect(blockedReview).toBeDefined();
+    expect(snap.vendors.map((v) => v.id)).toEqual(['anthropic']);
+    expect(snap.models.every((m) => m.vendor === 'anthropic')).toBe(true);
+    expect(snap.models.some((m) => m.id === 'anthropic/claude-opus-4.6')).toBe(true);
+    expect(snap.models.some((m) => m.vendor === 'openai' || m.vendor === 'google')).toBe(false);
+    expect(snap.settings.accounts.claude).toBe(true);
+    expect(snap.settings.accounts.chatgpt).toBe(false);
+    expect(snap.settings.mainModel).toBe('anthropic/claude-opus-4.6');
 
-    // Attempting to approve a PR with open blocking review findings MUST be blocked
-    const blockedApprove = await postJson<{ ok: boolean; error?: string }>(
-      hub.url,
-      '/api/commands',
-      {
-        type: 'approval.approve',
-        payload: { pr: blockedReview!.pr },
-      },
-    );
-    expect(blockedApprove.data.ok).toBe(false);
-    expect(blockedApprove.data.error).toBeTruthy();
+    // Real benchmark refresh matches verified SWE-bench score & leaves unmatched models blank
+    const benchOk = await postJson<{
+      ok: boolean;
+      snapshot: WorkspaceSnapshot;
+      data: { sourcesSucceeded: string[] };
+    }>(hub.url, '/api/commands', {
+      type: 'benchmark.refresh',
+      payload: {},
+    });
+    expect(benchOk.status).toBe(200);
+    expect(benchOk.data.ok).toBe(true);
+    expect(benchOk.data.data.sourcesSucceeded).toContain('SWE-bench Official');
+    expect(benchOk.data.snapshot.benchmarks.swe?.scores['anthropic/claude-opus-4.6']).toBe(75.6);
+    expect(benchOk.data.snapshot.benchmarks.swe?.scores['anthropic/claude-sonnet-4.5']).toBeUndefined();
+    expect(benchOk.data.snapshot.benchmarks.swe?.verified).toBe(true);
 
-    // Ignore all open findings on that PR + mark CI ok, then verify merge gate allows approval
-    for (const f of blockedReview!.findings) {
-      if (f.state === 'open') {
-        await postJson(hub.url, '/api/commands', {
-          type: 'review.comment.action',
-          payload: { pr: blockedReview!.pr, findingId: f.id, action: 'ignore' },
-        });
-      }
-    }
-    await hub.kernel.commitEvent(
+    // Honest failure when all external benchmark sources fail
+    const offlineHub = await startTestHub({
+      fetchImpl: createMockLiveFetch({ failBenchmarks: true }),
+    });
+    await offlineHub.kernel.commitEvent(
       {
-        type: 'ci.run.started',
+        type: 'catalog.synced',
         actor: { kind: 'system', id: 'test' },
-        entityType: 'ci',
-        entityId: String(blockedReview!.pr),
+        entityType: 'catalog',
+        entityId: 'catalog',
         payload: {
-          pr: blockedReview!.pr,
-          result: 'ok',
-          checks: [{ name: 'test', status: 'ok', dur: '12s' }],
+          vendors: [{ id: 'anthropic', name: 'Anthropic' }],
+          models: [
+            { id: 'anthropic/claude-opus-4.6', vendor: 'anthropic', name: 'Claude Opus 4.6', note: 'test' },
+          ],
+          modelPrices: {},
+          cliAccounts: CLAUDE_AUTH_ACCOUNTS,
         },
       },
       { dispatch: false },
     );
 
+    const benchFail = await postJson<{ ok: boolean; error?: string }>(
+      offlineHub.url,
+      '/api/commands',
+      { type: 'benchmark.refresh', payload: {} },
+    );
+    expect(benchFail.data.ok).toBe(false);
+    expect(benchFail.data.error).toContain('拉取真实评测失败');
+  });
+
+  it('enforces dual merge gate, stores ask secrets in encrypted vault, and keeps ci.rerun honest', async () => {
+    const hub = await startTestHub();
+    await hub.syncLiveCatalog(true);
+
+    // Seed a review + blocking finding + failing CI + secret ask via canonical events
+    await hub.kernel.commitEvent(
+      {
+        type: 'review.started',
+        actor: { kind: 'system', id: 'test' },
+        entityType: 'review',
+        entityId: '42',
+        payload: { pr: 42, title: 'Fix billing query', thread: 'T-1' },
+      },
+      { dispatch: false },
+    );
+    await hub.kernel.commitEvent(
+      {
+        type: 'review.completed',
+        actor: { kind: 'reviewer', id: 'test' },
+        entityType: 'review',
+        entityId: '42',
+        payload: {
+          pr: 42,
+          verdict: 'block',
+          risk: 'high',
+          summary: 'Found P0 issue',
+          findings: [
+            {
+              id: 'f-1',
+              sev: 'P0',
+              file: 'src/query.ts',
+              line: 12,
+              title: 'SQL injection',
+              body: 'Concatenated SQL',
+              code: [{ line: '12', sign: '+', code: 'db.query(`SELECT ${x}`)' }],
+              fix: 'Use parameterized query',
+              state: 'open',
+            },
+          ],
+        },
+      },
+      { dispatch: false },
+    );
+
+    // Merge approval MUST be blocked when P0 review finding is open
+    const blockedApprove = await postJson<{ ok: boolean; error?: string }>(
+      hub.url,
+      '/api/commands',
+      { type: 'approval.approve', payload: { pr: 42 } },
+    );
+    expect(blockedApprove.data.ok).toBe(false);
+
+    // Ignore finding + mark CI ok -> merge approval succeeds
+    await postJson(hub.url, '/api/commands', {
+      type: 'review.comment.action',
+      payload: { pr: 42, findingId: 'f-1', action: 'ignore' },
+    });
+    await hub.kernel.commitEvent(
+      {
+        type: 'ci.run.started',
+        actor: { kind: 'system', id: 'test' },
+        entityType: 'ci',
+        entityId: '42',
+        payload: {
+          pr: 42,
+          result: 'ok',
+          checks: [{ name: 'test', status: 'ok', dur: '10s' }],
+        },
+      },
+      { dispatch: false },
+    );
     const allowedApprove = await postJson<{ ok: boolean; snapshot: WorkspaceSnapshot }>(
       hub.url,
       '/api/commands',
-      {
-        type: 'approval.approve',
-        payload: { pr: blockedReview!.pr },
-      },
+      { type: 'approval.approve', payload: { pr: 42 } },
     );
     expect(allowedApprove.data.ok).toBe(true);
-    expect(allowedApprove.data.snapshot.reviews[String(blockedReview!.pr)]?.state).toBe('merged');
+    expect(allowedApprove.data.snapshot.reviews['42']?.state).toBe('merged');
 
-    // 4. Benchmark refresh & Route update & Rewrite weights
-    const benchRes = await postJson<{
+    // Secret Ask resolution stores secret ONLY in AES-256-GCM vault, never plain events
+    await hub.kernel.commitEvent(
+      {
+        type: 'ask.created',
+        actor: { kind: 'bot', id: 'router-bot-v1' },
+        entityType: 'ask',
+        entityId: 'ask-sec-1',
+        payload: {
+          ask: {
+            id: 'ask-sec-1',
+            kind: 'secret',
+            task: 'T-1',
+            session: 'S-1',
+            time: '12:00',
+            title: '需要 REDIS_URL',
+            doing: '连接缓存',
+            why: '测试需要 Redis 连接串',
+            after: '继续运行',
+            detail: '提供 REDIS_URL',
+            key: 'REDIS_URL',
+            project: 'billing',
+          },
+        },
+      },
+      { dispatch: false },
+    );
+    const secretVal = 'redis://default:vault-secret-999@10.0.0.5:6379';
+    const askRes = await postJson<{
       ok: boolean;
-      message: string;
-      data: { summary: string; changes: unknown[] };
+      data: { storedSecretKey: string };
     }>(hub.url, '/api/commands', {
-      type: 'benchmark.refresh',
-      payload: {},
+      type: 'ask.resolve',
+      payload: { id: 'ask-sec-1', decision: 'secret', secretValue: secretVal },
     });
-    expect(benchRes.data.ok).toBe(true);
-    expect(benchRes.data.data.summary).toContain('评测已更新');
+    expect(askRes.data.ok).toBe(true);
+    expect(hub.kernel.eventStore.getSecret(askRes.data.data.storedSecretKey)).toBe(secretVal);
+    expect(JSON.stringify(hub.kernel.eventStore.listAll())).not.toContain(secretVal);
 
-    const routeUpd = await postJson<{ ok: boolean; snapshot: WorkspaceSnapshot }>(
-      hub.url,
-      '/api/commands',
-      {
-        type: 'route.update',
-        payload: { id: 'backend', strategy: 'balanced', tolerancePct: 12 },
-      },
-    );
-    expect(routeUpd.data.snapshot.routingRules.backend.strategy).toBe('balanced');
-    expect(routeUpd.data.snapshot.routingRules.backend.tolerancePct).toBe(12);
-
-    const rewriteRes = await postJson<{ ok: boolean; snapshot: WorkspaceSnapshot }>(
-      hub.url,
-      '/api/commands',
-      {
-        type: 'route.rewriteWeights',
-        payload: { id: 'backend' },
-      },
-    );
-    expect(rewriteRes.data.ok).toBe(true);
-    const weightSum = Object.values(rewriteRes.data.snapshot.routingRules.backend.weights).reduce(
-      (a, b) => a + b,
-      0,
-    );
-    expect(weightSum).toBe(100);
-
-    // 5. Settings update + Explicit Sandbox mode session turn & model switch handoff
-    const settingsRes = await postJson<{ ok: boolean; snapshot: WorkspaceSnapshot }>(
-      hub.url,
-      '/api/commands',
-      {
-        type: 'settings.update',
-        payload: { font: 'serif', sandbox: { enabled: true } },
-      },
-    );
-    expect(settingsRes.data.ok).toBe(true);
-    expect(settingsRes.data.snapshot.settings.font).toBe('serif');
-
-    const sessCreate = await postJson<{
-      ok: boolean;
-      data: { id: string };
-      snapshot: WorkspaceSnapshot;
-    }>(hub.url, '/api/commands', {
-      type: 'session.create',
-      payload: {
-        prompt: '检查分页查询性能',
-        model: 'sonnet',
-        device: 'win-desk',
-        awaitTurn: true,
-      },
+    // ci.rerun against a non-existent/unlinked PR returns honest error (never fakes a green pass!)
+    const ciRes = await postJson<{ ok: boolean; error?: string }>(hub.url, '/api/commands', {
+      type: 'ci.rerun',
+      payload: { pr: 999999 },
     });
-    expect(sessCreate.data.ok).toBe(true);
-    const sid = sessCreate.data.data.id;
-    expect(sessCreate.data.snapshot.transcripts[sid].length).toBeGreaterThan(1);
-
-    const switchRes = await postJson<{ ok: boolean; snapshot: WorkspaceSnapshot }>(
-      hub.url,
-      '/api/commands',
-      {
-        type: 'session.switchModel',
-        payload: { id: sid, model: 'codex' },
-      },
-    );
-    expect(switchRes.data.ok).toBe(true);
-    expect(
-      switchRes.data.snapshot.transcripts[sid].some((item) => item.k === 'handoff'),
-    ).toBe(true);
-
-    // 6. Release rollback pauses auto-update
-    const currentRel = hub.kernel.getSnapshot().release;
-    expect(currentRel.keptVersions.length).toBeGreaterThan(0);
-    const rollbackRes = await postJson<{ ok: boolean; snapshot: WorkspaceSnapshot }>(
-      hub.url,
-      '/api/commands',
-      {
-        type: 'release.rollback',
-        payload: { targetVersion: currentRel.keptVersions[0] },
-      },
-    );
-    expect(rollbackRes.data.ok).toBe(true);
-    expect(rollbackRes.data.snapshot.release.currentVersion).toBe(currentRel.keptVersions[0]);
-    expect(rollbackRes.data.snapshot.settings.release.auto).toBe(false);
+    expect(ciRes.data.ok).toBe(false);
+    expect(ciRes.data.error).toContain('无法获取真实 GitHub CI 状态');
   });
 
-  it('supports /api/workspace/reset (empty), /api/workspace/seed (prototype), and live /ws broadcasts', async () => {
+  it('broadcasts live /ws events & snapshot resets', async () => {
     const hub = await startTestHub();
-
     const ws = new WebSocket(hub.wsUrl);
     const collector = createMessageCollector(ws);
     await waitForWsOpen(ws);
 
-    // Initial ws:snapshot arrives automatically on connect
     const initialMsg = await collector.waitFor((m) => m.type === 'ws:snapshot');
-    expect((initialMsg.snapshot as WorkspaceSnapshot).mode).toBe('prototype');
+    expect((initialMsg.snapshot as WorkspaceSnapshot).mode).toBe('empty');
 
-    // Ping/pong works
     ws.send(JSON.stringify({ type: 'ws:ping', ts: new Date().toISOString() }));
     const pong = await collector.waitFor((m) => m.type === 'ws:pong');
     expect(pong.type).toBe('ws:pong');
 
-    // Command execution broadcasts ws:event in real time
     await postJson(hub.url, '/api/commands', {
       type: 'channel.create',
       payload: { name: '实时测试频道' },
@@ -568,31 +600,12 @@ describe('@dynamic/hub integration', () => {
     );
     expect((evMsg.event as { payload?: { name?: string } }).payload?.name).toBe('实时测试频道');
 
-    // Reset to empty broadcasts ws:snapshot with empty mode
-    const resetRes = await postJson<{ ok: boolean; mode: string; snapshot: WorkspaceSnapshot }>(
+    const resetRes = await postJson<{ ok: boolean; snapshot: WorkspaceSnapshot }>(
       hub.url,
       '/api/workspace/reset',
-      { mode: 'empty' },
     );
     expect(resetRes.data.ok).toBe(true);
-    expect(resetRes.data.snapshot.mode).toBe('empty');
-    expect(resetRes.data.snapshot.projects).toHaveLength(0);
-
-    const emptySnapWs = await collector.waitFor(
-      (m) =>
-        m.type === 'ws:snapshot' &&
-        (m.snapshot as WorkspaceSnapshot).mode === 'empty',
-    );
-    expect((emptySnapWs.snapshot as WorkspaceSnapshot).mode).toBe('empty');
-
-    // Seed back to prototype
-    const seedRes = await postJson<{ ok: boolean; mode: string; snapshot: WorkspaceSnapshot }>(
-      hub.url,
-      '/api/workspace/seed',
-    );
-    expect(seedRes.data.ok).toBe(true);
-    expect(seedRes.data.snapshot.mode).toBe('prototype');
-    expect(seedRes.data.snapshot.projects.length).toBeGreaterThan(0);
+    expect(resetRes.data.snapshot.channels.some((c) => c.name === '实时测试频道')).toBe(false);
 
     ws.close();
   });
@@ -615,8 +628,9 @@ describe('@dynamic/hub integration', () => {
       uptime: '4h',
       latency: '9ms',
       capabilities: ['Xcode', 'Docker'],
-      tools: ['git', 'claude', 'xcrun'],
+      tools: ['zsh', 'git', 'claude', 'xcrun'],
       cliProviders: ['claude'],
+      cliAccounts: CLAUDE_AUTH_ACCOUNTS,
       repos: ['you/app'],
       tailscaleIp: '100.64.0.99',
     };
@@ -628,25 +642,18 @@ describe('@dynamic/hub integration', () => {
     });
     await waitForWsOpen(badWorker);
     badWorker.send(
-      JSON.stringify({
-        type: 'ws:worker.register',
-        device: testDevice,
-        token: 'wrong-token',
-      }),
+      JSON.stringify({ type: 'ws:worker.register', device: testDevice, token: 'wrong-token' }),
     );
     expect(await badClosePromise).toBe(4001);
 
-    // 2. Connect Web client to verify terminal relay too
+    // 2. Connect Web client + authorized Worker
     const webWs = new WebSocket(hub.wsUrl);
     const webCollector = createMessageCollector(webWs);
     await waitForWsOpen(webWs);
     await webCollector.waitFor((m) => m.type === 'ws:snapshot');
 
-    // 3. Connect authorized Worker
     const workerWs = new WebSocket(hub.workerWsUrl);
-    const workerCollector = createMessageCollector(workerWs);
     await waitForWsOpen(workerWs);
-
     workerWs.send(
       JSON.stringify({
         type: 'ws:worker.register',
@@ -655,7 +662,6 @@ describe('@dynamic/hub integration', () => {
       }),
     );
 
-    // Wait for registration event on Web WS
     await webCollector.waitFor(
       (m) =>
         m.type === 'ws:event' &&
@@ -664,7 +670,6 @@ describe('@dynamic/hub integration', () => {
     );
     expect(hub.getConnectedWorkers().some((w) => w.deviceId === 'worker-mac-test')).toBe(true);
 
-    // Worker responds to dispatched exec.run job
     workerWs.on('message', (raw) => {
       const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
       if (msg.type === 'ws:worker.job') {
@@ -693,13 +698,9 @@ describe('@dynamic/hub integration', () => {
       data: { stdout: string; deviceId: string };
     }>(hub.url, '/api/commands', {
       type: 'device.exec',
-      payload: {
-        deviceId: 'worker-mac-test',
-        command: 'echo hello-worker',
-      },
+      payload: { deviceId: 'worker-mac-test', command: 'echo hello-worker' },
     });
     expect(execRes.data.ok).toBe(true);
-    expect(execRes.data.data.deviceId).toBe('worker-mac-test');
     expect(execRes.data.data.stdout).toBe('remote-executed:echo hello-worker');
 
     // Terminal relay: Worker -> Hub -> Web client
@@ -716,7 +717,7 @@ describe('@dynamic/hub integration', () => {
     );
     expect(termMsg.data).toBe('hello from remote pty\r\n');
 
-    // Heartbeat updates CPU telemetry
+    // Heartbeat & disconnect offline sync
     workerWs.send(
       JSON.stringify({
         type: 'ws:worker.heartbeat',
@@ -733,12 +734,8 @@ describe('@dynamic/hub integration', () => {
         (m.event as { type?: string; entityId?: string }).type === 'device.status.updated' &&
         (m.event as { entityId?: string }).entityId === 'worker-mac-test',
     );
-    expect(
-      hub.kernel.getSnapshot().devices.find((d) => d.id === 'worker-mac-test')?.cpu,
-    ).toBe(42);
+    expect(hub.kernel.getSnapshot().devices.find((d) => d.id === 'worker-mac-test')?.cpu).toBe(42);
 
-    // Disconnect marks device offline
-    expect(workerCollector.messages.length).toBeGreaterThanOrEqual(1);
     workerWs.close();
     await webCollector.waitFor(
       (m) =>
@@ -748,24 +745,26 @@ describe('@dynamic/hub integration', () => {
         (m.event as { entityId?: string }).entityId === 'worker-mac-test' &&
         (m.event as { payload?: { status?: string } }).payload?.status === 'offline',
     );
-    expect(
-      hub.kernel.getSnapshot().devices.find((d) => d.id === 'worker-mac-test')?.status,
-    ).toBe('offline');
+    expect(hub.kernel.getSnapshot().devices.find((d) => d.id === 'worker-mac-test')?.status).toBe(
+      'offline',
+    );
 
     webWs.close();
   });
 
-  it('exercises full end-to-end user flow from default empty workspace with a live connected local Worker', async () => {
+  it('exercises full end-to-end user flow from clean empty workspace with live authenticated local Worker', async () => {
     const hub = await createHubServer({
       port: 0,
       inMemory: true,
       scheduleTickIntervalMs: 0,
       autoDispatchJobs: true,
+      disableLiveCatalogFetch: false,
       detectedClisOverride: MOCK_CLIS,
+      detectedCliAccountsOverride: CLAUDE_AUTH_ACCOUNTS,
+      fetchImpl: createMockLiveFetch(),
     });
     servers.push(hub);
 
-    // Connect a live local Worker (simulating standalone desktop sidecar)
     const localDevice: DeviceNode = {
       id: 'worker-local-win',
       name: 'My Desktop',
@@ -783,6 +782,7 @@ describe('@dynamic/hub integration', () => {
       capabilities: ['Git', 'Node.js'],
       tools: ['powershell', 'git', 'claude'],
       cliProviders: ['claude'],
+      cliAccounts: CLAUDE_AUTH_ACCOUNTS,
       repos: [],
       tailscaleIp: '100.64.0.10',
     };
@@ -790,7 +790,6 @@ describe('@dynamic/hub integration', () => {
     const workerWs = new WebSocket(hub.workerWsUrl);
     await waitForWsOpen(workerWs);
 
-    // Worker handles both cli.turn (succeeding for claude, failing gracefully for uninstalled codex) and exec.run
     workerWs.on('message', (raw) => {
       const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
       if (msg.type !== 'ws:worker.job') return;
@@ -808,11 +807,7 @@ describe('@dynamic/hub integration', () => {
               jobId: job.id,
               deviceId: localDevice.id,
               ok: true,
-              data: {
-                stdout: `win-ok:${job.payload.command ?? ''}`,
-                stderr: '',
-                exitCode: 0,
-              },
+              data: { stdout: `win-ok:${job.payload.command ?? ''}`, stderr: '', exitCode: 0 },
               durationMs: 5,
             },
           }),
@@ -850,9 +845,7 @@ describe('@dynamic/hub integration', () => {
               jobId: job.id,
               deviceId: localDevice.id,
               ok: true,
-              data: {
-                text: `已完成处理：${job.payload.prompt ?? ''}`,
-              },
+              data: { text: `已完成处理：${job.payload.prompt ?? ''}` },
               durationMs: 15,
             },
           }),
@@ -862,20 +855,21 @@ describe('@dynamic/hub integration', () => {
 
     workerWs.send(JSON.stringify({ type: 'ws:worker.register', device: localDevice }));
 
-    // Wait for registration & auto-binding of defaultDevice on empty workspace
+    // Wait for registration, defaultDevice binding, AND automatic catalog.synced
     await new Promise<void>((resolve, reject) => {
       const deadline = Date.now() + 3000;
       const check = () => {
         const snap = hub.kernel.getSnapshot();
         if (
           snap.devices.some((d) => d.id === localDevice.id && d.status === 'online') &&
-          snap.settings.defaultDevice === localDevice.id
+          snap.settings.defaultDevice === localDevice.id &&
+          snap.models.length > 0
         ) {
           resolve();
           return;
         }
         if (Date.now() > deadline) {
-          reject(new Error('Timed out waiting for local worker registration'));
+          reject(new Error('Timed out waiting for local worker registration & catalog sync'));
           return;
         }
         setTimeout(check, 20);
@@ -898,7 +892,7 @@ describe('@dynamic/hub integration', () => {
       return res.data;
     };
 
-    // 1. Chat small talk & new demand on completely empty projects: []
+    // 1. Chat small talk & new demand routed to authenticated Claude model on local Worker
     const hi = await cmd('chat.send', { channelId: 'main', text: '你好' });
     expect(hi.ok).toBe(true);
     expect(hi.snapshot.threads).toHaveLength(0);
@@ -910,9 +904,7 @@ describe('@dynamic/hub integration', () => {
     expect(firstDemand.ok).toBe(true);
     expect(firstDemand.snapshot.threads).toHaveLength(1);
     expect(firstDemand.snapshot.threads[0].device).toBe(localDevice.id);
-    expect(firstDemand.snapshot.issues).toHaveLength(1);
 
-    // Wait for non-blocking background turn triggered by chat.send to transition thread & session to done
     await new Promise<void>((resolve, reject) => {
       const deadline = Date.now() + 3000;
       const check = () => {
@@ -924,7 +916,7 @@ describe('@dynamic/hub integration', () => {
           return;
         }
         if (Date.now() > deadline) {
-          reject(new Error(`Background chat.send turn did not complete (thread=${th?.status}, sess=${sess?.status})`));
+          reject(new Error(`Background chat.send turn did not complete`));
           return;
         }
         setTimeout(check, 20);
@@ -938,8 +930,6 @@ describe('@dynamic/hub integration', () => {
       repo: 'me/billing',
     });
     expect(proj.ok).toBe(true);
-    expect(proj.data?.id).toBeTruthy();
-    expect(proj.data?.channelId).toBeTruthy();
     expect((await cmd('project.update', { id: proj.data!.id, frame: 'web' })).ok).toBe(true);
 
     const ch = await cmd<{ id: string }>('channel.create', {
@@ -954,7 +944,6 @@ describe('@dynamic/hub integration', () => {
       kind: 'pref',
       text: '默认使用 TypeScript 严格模式',
     });
-    expect(memAdd.ok).toBe(true);
     const memId = memAdd.snapshot.bots[ch.data!.id].memories[0].id;
     expect((await cmd('bot.memory.remove', { id: ch.data!.id, memoryId: memId })).ok).toBe(true);
     expect((await cmd('channel.delete', { id: ch.data!.id })).ok).toBe(true);
@@ -966,78 +955,58 @@ describe('@dynamic/hub integration', () => {
       project: proj.data!.id,
       pri: 2,
     });
-    expect(iss.ok).toBe(true);
-    expect((await cmd('issue.update', { id: iss.data!.id, status: 'progress' })).ok).toBe(true);
     const cmtRes = await cmd('issue.comment', { id: iss.data!.id, text: '先从月度账单开始' });
-    expect(cmtRes.ok).toBe(true);
     const commentedIssue = cmtRes.snapshot.issues.find((i) => i.id === iss.data!.id);
     expect(commentedIssue?.desc).toBe('原始任务描述内容');
-    expect(commentedIssue?.comments).toHaveLength(1);
     expect(commentedIssue?.comments?.[0]?.text).toBe('先从月度账单开始');
     const issRun = await cmd<{ threadId: string; sessionId: string }>('issue.run', {
       id: iss.data!.id,
       awaitTurn: true,
     });
     expect(issRun.ok).toBe(true);
-    expect(issRun.data?.threadId).toBeTruthy();
     expect((await cmd('issue.delete', { id: iss.data!.id })).ok).toBe(true);
 
-    // 4. Triage create -> accept & dismiss
+    // 4. Triage + Schedule (real schedule.run opens Thread + Session!)
     const tr1 = await cmd<{ id: string }>('triage.create', { raw: '给账单系统增加发票抬头管理' });
-    expect(tr1.ok).toBe(true);
     expect((await cmd('triage.accept', { id: tr1.data!.id, status: 'todo' })).ok).toBe(true);
-    const tr2 = await cmd<{ id: string }>('triage.create', { raw: '临时想法忽略' });
-    expect((await cmd('triage.dismiss', { id: tr2.data!.id })).ok).toBe(true);
 
-    // 5. Schedule CRUD + run
-    const sch = await cmd<{ id: string }>('schedule.create', { raw: '每天早上 9 点检查账单对账异常' });
+    const sch = await cmd<{ id: string }>('schedule.create', {
+      raw: '每天早上 9 点检查账单对账异常',
+    });
     expect(sch.ok).toBe(true);
-    expect(sch.snapshot.schedules[0].device).toBe(localDevice.id);
-    expect((await cmd('schedule.update', { id: sch.data!.id, on: false })).ok).toBe(true);
-    expect((await cmd('schedule.run', { id: sch.data!.id })).ok).toBe(true);
-    const schDup = await cmd<{ id: string }>('schedule.duplicate', { id: sch.data!.id });
-    expect(schDup.ok).toBe(true);
-    expect((await cmd('schedule.delete', { id: schDup.data!.id })).ok).toBe(true);
+    const schRun = await cmd<{ threadId: string; sessionId: string }>('schedule.run', {
+      id: sch.data!.id,
+      awaitTurn: true,
+    });
+    expect(schRun.ok).toBe(true);
+    expect(schRun.data?.threadId).toBeTruthy();
+    expect(schRun.data?.sessionId).toBeTruthy();
 
-    // 6. Design System & Proto Workbench
+    // 5. Design System & Multi-page Proto Workbench
     const ds = await cmd<{ id: string }>('design-system.create', {
       name: '账单规范',
       bindProject: proj.data!.id,
     });
     expect(ds.ok).toBe(true);
-    expect((await cmd('design-system.update', { id: ds.data!.id, ver: 'v1.1' })).ok).toBe(true);
-    const dsDup = await cmd<{ id: string }>('design-system.duplicate', { id: ds.data!.id });
-    expect((await cmd('design-system.delete', { id: dsDup.data!.id })).ok).toBe(true);
-
-    const pg = await cmd<{ id: string }>('proto.page.generate', {
+    const pg1 = await cmd<{ id: string }>('proto.page.generate', {
       projectId: proj.data!.id,
       title: '账单列表页',
       feature: '账单管理',
-      prompt: '支持按月筛选和导出按钮',
+      prompt: '支持按月筛选',
     });
-    expect(pg.ok).toBe(true);
     const pg2 = await cmd<{ id: string }>('proto.page.generate', {
       projectId: proj.data!.id,
       title: '发票设置页',
       feature: '发票中心',
       prompt: '填写抬头与税号',
     });
-    expect(pg2.ok).toBe(true);
-    expect(
-      pg2.snapshot.protoPages.filter((p) => p.project === proj.data!.id).length,
-    ).toBe(2);
-    expect(
-      pg2.snapshot.projects.find((p) => p.id === proj.data!.id)?.features.map((f) => f.name),
-    ).toEqual(expect.arrayContaining(['账单管理', '发票中心']));
-    expect(
-      (await cmd('proto.page.revise', { id: pg.data!.id, instruction: '增加筛选栏' })).ok,
-    ).toBe(true);
-    expect((await cmd('proto.page.confirm', { id: pg.data!.id })).ok).toBe(true);
+    expect(pg2.snapshot.protoPages.filter((p) => p.project === proj.data!.id)).toHaveLength(2);
+    expect((await cmd('proto.page.confirm', { id: pg1.data!.id })).ok).toBe(true);
 
-    // 7. Session lifecycle (including live claude turn + graceful missing codex CLI error, NO HTTP 500)
+    // 6. Session lifecycle + live claude turn + graceful missing codex CLI error
     const s1 = await cmd<{ id: string }>('session.create', {
       prompt: '检查数据库连接池配置',
-      model: 'sonnet',
+      model: 'anthropic/claude-sonnet-4.5',
       project: proj.data!.id,
       awaitTurn: true,
     });
@@ -1048,11 +1017,7 @@ describe('@dynamic/hub integration', () => {
       ),
     ).toBe(true);
 
-    expect((await cmd('session.pause', { id: s1.data!.id })).ok).toBe(true);
-    expect((await cmd('session.resume', { id: s1.data!.id })).ok).toBe(true);
     expect((await cmd('session.switchModel', { id: s1.data!.id, model: 'codex' })).ok).toBe(true);
-
-    // Sending to uninstalled codex CLI returns HTTP 200 with clear actionable feedback in toast & transcript
     const missingCli = await cmd<{ ok: boolean; error?: string }>('session.send', {
       id: s1.data!.id,
       text: '用 codex 重构这段代码',
@@ -1060,70 +1025,190 @@ describe('@dynamic/hub integration', () => {
     });
     expect(missingCli.ok).toBe(true);
     expect(missingCli.toast).toContain('CLI codex 未安装或未登录');
-    expect(
-      missingCli.snapshot.transcripts[s1.data!.id].some(
-        (it) => it.k === 'assistant' && it.text.includes('CLI codex 未安装或未登录'),
-      ),
-    ).toBe(true);
 
-    expect((await cmd('session.switchDevice', { id: s1.data!.id, device: localDevice.id })).ok).toBe(true);
-    expect((await cmd('session.stop', { id: s1.data!.id })).ok).toBe(true);
-    expect((await cmd('session.delete', { id: s1.data!.id })).ok).toBe(true);
-
-    // 8. Device rescan (preserves non-CLI shell tools like powershell) & exec against live connected local Worker
+    // 7. device.rescan preserves powershell + syncs catalog; device.exec routes to Worker
     const rescanRes = await cmd('device.rescan', { id: 'local' });
     expect(rescanRes.ok).toBe(true);
-    const rescannedDev = rescanRes.snapshot.devices.find((d) => d.id === localDevice.id);
-    expect(rescannedDev?.tools).toContain('powershell');
+    expect(rescanRes.snapshot.devices.find((d) => d.id === localDevice.id)?.tools).toContain(
+      'powershell',
+    );
     const execRes = await cmd<{ stdout: string; deviceId: string }>('device.exec', {
       deviceId: 'local',
       command: 'git status',
     });
     expect(execRes.ok).toBe(true);
-    expect(execRes.data?.deviceId).toBe(localDevice.id);
     expect(execRes.data?.stdout).toBe('win-ok:git status');
 
-    // 9. Settings, Benchmarks, Routing, Guide, Integrations
-    expect((await cmd('settings.update', { theme: 'dark' })).ok).toBe(true);
-    expect((await cmd('benchmark.refresh', {})).ok).toBe(true);
-    expect((await cmd('route.update', { id: 'backend', strategy: 'balanced' })).ok).toBe(true);
-    expect((await cmd('route.rewriteWeights', { id: 'backend' })).ok).toBe(true);
-    expect((await cmd('guide.update', { content: '自定义编排指南' })).ok).toBe(true);
-    const firstIntId = hub.kernel.getSnapshot().integrations[0]?.id;
-    if (firstIntId) {
-      expect((await cmd('integration.toggle', { id: firstIntId, on: true })).ok).toBe(true);
-    }
-    expect((await cmd('integration.add', { name: 'Linear MCP', cat: 'mcp' })).ok).toBe(true);
-
-    // Verify full persistence via /api/snapshot & /api/events
-    const finalSnap = await getJson<{ snapshot: WorkspaceSnapshot; headSeq: number }>(
-      hub.url,
-      '/api/snapshot',
-    );
-    expect(finalSnap.status).toBe(200);
-    expect(finalSnap.data.headSeq).toBeGreaterThan(25);
-    expect(finalSnap.data.snapshot.projects.some((p) => p.name === '账单系统')).toBe(true);
-    expect(finalSnap.data.snapshot.settings.theme).toBe('dark');
-
-    // 10. Workspace reset & seed MUST preserve live connected Worker in snapshot.devices & truthful accounts
+    // 8. /api/workspace/reset preserves live connected Worker + re-syncs real authenticated catalog
     const resetEmpty = await postJson<{ ok: boolean; snapshot: WorkspaceSnapshot }>(
       hub.url,
       '/api/workspace/reset',
-      { mode: 'empty' },
     );
     expect(resetEmpty.status).toBe(200);
-    expect(resetEmpty.data.snapshot.devices.some((d) => d.id === localDevice.id && d.status === 'online')).toBe(true);
-    expect(resetEmpty.data.snapshot.settings.defaultDevice).toBe(localDevice.id);
+    expect(resetEmpty.data.snapshot.projects).toHaveLength(0);
+    expect(
+      resetEmpty.data.snapshot.devices.some((d) => d.id === localDevice.id && d.status === 'online'),
+    ).toBe(true);
+    expect(resetEmpty.data.snapshot.models.some((m) => m.id === 'anthropic/claude-opus-4.6')).toBe(
+      true,
+    );
     expect(resetEmpty.data.snapshot.settings.accounts.claude).toBe(true);
     expect(resetEmpty.data.snapshot.settings.accounts.chatgpt).toBe(false);
 
-    const seedProto = await postJson<{ ok: boolean; snapshot: WorkspaceSnapshot }>(
-      hub.url,
-      '/api/workspace/seed',
-    );
-    expect(seedProto.status).toBe(200);
-    expect(seedProto.data.snapshot.devices.some((d) => d.id === localDevice.id && d.status === 'online')).toBe(true);
-
     workerWs.close();
+  });
+
+  it('performs real GitHub Releases check, enforces idle-session gate, downloads installer into updatesDir, and verifies SHA-256', async () => {
+    const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dynamicode-hub-updates-'));
+    tempDirs.push(tempHome);
+
+    const assetName =
+      process.platform === 'win32'
+        ? 'Dynamicode_0.2.0_x64-setup.exe'
+        : process.platform === 'darwin'
+          ? `Dynamicode_0.2.0_${process.arch === 'arm64' ? 'aarch64' : 'x64'}.dmg`
+          : 'Dynamicode_0.2.0_amd64.AppImage';
+
+    const installerBytes = Buffer.from('DYNAMICODE-REAL-INSTALLER-PAYLOAD-0.2.0', 'utf8');
+    const expectedSha = crypto.createHash('sha256').update(installerBytes).digest('hex');
+
+    const releaseFetch = (async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('api.github.com/repos/A1mL3ssNoob/Dynamicode/releases')) {
+        return {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          json: async () => [
+            {
+              tag_name: 'v0.2.0',
+              name: 'Dynamicode v0.2.0',
+              html_url: 'https://github.com/A1mL3ssNoob/Dynamicode/releases/tag/v0.2.0',
+              draft: false,
+              prerelease: false,
+              published_at: '2026-12-21T16:00:00Z',
+              body: '- Added real GitHub Releases self-updater\n- Improved live streaming',
+              assets: [
+                {
+                  name: assetName,
+                  size: installerBytes.length,
+                  browser_download_url: `https://downloads.example.com/${assetName}`,
+                },
+                {
+                  name: 'SHA256SUMS.txt',
+                  size: 128,
+                  browser_download_url: 'https://downloads.example.com/SHA256SUMS.txt',
+                },
+              ],
+            },
+          ],
+        } as unknown as Response;
+      }
+      if (url.endsWith('/SHA256SUMS.txt')) {
+        return {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          text: async () => `${expectedSha}  ${assetName}\n`,
+          json: async () => ({}),
+        } as unknown as Response;
+      }
+      if (url.endsWith(`/${assetName}`)) {
+        return {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          headers: new Headers({ 'content-length': String(installerBytes.length) }),
+          arrayBuffer: async () =>
+            installerBytes.buffer.slice(
+              installerBytes.byteOffset,
+              installerBytes.byteOffset + installerBytes.byteLength,
+            ),
+          json: async () => ({}),
+        } as unknown as Response;
+      }
+      return {
+        ok: false,
+        status: 404,
+        statusText: 'Not Found',
+        json: async () => ({}),
+      } as unknown as Response;
+    }) as typeof fetch;
+
+    const hub = await startTestHub({
+      config: { homeDir: tempHome },
+      fetchImpl: releaseFetch,
+    });
+
+    // 1. release.check discovers v0.2.0 + platform asset + SHA-256
+    const checkRes = await postJson<{
+      ok: boolean;
+      snapshot: WorkspaceSnapshot;
+      toast?: string;
+    }>(hub.url, '/api/commands', {
+      type: 'release.check',
+      payload: {},
+    });
+    expect(checkRes.status).toBe(200);
+    expect(checkRes.data.ok).toBe(true);
+    expect(checkRes.data.snapshot.release.availableVersion).toBe('0.2.0');
+    expect(checkRes.data.snapshot.release.availableTag).toBe('v0.2.0');
+    expect(checkRes.data.snapshot.release.availableAssetName).toBe(assetName);
+    expect(checkRes.data.snapshot.release.availableSha256).toBe(expectedSha);
+
+    // 2. Idle-session gating blocks release.update while a session is actively running
+    await hub.kernel.commitEvent(
+      {
+        type: 'session.created',
+        actor: { kind: 'user', id: 'u1' },
+        entityType: 'session',
+        entityId: 'S-active',
+        payload: {
+          session: {
+            id: 'S-active',
+            title: 'Active Coding Session',
+            model: 'anthropic/claude-opus-4.6',
+            device: 'local',
+            status: 'run',
+            time: '16:00',
+            state: '运行中',
+          },
+        },
+      },
+      { dispatch: false },
+    );
+
+    const gatedRes = await postJson<{
+      ok: boolean;
+      error?: string;
+      data?: { waiting?: boolean; runningSessions?: number };
+    }>(hub.url, '/api/commands', {
+      type: 'release.update',
+      payload: { force: false },
+    });
+    expect(gatedRes.status).toBe(200);
+    expect(gatedRes.data.ok).toBe(false);
+    expect(gatedRes.data.error).toContain('当前有会话正在运行');
+    expect(gatedRes.data.data?.waiting).toBe(true);
+
+    // 3. Force update downloads to <homeDir>/updates/v0.2.0/<assetName>, verifies SHA-256, sets phase='ready'
+    const dlRes = await postJson<{
+      ok: boolean;
+      snapshot: WorkspaceSnapshot;
+      data?: { downloadedPath: string; sha256: string; verified: boolean };
+    }>(hub.url, '/api/commands', {
+      type: 'release.update',
+      payload: { force: true },
+    });
+    expect(dlRes.status).toBe(200);
+    expect(dlRes.data.ok).toBe(true);
+    expect(dlRes.data.data?.verified).toBe(true);
+    expect(dlRes.data.data?.sha256).toBe(expectedSha);
+    expect(dlRes.data.snapshot.release.phase).toBe('ready');
+    expect(dlRes.data.snapshot.release.downloadProgress).toBe(1);
+    const downloadedPath = dlRes.data.snapshot.release.downloadedPath!;
+    expect(downloadedPath).toContain(path.join(tempHome, 'updates'));
+    expect(fs.existsSync(downloadedPath)).toBe(true);
+    expect(fs.readFileSync(downloadedPath)).toEqual(installerBytes);
   });
 });

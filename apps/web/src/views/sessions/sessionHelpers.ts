@@ -52,7 +52,7 @@ let sessionUiState: SessionUiState = {
   renamingSessionId: null,
   showArchivedSessions: false,
   typingSessionId: null,
-  newSessionModel: 'sonnet',
+  newSessionModel: '',
   newSessionDevice: '',
   newSessionProject: '',
   viewEpoch: 0,

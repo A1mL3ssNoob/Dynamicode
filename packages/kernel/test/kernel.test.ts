@@ -5,8 +5,10 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   WorkspaceSnapshotSchema,
   type CanonicalEvent,
+  type CliAccountStatus,
   type EventActor,
   type HandoffPacket,
+  type ModelBenchmark,
   type OrchestratorEngine,
   type UiEmission,
 } from '@dynamic/protocol';
@@ -23,7 +25,7 @@ import {
 
 const USER_ACTOR: EventActor = { kind: 'user', id: 'u-1', name: '你' };
 const BOT_ACTOR: EventActor = { kind: 'bot', id: 'main', name: '主 Bot' };
-const SYSTEM_ACTOR: EventActor = { kind: 'system', id: 'kernel', name: 'Kernel' };
+const SYSTEM_ACTOR: EventActor = { kind: 'system', id: 'kernel', name: 'Dynamicode Kernel' };
 
 const tempDirs: string[] = [];
 
@@ -69,7 +71,7 @@ describe('Kernel Config & Side-by-Side Stable/Dev Isolation', () => {
     expect(stable.serviceName).not.toBe(dev.serviceName);
   });
 
-  it('respects DYNAMIC_HOME, DYNAMIC_PORT, DYNAMIC_SERVICE_NAME, and DYNAMIC_SEED_MODE env vars', () => {
+  it('respects DYNAMIC_HOME, DYNAMIC_PORT, DYNAMIC_SERVICE_NAME, and rejects removed prototype seed mode', () => {
     const fakeHome = path.resolve(os.tmpdir(), 'dynamic-env-home');
     const cfg = resolveKernelConfig(
       {},
@@ -78,7 +80,7 @@ describe('Kernel Config & Side-by-Side Stable/Dev Isolation', () => {
         DYNAMIC_HOME: '~/custom-dynamic-dev',
         DYNAMIC_PORT: '6180',
         DYNAMIC_SERVICE_NAME: 'my-ade-dev',
-        DYNAMIC_SEED_MODE: 'prototype',
+        DYNAMIC_SEED_MODE: 'empty',
       },
       fakeHome,
     );
@@ -87,7 +89,11 @@ describe('Kernel Config & Side-by-Side Stable/Dev Isolation', () => {
     expect(cfg.dbPath).toBe(path.join(fakeHome, 'custom-dynamic-dev', 'dynamic.db'));
     expect(cfg.port).toBe(6180);
     expect(cfg.serviceName).toBe('my-ade-dev');
-    expect(cfg.seedMode).toBe('prototype');
+    expect(cfg.seedMode).toBe('empty');
+
+    expect(() =>
+      resolveKernelConfig({}, { DYNAMIC_SEED_MODE: 'prototype' }, fakeHome),
+    ).toThrow(/Invalid DYNAMIC_SEED_MODE/);
   });
 
   it('creates directories and performs pre-migration SQLite backups on disk', () => {
@@ -150,7 +156,6 @@ describe('EventStore (node:sqlite)', () => {
       expect(store.listSince(0, 1)).toHaveLength(1);
       expect(store.listByEntity('project', 'proj-alpha')).toHaveLength(1);
 
-      // Encrypted secrets vault in kv_meta
       store.setSecret('REDIS_URL', 'redis://127.0.0.1:6379/0');
       const rawMeta = store.getMeta('secret:REDIS_URL');
       expect(rawMeta).not.toBeNull();
@@ -170,13 +175,102 @@ describe('EventStore (node:sqlite)', () => {
 });
 
 describe('Projection Determinism & Full Domain Coverage', () => {
-  it('applies mutations across all domains and reproduces identical state after dropping snapshot and replaying', async () => {
+  it('builds full workspace via canonical events and reproduces identical state after dropping snapshot and replaying', async () => {
     const host = new KernelHost({
-      config: { dbPath: ':memory:', seedMode: 'prototype' },
+      config: { dbPath: ':memory:' },
     });
 
     try {
-      // 1. Project & Channel & Bot & Chat
+      // 0. Sync real authenticated catalog first
+      const cliAccounts: CliAccountStatus[] = [
+        {
+          provider: 'claude',
+          cliName: 'claude',
+          installed: true,
+          authenticated: true,
+          accountLabel: 'dev@example.com',
+          planTier: 'max_5x',
+          version: '2.1.0',
+          checkedAt: '2026-12-21T10:00:00.000Z',
+        },
+        {
+          provider: 'github',
+          cliName: 'gh',
+          installed: true,
+          authenticated: true,
+          accountLabel: 'octocat',
+          version: '2.65.0',
+          checkedAt: '2026-12-21T10:00:00.000Z',
+        },
+      ];
+      await host.commitEvent({
+        type: 'catalog.synced',
+        actor: SYSTEM_ACTOR,
+        entityType: 'catalog',
+        entityId: 'catalog',
+        payload: {
+          vendors: [{ id: 'anthropic', name: 'Anthropic' }],
+          models: [
+            {
+              id: 'anthropic/claude-sonnet-4.5',
+              vendor: 'anthropic',
+              name: 'Claude Sonnet 4.5',
+              note: 'Anthropic 官方模型',
+              cliModelId: 'claude-sonnet-4-5',
+              contextWindow: 200000,
+              source: 'https://openrouter.ai/api/v1/models',
+            },
+            {
+              id: 'anthropic/claude-opus-4.5',
+              vendor: 'anthropic',
+              name: 'Claude Opus 4.5',
+              note: 'Anthropic 旗舰模型',
+              cliModelId: 'claude-opus-4-5',
+              contextWindow: 200000,
+              source: 'https://openrouter.ai/api/v1/models',
+            },
+          ],
+          modelPrices: {
+            'anthropic/claude-sonnet-4.5': {
+              modelId: 'anthropic/claude-sonnet-4.5',
+              inputPerM: 3,
+              cacheReadPerM: 0.3,
+              outputPerM: 15,
+            },
+            'anthropic/claude-opus-4.5': {
+              modelId: 'anthropic/claude-opus-4.5',
+              inputPerM: 15,
+              cacheReadPerM: 1.5,
+              outputPerM: 75,
+            },
+          },
+          cliAccounts,
+          mode: 'live',
+        },
+      });
+
+      // 1. Project, Design System, Channel, Bot & Chat
+      await host.commitEvent({
+        type: 'design-system.created',
+        actor: USER_ACTOR,
+        entityType: 'design-system',
+        entityId: 'ds-base',
+        payload: { name: '基础规范', ver: 'v1.0', platform: 'Web' },
+      });
+      await host.commitEvent({
+        type: 'design-system.created',
+        actor: USER_ACTOR,
+        entityType: 'design-system',
+        entityId: 'ds-lab',
+        payload: { duplicateFromId: 'ds-base', name: 'Lab 规范' },
+      });
+      await host.commitEvent({
+        type: 'design-system.updated',
+        actor: USER_ACTOR,
+        entityType: 'design-system',
+        entityId: 'ds-lab',
+        payload: { tokens: { radius: 10 } },
+      });
       await host.commitEvent({
         type: 'project.created',
         actor: USER_ACTOR,
@@ -189,7 +283,7 @@ describe('Projection Determinism & Full Domain Coverage', () => {
         actor: USER_ACTOR,
         entityType: 'project',
         entityId: 'lab',
-        payload: { repo: 'you/ai-lab', ds: 'ds-ade' },
+        payload: { repo: 'you/ai-lab', ds: 'ds-lab' },
       });
       await host.commitEvent({
         type: 'channel.created',
@@ -215,7 +309,7 @@ describe('Projection Determinism & Full Domain Coverage', () => {
           color: 'purple',
           report: 'step',
           tone: 'detail',
-          model: 'opus',
+          model: 'anthropic/claude-opus-4.5',
           presets: ['science'],
           rules: ['实验可复现'],
         },
@@ -235,20 +329,21 @@ describe('Projection Determinism & Full Domain Coverage', () => {
         payload: { k: 'user', text: '跑一下微内核基准测试' },
       });
 
-      // 2. Thread, Session, Transcript, Model/Device Switch
+      // 2. Thread, Session, Transcript, Model/Device Switch, Ask & Synced Merge Approval
       await host.commitEvent({
         type: 'thread.created',
         actor: BOT_ACTOR,
         entityType: 'thread',
-        entityId: 'T-143',
+        entityId: 'T-1',
         payload: {
           title: '微内核基准测试',
           channel: 'lab-ch',
           project: 'lab',
-          model: 'opus',
-          device: 'mac-mini',
+          model: 'anthropic/claude-sonnet-4.5',
+          device: 'win-local',
+          pr: 12,
           brief: {
-            taskId: 'T-143',
+            taskId: 'T-1',
             quote: '跑一下微内核基准测试',
             reason: '性能验证',
             summary: ['目标：验证回放耗时'],
@@ -259,12 +354,12 @@ describe('Projection Determinism & Full Domain Coverage', () => {
         type: 'session.created',
         actor: BOT_ACTOR,
         entityType: 'session',
-        entityId: 'S-205',
+        entityId: 'S-1',
         payload: {
-          thread: 'T-143',
-          title: 'S-205 基准测试',
-          model: 'opus',
-          device: 'mac-mini',
+          thread: 'T-1',
+          title: 'S-1 基准测试',
+          model: 'anthropic/claude-sonnet-4.5',
+          device: 'win-local',
           cliProvider: 'claude',
           sandbox: 'workspace-write',
         },
@@ -273,84 +368,173 @@ describe('Projection Determinism & Full Domain Coverage', () => {
         type: 'transcript.entry.appended',
         actor: BOT_ACTOR,
         entityType: 'transcript',
-        entityId: 'S-205',
-        payload: { id: 'tr-205-1', k: 'assistant', text: '正在初始化' },
+        entityId: 'S-1',
+        payload: { id: 'tr-1-1', k: 'assistant', text: '正在初始化' },
       });
       await host.commitEvent({
         type: 'transcript.entry.updated',
         actor: BOT_ACTOR,
         entityType: 'transcript',
-        entityId: 'S-205',
-        payload: { itemId: 'tr-205-1', appendText: '…完成！' },
+        entityId: 'S-1',
+        payload: { itemId: 'tr-1-1', appendText: '…完成！' },
       });
       await host.commitEvent({
         type: 'session.paused',
         actor: USER_ACTOR,
         entityType: 'session',
-        entityId: 'S-205',
+        entityId: 'S-1',
         payload: {},
       });
       await host.commitEvent({
         type: 'session.resumed',
         actor: USER_ACTOR,
         entityType: 'session',
-        entityId: 'S-205',
+        entityId: 'S-1',
         payload: {},
       });
       await host.commitEvent({
         type: 'session.model.switched',
         actor: USER_ACTOR,
         entityType: 'session',
-        entityId: 'S-205',
-        payload: { model: 'codex', cliProvider: 'codex' },
+        entityId: 'S-1',
+        payload: { model: 'anthropic/claude-opus-4.5', cliProvider: 'claude' },
       });
       await host.commitEvent({
         type: 'session.device.switched',
         actor: USER_ACTOR,
         entityType: 'session',
-        entityId: 'S-205',
-        payload: { device: 'win-desk' },
+        entityId: 'S-1',
+        payload: { device: 'mac-mini' },
       });
       await host.commitEvent({
         type: 'thread.timeline.appended',
         actor: BOT_ACTOR,
         entityType: 'thread',
-        entityId: 'T-143',
-        payload: { icon: 'terminal', title: '基准完成：1000 条事件回放 12ms', session: 'S-205' },
+        entityId: 'T-1',
+        payload: { icon: 'terminal', title: '基准完成：1000 条事件回放 12ms', session: 'S-1' },
       });
 
-      // 3. Approval resolution syncing chat/thread/session/issue/review
-      await host.commitEvent({
-        type: 'approval.resolved',
-        actor: USER_ACTOR,
-        entityType: 'approval',
-        entityId: 'ap-128',
-        payload: { decision: 'approve', note: 'LGTM' },
-      });
-
-      // 4. Issue, Triage, Schedule
+      // 3. Issue, Review, CI, Ask & Approval syncing across thread/session/issue/review
       await host.commitEvent({
         type: 'issue.created',
         actor: USER_ACTOR,
         entityType: 'issue',
-        entityId: 'DYN-131',
+        entityId: 'DYN-1',
         payload: {
           title: '补充 SQLite 回放压测',
           project: 'lab',
           pri: 2,
-          subs: ['生成 1000 事件', '校验一致性'],
+          thread: 'T-1',
+          pr: 12,
+          subs: ['生成 1000 事件', '合并到 main'],
         },
       });
       await host.commitEvent({
         type: 'issue.updated',
         actor: USER_ACTOR,
         entityType: 'issue',
-        entityId: 'DYN-131',
+        entityId: 'DYN-1',
         payload: {
           status: 'progress',
           toggleSubtaskIndex: 0,
           addSubtask: '写报告',
           comment: '已完成初版脚本',
+        },
+      });
+      await host.commitEvent({
+        type: 'review.started',
+        actor: SYSTEM_ACTOR,
+        entityType: 'review',
+        entityId: '12',
+        payload: {
+          pr: 12,
+          title: 'PR #12 微内核压测',
+          thread: 'T-1',
+          project: 'lab',
+          repo: 'you/ai-lab',
+          branch: 'agent/t-1',
+          model: 'anthropic/claude-opus-4.5',
+        },
+      });
+      await host.commitEvent({
+        type: 'review.completed',
+        actor: SYSTEM_ACTOR,
+        entityType: 'review',
+        entityId: '12',
+        payload: {
+          pr: 12,
+          verdict: 'ok',
+          risk: 'low',
+          summary: '回放逻辑干净，可以合并',
+          findings: [],
+        },
+      });
+      await host.commitEvent({
+        type: 'ci.run.started',
+        actor: SYSTEM_ACTOR,
+        entityType: 'ci',
+        entityId: '12',
+        payload: {
+          pr: 12,
+          provider: 'GitHub Actions',
+          checks: [{ name: 'test', status: 'run', dur: '—' }],
+        },
+      });
+      await host.commitEvent({
+        type: 'ci.run.updated',
+        actor: SYSTEM_ACTOR,
+        entityType: 'ci',
+        entityId: '12',
+        payload: {
+          pr: 12,
+          result: 'ok',
+          dur: '42s',
+          checks: [{ name: 'test', status: 'ok', dur: '42s' }],
+        },
+      });
+      await host.commitEvent({
+        type: 'ask.created',
+        actor: BOT_ACTOR,
+        entityType: 'ask',
+        entityId: 'ap-12',
+        payload: {
+          kind: 'merge',
+          task: 'T-1',
+          session: 'S-1',
+          title: '合并 PR #12 到 main',
+          doing: 'CI 和审查均通过',
+          why: '合并到 main 是 L2 操作',
+          after: '合并后关闭任务',
+          detail: '测试全过',
+          ci: 12,
+          review: 12,
+        },
+      });
+      await host.commitEvent({
+        type: 'approval.resolved',
+        actor: USER_ACTOR,
+        entityType: 'approval',
+        entityId: 'ap-12',
+        payload: { decision: 'approve', note: 'LGTM' },
+      });
+
+      // 4. Triage, Schedule, Proto Page
+      await host.commitEvent({
+        type: 'triage.created',
+        actor: BOT_ACTOR,
+        entityType: 'triage',
+        entityId: 'tr-1',
+        payload: {
+          raw: '优化日志导出速度',
+          source: '主 Bot',
+          draft: {
+            title: '优化日志导出速度',
+            project: 'lab',
+            pri: 3,
+            labels: ['perf'],
+            desc: '大数据量下分批导出',
+            subs: ['流式写入'],
+          },
         },
       });
       await host.commitEvent({
@@ -380,43 +564,26 @@ describe('Projection Determinism & Full Domain Coverage', () => {
         entityId: 'sch-bench',
         payload: { st: 'ok', sum: '回放一致，0 差异' },
       });
-
-      // 5. CI, Review, Proto, Design System
       await host.commitEvent({
-        type: 'ci.run.started',
-        actor: SYSTEM_ACTOR,
-        entityType: 'ci',
-        entityId: '215',
+        type: 'proto.page.created',
+        actor: BOT_ACTOR,
+        entityType: 'proto',
+        entityId: 'login',
         payload: {
-          pr: 215,
-          provider: 'GitHub Actions',
-          checks: [{ name: 'test', status: 'run', dur: '—' }],
+          project: 'lab',
+          feature: 'auth',
+          name: '登录页',
+          ver: 'v1',
+          state: 'issue',
+          blocks: [{ type: 'btn', arg: '登录', opts: { t: 'd1', radius: 24, m: 1 } }],
+          issues: [{ id: 'd1', text: '按钮圆角应为 10', target: 'd1' }],
         },
-      });
-      await host.commitEvent({
-        type: 'ci.run.updated',
-        actor: SYSTEM_ACTOR,
-        entityType: 'ci',
-        entityId: '215',
-        payload: {
-          pr: 215,
-          result: 'ok',
-          dur: '42s',
-          checks: [{ name: 'test', status: 'ok', dur: '42s' }],
-        },
-      });
-      await host.commitEvent({
-        type: 'review.comment.action',
-        actor: USER_ACTOR,
-        entityType: 'review',
-        entityId: '129',
-        payload: { commentId: 'f-129-1', action: 'fix' },
       });
       await host.commitEvent({
         type: 'proto.page.updated',
         actor: USER_ACTOR,
         entityType: 'proto',
-        entityId: 'orders',
+        entityId: 'login',
         payload: { fixIssueId: 'd1' },
       });
       await host.commitEvent({
@@ -426,29 +593,8 @@ describe('Projection Determinism & Full Domain Coverage', () => {
         entityId: 'login',
         payload: {},
       });
-      await host.commitEvent({
-        type: 'design-system.created',
-        actor: USER_ACTOR,
-        entityType: 'design-system',
-        entityId: 'ds-lab',
-        payload: { duplicateFromId: 'ds-ade', name: 'Lab 规范' },
-      });
-      await host.commitEvent({
-        type: 'design-system.updated',
-        actor: USER_ACTOR,
-        entityType: 'design-system',
-        entityId: 'ds-lab',
-        payload: { tokens: { radius: 10 } },
-      });
 
-      // 6. Device, Integration, Usage, Benchmark, Route, Guide, Release, Settings
-      await host.commitEvent({
-        type: 'device.status.updated',
-        actor: SYSTEM_ACTOR,
-        entityType: 'device',
-        entityId: 'win-book',
-        payload: { status: 'online', cpu: 22, latency: '11 ms' },
-      });
+      // 5. Integrations, Usage, Real Benchmarks, Route, Guide, Release, Settings
       await host.commitEvent({
         type: 'integration.toggled',
         actor: USER_ACTOR,
@@ -462,8 +608,8 @@ describe('Projection Determinism & Full Domain Coverage', () => {
         entityType: 'usage',
         entityId: 'req_test_1',
         payload: {
-          session: 'S-205',
-          model: 'opus',
+          session: 'S-1',
+          model: 'anthropic/claude-sonnet-4.5',
           input: 10000,
           cache: 8000,
           output: 1200,
@@ -472,12 +618,27 @@ describe('Projection Determinism & Full Domain Coverage', () => {
           dur: 22.7,
         },
       });
+      const verifiedBench: ModelBenchmark = {
+        id: 'swe',
+        name: 'SWE-bench Verified',
+        what: '真实开源仓库 issue 修复率',
+        src: 'SWE-bench Official',
+        unit: '%',
+        scores: { 'anthropic/claude-sonnet-4.5': 77.2 },
+        sourceUrl: 'https://www.swebench.com/',
+        fetchedAt: '2026-12-21T10:05:00.000Z',
+        verified: true,
+      };
       await host.commitEvent({
-        type: 'benchmark.refreshed',
-        actor: BOT_ACTOR,
+        type: 'benchmark.updated',
+        actor: SYSTEM_ACTOR,
         entityType: 'benchmark',
-        entityId: 'swe',
-        payload: { scores: { opus: 82.4 }, updatedAt: '11:00' },
+        entityId: 'all',
+        payload: {
+          replace: true,
+          benchmarks: [verifiedBench],
+          fetchedAt: '2026-12-21T10:05:00.000Z',
+        },
       });
       await host.commitEvent({
         type: 'route.updated',
@@ -498,6 +659,13 @@ describe('Projection Determinism & Full Domain Coverage', () => {
         actor: USER_ACTOR,
         entityType: 'release',
         entityId: 'release',
+        payload: { availableVersion: '0.2.0' },
+      });
+      await host.commitEvent({
+        type: 'release.updated',
+        actor: USER_ACTOR,
+        entityType: 'release',
+        entityId: 'release',
         payload: { action: 'update' },
       });
       await host.commitEvent({
@@ -505,53 +673,62 @@ describe('Projection Determinism & Full Domain Coverage', () => {
         actor: USER_ACTOR,
         entityType: 'release',
         entityId: 'release',
-        payload: { targetVersion: '0.9.3' },
+        payload: { targetVersion: '0.1.0' },
       });
       await host.commitEvent({
         type: 'setting.updated',
         actor: USER_ACTOR,
         entityType: 'setting',
         entityId: 'settings',
-        payload: { theme: 'dark', notify: { urgent: false } },
+        payload: { theme: 'dark', notify: { urgent: false }, sandbox: { enabled: true } },
       });
 
       const liveState = host.getSnapshot();
 
-      // Verify schema compliance & key projected outcomes
+      // Verify strict schema compliance & projected outcomes
       expect(() => WorkspaceSnapshotSchema.parse(liveState)).not.toThrow();
       expect(liveState.projects.find((p) => p.id === 'lab')?.repo).toBe('you/ai-lab');
       expect(liveState.bots['lab-ch'].memories).toHaveLength(1);
-      expect(liveState.transcripts['S-205'][0]).toMatchObject({
+      expect(liveState.transcripts['S-1'][0]).toMatchObject({
         k: 'assistant',
         text: '正在初始化…完成！',
       });
-      expect(liveState.sessions.find((s) => s.id === 'S-205')?.model).toBe('codex');
-      expect(liveState.sessions.find((s) => s.id === 'S-205')?.device).toBe('win-desk');
+      expect(liveState.sessions.find((s) => s.id === 'S-1')?.model).toBe(
+        'anthropic/claude-opus-4.5',
+      );
+      expect(liveState.sessions.find((s) => s.id === 'S-1')?.device).toBe('mac-mini');
 
-      // Approval ap-128 synced across thread, session, issue, review
-      expect(liveState.approvals['ap-128'].state).toBe('approved');
-      expect(liveState.threads.find((t) => t.id === 'T-139')?.status).toBe('done');
-      expect(liveState.sessions.find((s) => s.id === 'S-201')?.status).toBe('done');
-      expect(liveState.issues.find((i) => i.id === 'DYN-129')?.status).toBe('done');
-      const dyn131 = liveState.issues.find((i) => i.id === 'DYN-131');
-      expect(dyn131?.desc).toBeUndefined();
-      expect(dyn131?.comments).toHaveLength(1);
-      expect(dyn131?.comments?.[0]).toMatchObject({
-        author: '你',
-        text: '已完成初版脚本',
-      });
-      expect(liveState.reviews['128'].state).toBe('merged');
+      // Approval ap-12 synced across thread, session, issue, review
+      expect(liveState.approvals['ap-12'].state).toBe('approved');
+      expect(liveState.threads.find((t) => t.id === 'T-1')?.status).toBe('done');
+      expect(liveState.sessions.find((s) => s.id === 'S-1')?.status).toBe('done');
+      const dyn1 = liveState.issues.find((i) => i.id === 'DYN-1');
+      expect(dyn1?.status).toBe('done');
+      expect(dyn1?.desc).toBeUndefined();
+      expect(dyn1?.comments).toHaveLength(1);
+      expect(dyn1?.comments?.[0]).toMatchObject({ author: '你', text: '已完成初版脚本' });
+      expect(liveState.reviews['12'].state).toBe('merged');
 
-      // Proto drift fixed & login confirmed
-      expect(liveState.protoPages.find((p) => p.id === 'orders')?.state).toBe('done');
+      // Proto & DS
       expect(liveState.protoPages.find((p) => p.id === 'login')?.state).toBe('done');
       expect(liveState.designSystems.find((d) => d.id === 'ds-lab')?.tokens.radius).toBe(10);
 
-      // Release rolled back & auto-update paused per docs/04
-      expect(liveState.release.currentVersion).toBe('0.9.3');
+      // Verified benchmark persisted
+      expect(liveState.benchmarks.swe).toMatchObject({
+        id: 'swe',
+        verified: true,
+        sourceUrl: 'https://www.swebench.com/',
+        fetchedAt: '2026-12-21T10:05:00.000Z',
+        scores: { 'anthropic/claude-sonnet-4.5': 77.2 },
+      });
+      expect(liveState.settings.benchmarks.updatedAt).toBe('2026-12-21T10:05:00.000Z');
+
+      // Release rolled back & auto-update paused; legacy sandbox field stripped
+      expect(liveState.release.currentVersion).toBe('0.1.0');
       expect(liveState.settings.release.auto).toBe(false);
       expect(liveState.settings.theme).toBe('dark');
       expect(liveState.settings.notify.urgent).toBe(false);
+      expect('sandbox' in (liveState.settings as unknown as Record<string, unknown>)).toBe(false);
 
       // Drop cached snapshot & rebuild strictly from append-only events table
       const rebuiltState = host.rebuildFromEventLog();
@@ -563,7 +740,7 @@ describe('Projection Determinism & Full Domain Coverage', () => {
   });
 
   it('never mutates input state in pure applyEvent()', () => {
-    const host = new KernelHost({ config: { dbPath: ':memory:', seedMode: 'empty' } });
+    const host = new KernelHost({ config: { dbPath: ':memory:' } });
     try {
       const before = host.getSnapshot();
       const beforeCopy = structuredClone(before);
@@ -588,7 +765,7 @@ describe('Projection Determinism & Full Domain Coverage', () => {
   });
 
   it('stores structured issue.comments[] without corrupting issue.desc and replays deterministically', async () => {
-    const host = new KernelHost({ config: { dbPath: ':memory:', seedMode: 'empty' } });
+    const host = new KernelHost({ config: { dbPath: ':memory:' } });
     try {
       await host.commitEvent({
         type: 'issue.created',
@@ -621,24 +798,230 @@ describe('Projection Determinism & Full Domain Coverage', () => {
       const issue = snap.issues.find((i) => i.id === 'DYN-1');
       expect(issue?.desc).toBe('原始描述必须保持干净');
       expect(issue?.comments).toHaveLength(2);
-      expect(issue?.comments?.[0]).toMatchObject({
-        author: '你',
-        text: '第一条评论',
-      });
-      expect(issue?.comments?.[1]).toMatchObject({
-        author: '审核 Bot',
-        text: '第二条结构化评论',
-      });
+      expect(issue?.comments?.[0]).toMatchObject({ author: '你', text: '第一条评论' });
+      expect(issue?.comments?.[1]).toMatchObject({ author: '审核 Bot', text: '第二条结构化评论' });
       expect(host.rebuildFromEventLog()).toEqual(snap);
     } finally {
       host.close();
     }
   });
 
-  it('truthfully syncs settings.accounts from live online devices without faking uninstalled CLIs', async () => {
-    const host = new KernelHost({ config: { dbPath: ':memory:', seedMode: 'empty' } });
+  it('merges all live GitHub Release fields and phases cleanly across checking -> downloading -> ready -> update -> rollback', async () => {
+    const host = new KernelHost({ config: { dbPath: ':memory:' } });
     try {
-      // Clean empty workspace starts with all accounts false
+      expect(host.getSnapshot().release.repo).toBe('A1mL3ssNoob/Dynamicode');
+
+      // 1. Checking
+      await host.commitEvent({
+        type: 'release.updated',
+        actor: SYSTEM_ACTOR,
+        entityType: 'release',
+        entityId: 'release',
+        payload: { phase: 'checking', error: null },
+      });
+      expect(host.getSnapshot().release.phase).toBe('checking');
+
+      // 2. Check completed with real GitHub Release asset + SHA-256
+      await host.commitEvent({
+        type: 'release.updated',
+        actor: SYSTEM_ACTOR,
+        entityType: 'release',
+        entityId: 'release',
+        payload: {
+          repo: 'A1mL3ssNoob/Dynamicode',
+          phase: null,
+          lastCheckedAt: '2026-12-21T16:45:00.000Z',
+          availableVersion: '0.2.0',
+          availableTag: 'v0.2.0',
+          availableUrl: 'https://github.com/A1mL3ssNoob/Dynamicode/releases/tag/v0.2.0',
+          availableAssetName: 'Dynamicode_0.2.0_x64-setup.exe',
+          availableAssetSize: 42_100_000,
+          availableDownloadUrl:
+            'https://github.com/A1mL3ssNoob/Dynamicode/releases/download/v0.2.0/Dynamicode_0.2.0_x64-setup.exe',
+          availableSha256: 'a'.repeat(64),
+          error: null,
+        },
+      });
+      let snap = host.getSnapshot();
+      expect(() => WorkspaceSnapshotSchema.parse(snap)).not.toThrow();
+      expect(snap.release).toMatchObject({
+        repo: 'A1mL3ssNoob/Dynamicode',
+        lastCheckedAt: '2026-12-21T16:45:00.000Z',
+        availableVersion: '0.2.0',
+        availableTag: 'v0.2.0',
+        availableAssetName: 'Dynamicode_0.2.0_x64-setup.exe',
+        availableAssetSize: 42_100_000,
+        availableSha256: 'a'.repeat(64),
+        phase: null,
+        error: null,
+      });
+
+      // 3. Downloading with progress -> Ready with downloadedPath
+      await host.commitEvent({
+        type: 'release.updated',
+        actor: SYSTEM_ACTOR,
+        entityType: 'release',
+        entityId: 'release',
+        payload: { phase: 'downloading', downloadProgress: 0.45 },
+      });
+      expect(host.getSnapshot().release.downloadProgress).toBe(0.45);
+
+      await host.commitEvent({
+        type: 'release.updated',
+        actor: SYSTEM_ACTOR,
+        entityType: 'release',
+        entityId: 'release',
+        payload: {
+          phase: 'ready',
+          downloadProgress: 1,
+          downloadedPath: 'C:\\Users\\test\\.dynamic\\updates\\v0.2.0\\Dynamicode_0.2.0_x64-setup.exe',
+        },
+      });
+      snap = host.getSnapshot();
+      expect(snap.release.phase).toBe('ready');
+      expect(snap.release.downloadProgress).toBe(1);
+      expect(snap.release.downloadedPath).toContain('Dynamicode_0.2.0_x64-setup.exe');
+      expect(() => WorkspaceSnapshotSchema.parse(snap)).not.toThrow();
+
+      // 4. Error phase records error cleanly, then update promotes version & clears stale download metadata
+      await host.commitEvent({
+        type: 'release.updated',
+        actor: SYSTEM_ACTOR,
+        entityType: 'release',
+        entityId: 'release',
+        payload: { phase: 'error', error: 'SHA-256 mismatch' },
+      });
+      expect(host.getSnapshot().release.phase).toBe('error');
+      expect(host.getSnapshot().release.error).toBe('SHA-256 mismatch');
+
+      await host.commitEvent({
+        type: 'release.updated',
+        actor: USER_ACTOR,
+        entityType: 'release',
+        entityId: 'release',
+        payload: { action: 'update' },
+      });
+      snap = host.getSnapshot();
+      expect(snap.release.currentVersion).toBe('0.2.0');
+      expect(snap.release.availableVersion).toBeNull();
+      expect(snap.release.availableTag).toBeUndefined();
+      expect(snap.release.downloadedPath).toBeUndefined();
+      expect(snap.release.downloadProgress).toBeUndefined();
+      expect(snap.release.phase).toBeNull();
+      expect(snap.release.error).toBeNull();
+      expect(() => WorkspaceSnapshotSchema.parse(snap)).not.toThrow();
+
+      // 5. Replay determinism
+      expect(host.rebuildFromEventLog()).toEqual(snap);
+    } finally {
+      host.close();
+    }
+  });
+
+  it('catalog.synced populates only authenticated real models/prices/accounts and reconciles mainModel', async () => {
+    const host = new KernelHost({ config: { dbPath: ':memory:' } });
+    try {
+      const initial = host.getSnapshot();
+      expect(initial.vendors).toEqual([]);
+      expect(initial.models).toEqual([]);
+      expect(initial.benchmarks).toEqual({});
+      expect(initial.settings.mainModel).toBe('');
+      expect(initial.bots.main.workStyle.model).toBe('');
+
+      await host.commitEvent({
+        type: 'catalog.synced',
+        actor: SYSTEM_ACTOR,
+        entityType: 'catalog',
+        entityId: 'catalog',
+        payload: {
+          vendors: [{ id: 'anthropic', name: 'Anthropic' }],
+          models: [
+            {
+              id: 'anthropic/claude-sonnet-4.5',
+              vendor: 'anthropic',
+              name: 'Claude Sonnet 4.5',
+              note: 'Anthropic 官方模型',
+              cliModelId: 'claude-sonnet-4-5',
+              contextWindow: 200000,
+              source: 'https://openrouter.ai/api/v1/models',
+            },
+          ],
+          modelPrices: {
+            'anthropic/claude-sonnet-4.5': {
+              modelId: 'anthropic/claude-sonnet-4.5',
+              inputPerM: 3,
+              cacheReadPerM: 0.3,
+              outputPerM: 15,
+            },
+          },
+          cliAccounts: [
+            {
+              provider: 'claude',
+              cliName: 'claude',
+              installed: true,
+              authenticated: true,
+              accountLabel: 'user@example.com',
+              planTier: 'max_5x',
+              checkedAt: '2026-12-21T12:00:00.000Z',
+            },
+            {
+              provider: 'codex',
+              cliName: 'codex',
+              installed: true,
+              authenticated: false,
+              checkedAt: '2026-12-21T12:00:00.000Z',
+            },
+          ],
+        },
+      });
+
+      const afterSync = host.getSnapshot();
+      expect(afterSync.models).toHaveLength(1);
+      expect(afterSync.settings.accounts).toEqual({
+        claude: true,
+        chatgpt: false,
+        gemini: false,
+        github: false,
+      });
+      expect(afterSync.settings.mainModel).toBe('anthropic/claude-sonnet-4.5');
+      expect(afterSync.bots.main.workStyle.model).toBe('anthropic/claude-sonnet-4.5');
+
+      // When user logs out of all CLIs, models and mainModel clear honestly to empty
+      await host.commitEvent({
+        type: 'catalog.synced',
+        actor: SYSTEM_ACTOR,
+        entityType: 'catalog',
+        entityId: 'catalog',
+        payload: {
+          vendors: [],
+          models: [],
+          modelPrices: {},
+          cliAccounts: [
+            {
+              provider: 'claude',
+              cliName: 'claude',
+              installed: true,
+              authenticated: false,
+              checkedAt: '2026-12-21T12:05:00.000Z',
+            },
+          ],
+        },
+      });
+
+      const afterLogout = host.getSnapshot();
+      expect(afterLogout.models).toEqual([]);
+      expect(afterLogout.settings.accounts.claude).toBe(false);
+      expect(afterLogout.settings.mainModel).toBe('');
+      expect(afterLogout.bots.main.workStyle.model).toBe('');
+      expect(host.rebuildFromEventLog()).toEqual(afterLogout);
+    } finally {
+      host.close();
+    }
+  });
+
+  it('truthfully syncs cliAccounts & settings.accounts from live online devices (authenticated-only when cliAccounts present)', async () => {
+    const host = new KernelHost({ config: { dbPath: ':memory:' } });
+    try {
       expect(host.getSnapshot().settings.accounts).toEqual({
         claude: false,
         chatgpt: false,
@@ -646,7 +1029,7 @@ describe('Projection Determinism & Full Domain Coverage', () => {
         github: false,
       });
 
-      // Register a Windows worker with only claude + gh installed
+      // Register worker reporting cliAccounts where claude is authenticated, codex is installed-but-NOT-logged-in
       await host.commitEvent({
         type: 'device.registered',
         actor: SYSTEM_ACTOR,
@@ -667,23 +1050,51 @@ describe('Projection Determinism & Full Domain Coverage', () => {
             cpu: 10,
             mem: [8, 32],
             disk: [100, 512],
-            capabilities: ['Node 24', 'Claude Code', 'GitHub CLI'],
+            capabilities: ['Node 24', 'Claude Code', 'Codex CLI', 'GitHub CLI'],
             tools: ['node', 'git', 'gh'],
-            cliProviders: ['claude'],
+            cliProviders: ['claude', 'codex'],
+            cliAccounts: [
+              {
+                provider: 'claude',
+                cliName: 'claude',
+                installed: true,
+                authenticated: true,
+                accountLabel: 'real@example.com',
+                planTier: 'max_5x',
+                checkedAt: '2026-12-21T10:00:00.000Z',
+              },
+              {
+                provider: 'codex',
+                cliName: 'codex',
+                installed: true,
+                authenticated: false,
+                checkedAt: '2026-12-21T10:00:00.000Z',
+              },
+              {
+                provider: 'github',
+                cliName: 'gh',
+                installed: true,
+                authenticated: true,
+                accountLabel: 'realuser',
+                checkedAt: '2026-12-21T10:00:00.000Z',
+              },
+            ],
             repos: [],
             uptime: '刚刚',
           },
         },
       });
 
+      // codex is installed but authenticated=false -> chatgpt MUST be false!
       expect(host.getSnapshot().settings.accounts).toEqual({
         claude: true,
         chatgpt: false,
         gemini: false,
         github: true,
       });
+      expect(host.getSnapshot().cliAccounts).toHaveLength(3);
 
-      // User explicitly toggles claude off; a plain CPU heartbeat must respect that toggle
+      // Plain CPU heartbeat preserves explicit user toggle
       await host.commitEvent({
         type: 'setting.updated',
         actor: USER_ACTOR,
@@ -705,22 +1116,7 @@ describe('Projection Determinism & Full Domain Coverage', () => {
         github: true,
       });
 
-      // Device gains codex CLI -> chatgpt flips to true while explicit claude:false is preserved
-      await host.commitEvent({
-        type: 'device.status.updated',
-        actor: SYSTEM_ACTOR,
-        entityType: 'device',
-        entityId: 'win-local',
-        payload: { cliProviders: ['claude', 'codex'] },
-      });
-      expect(host.getSnapshot().settings.accounts).toEqual({
-        claude: false,
-        chatgpt: true,
-        gemini: false,
-        github: true,
-      });
-
-      // Device goes offline -> all accounts flip back to false
+      // Device goes offline -> all accounts flip to false and cliAccounts cleared
       await host.commitEvent({
         type: 'device.status.updated',
         actor: SYSTEM_ACTOR,
@@ -734,23 +1130,8 @@ describe('Projection Determinism & Full Domain Coverage', () => {
         gemini: false,
         github: false,
       });
+      expect(host.getSnapshot().cliAccounts).toEqual([]);
 
-      // Device comes back online -> installed CLIs flip back to true
-      await host.commitEvent({
-        type: 'device.status.updated',
-        actor: SYSTEM_ACTOR,
-        entityType: 'device',
-        entityId: 'win-local',
-        payload: { status: 'online' },
-      });
-      expect(host.getSnapshot().settings.accounts).toEqual({
-        claude: true,
-        chatgpt: true,
-        gemini: false,
-        github: true,
-      });
-
-      // Replay determinism check
       expect(host.rebuildFromEventLog()).toEqual(host.getSnapshot());
     } finally {
       host.close();
@@ -758,8 +1139,8 @@ describe('Projection Determinism & Full Domain Coverage', () => {
   });
 });
 
-describe('Workspace Seed & Reset', () => {
-  it('boots cleanly in empty mode by default when seedMode is omitted', () => {
+describe('Workspace Initialization & Reset', () => {
+  it('boots cleanly in honest empty mode with zero fake models, benchmarks, or entities', () => {
     const host = new KernelHost({
       config: { dbPath: ':memory:' },
     });
@@ -768,14 +1149,19 @@ describe('Workspace Seed & Reset', () => {
       const snap = host.getSnapshot();
       expect(host.config.seedMode).toBe('empty');
       expect(snap.mode).toBe('empty');
+      expect(snap.vendors).toHaveLength(0);
+      expect(snap.models).toHaveLength(0);
+      expect(Object.keys(snap.benchmarks)).toHaveLength(0);
       expect(snap.projects).toHaveLength(0);
       expect(snap.threads).toHaveLength(0);
+      expect(snap.sessions).toHaveLength(0);
       expect(snap.issues).toHaveLength(0);
       expect(snap.triage).toHaveLength(0);
       expect(snap.schedules).toHaveLength(0);
       expect(snap.protoPages).toHaveLength(0);
       expect(snap.designSystems).toHaveLength(0);
       expect(snap.devices).toHaveLength(0);
+      expect(snap.cliAccounts).toEqual([]);
       expect(Object.keys(snap.reviews)).toHaveLength(0);
       expect(() => WorkspaceSnapshotSchema.parse(snap)).not.toThrow();
     } finally {
@@ -783,22 +1169,27 @@ describe('Workspace Seed & Reset', () => {
     }
   });
 
-  it('supports prototype seed, reset to empty, further mutations, and deterministic replay across resets', async () => {
+  it('resets workspace cleanly to empty and replays deterministically across resets', async () => {
     const host = new KernelHost({
-      config: { dbPath: ':memory:', seedMode: 'prototype' },
+      config: { dbPath: ':memory:' },
     });
 
     const emissions: UiEmission[] = [];
     host.eventBus.onUiEmission((e) => emissions.push(e));
 
     try {
-      expect(host.getSnapshot().mode).toBe('prototype');
-      expect(host.getSnapshot().projects.length).toBeGreaterThan(0);
+      await host.commitEvent({
+        type: 'project.created',
+        actor: USER_ACTOR,
+        entityType: 'project',
+        entityId: 'old-proj',
+        payload: { name: '旧项目' },
+      });
+      expect(host.getSnapshot().projects).toHaveLength(1);
 
-      await host.resetWorkspace('empty');
+      await host.resetWorkspace();
       expect(host.getSnapshot().mode).toBe('empty');
       expect(host.getSnapshot().projects).toHaveLength(0);
-      expect(host.getSnapshot().threads).toHaveLength(0);
       expect(emissions.some((e) => e.kind === 'snapshot.refresh')).toBe(true);
 
       await host.commitEvent({
@@ -813,9 +1204,7 @@ describe('Workspace Seed & Reset', () => {
       expect(liveAfterReset.projects).toHaveLength(1);
       expect(liveAfterReset.projects[0].name).toBe('全新项目');
 
-      // Replaying from original prototype seed through workspace.reset -> project.created must match identically!
-      const replayed = host.rebuildFromEventLog();
-      expect(replayed).toEqual(liveAfterReset);
+      expect(host.rebuildFromEventLog()).toEqual(liveAfterReset);
     } finally {
       host.close();
     }
@@ -826,7 +1215,7 @@ describe('Hot-Swappable OrchestratorEngine & EventBus', () => {
   it('registers multiple engines, hot-swaps active engine, delivers events without recursive loops, and persists handoffs', async () => {
     const bus = new KernelEventBus();
     const host = new KernelHost({
-      config: { dbPath: ':memory:', seedMode: 'empty' },
+      config: { dbPath: ':memory:' },
       eventBus: bus,
     });
 
@@ -852,7 +1241,6 @@ describe('Hot-Swappable OrchestratorEngine & EventBus', () => {
             sessionId: 'main',
             chunk: { kind: 'text', text: 'hello from v1' },
           });
-          // Appending via contextStore should persist & project WITHOUT re-triggering onEvent recursively
           await ctx.contextStore.appendEvent({
             type: 'chat.message.created',
             actor: BOT_ACTOR,
@@ -908,13 +1296,14 @@ describe('Hot-Swappable OrchestratorEngine & EventBus', () => {
       expect(receivedV1).toEqual(['chat.message.created']);
       expect(receivedV2).toEqual([]);
       expect(chunks).toEqual(['main:hello from v1']);
-      expect(uiEvents.some((e) => e.kind === 'toast' && e.text === 'v1 handled message')).toBe(true);
+      expect(uiEvents.some((e) => e.kind === 'toast' && e.text === 'v1 handled message')).toBe(
+        true,
+      );
       expect(host.getSnapshot().chatMessages.main.at(-1)).toMatchObject({
         k: 'bot',
         text: 'v1 reply',
       });
 
-      // Hot-swap to v2 at runtime
       host.setActiveOrchestrator('swarm-v2');
       expect(host.getActiveOrchestrator()?.id).toBe('swarm-v2');
 
@@ -933,7 +1322,7 @@ describe('Hot-Swappable OrchestratorEngine & EventBus', () => {
       // Verify persistent file-backed reopening catches up from events newer than snapshot
       const tmpDir = makeTempDir('dynamic-kernel-reopen-');
       const dbPath = path.join(tmpDir, 'reopen.db');
-      const h1 = new KernelHost({ config: { dbPath, seedMode: 'empty' } });
+      const h1 = new KernelHost({ config: { dbPath } });
       await h1.commitEvent({
         type: 'project.created',
         actor: USER_ACTOR,
@@ -941,7 +1330,6 @@ describe('Hot-Swappable OrchestratorEngine & EventBus', () => {
         entityId: 'p-disk',
         payload: { name: 'Disk Persisted' },
       });
-      // Append an event directly to store without updating snapshot to test boot catch-up
       h1.eventStore.append({
         type: 'project.updated',
         actor: USER_ACTOR,
@@ -951,7 +1339,7 @@ describe('Hot-Swappable OrchestratorEngine & EventBus', () => {
       });
       h1.close();
 
-      const h2 = new KernelHost({ config: { dbPath, seedMode: 'empty' } });
+      const h2 = new KernelHost({ config: { dbPath } });
       try {
         expect(h2.getContextStore().getProject('p-disk')?.repo).toBe('you/disk-persisted');
         expect(h2.getSnapshot().lastEventSeq).toBe(2);

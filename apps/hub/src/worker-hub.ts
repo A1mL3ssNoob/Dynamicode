@@ -8,6 +8,7 @@ import {
 } from '@dynamic/model-gateway';
 import {
   WsClientMessageSchema,
+  type CliAccountStatus,
   type CliProviderKind,
   type CliStreamChunk,
   type DeviceNode,
@@ -58,6 +59,7 @@ export interface WorkerHubOptions {
   defaultJobTimeoutMs?: number;
   onTerminalData?: (event: TerminalDataRelayEvent) => void;
   onTerminalExit?: (event: TerminalExitRelayEvent) => void;
+  onWorkerRegistered?: (device: DeviceNode) => void | Promise<void>;
 }
 
 interface PendingJobEntry {
@@ -81,12 +83,6 @@ interface ConnectedWorkerSocket {
 export interface DispatchJobHooks {
   onChunk?: (chunk: CliStreamChunk) => void;
   signal?: AbortSignal;
-}
-
-function isSandboxEnabled(settings: unknown): boolean {
-  if (!settings || typeof settings !== 'object') return false;
-  const sb = (settings as { sandbox?: { enabled?: unknown } }).sandbox;
-  return sb?.enabled === true;
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -187,6 +183,7 @@ export class WorkerHub {
   private readonly defaultJobTimeoutMs: number;
   private readonly onTerminalData?: (event: TerminalDataRelayEvent) => void;
   private readonly onTerminalExit?: (event: TerminalExitRelayEvent) => void;
+  private readonly onWorkerRegistered?: (device: DeviceNode) => void | Promise<void>;
 
   private readonly workers = new Map<string, ConnectedWorkerSocket>();
   private readonly socketToDeviceId = new Map<WebSocket, string>();
@@ -200,6 +197,7 @@ export class WorkerHub {
     this.defaultJobTimeoutMs = options.defaultJobTimeoutMs ?? DEFAULT_JOB_TIMEOUT_MS;
     this.onTerminalData = options.onTerminalData;
     this.onTerminalExit = options.onTerminalExit;
+    this.onWorkerRegistered = options.onWorkerRegistered;
   }
 
   /**
@@ -251,9 +249,31 @@ export class WorkerHub {
   }
 
   /**
+   * Collect live `CliAccountStatus[]` reported by currently connected online Workers.
+   * Deduplicates by provider, preferring `authenticated === true`, then `installed === true`.
+   */
+  collectConnectedCliAccounts(): CliAccountStatus[] {
+    const byProvider = new Map<string, CliAccountStatus>();
+    for (const entry of this.workers.values()) {
+      if (entry.socket.readyState !== 1) continue;
+      for (const acc of entry.device.cliAccounts ?? []) {
+        const existing = byProvider.get(acc.provider);
+        if (
+          !existing ||
+          (acc.authenticated && !existing.authenticated) ||
+          (!existing.installed && acc.installed)
+        ) {
+          byProvider.set(acc.provider, structuredClone(acc));
+        }
+      }
+    }
+    return Array.from(byProvider.values());
+  }
+
+  /**
    * Re-commits `device.registered` and default-device bindings for every live connected Worker
-   * socket (used after `/api/workspace/reset` or `/api/workspace/seed` so connected Workers stay
-   * online in `snapshot.devices` and truthful `settings.accounts` stay synced).
+   * socket (used after `/api/workspace/reset` so connected Workers stay online in
+   * `snapshot.devices` and truthful `settings.accounts` stay synced).
    */
   async reannounceConnectedWorkers(): Promise<void> {
     for (const entry of this.workers.values()) {
@@ -597,19 +617,9 @@ export class WorkerHub {
         hooks.signal.addEventListener('abort', onAbort, { once: true });
       }
 
-      // Attach sandboxMode flag ONLY if settings.sandbox.enabled is explicitly true
-      const snapshot = this.kernel.getSnapshot();
-      const jobPayload =
-        job.kind === 'cli.turn' && isSandboxEnabled(snapshot.settings)
-          ? { ...job.payload, sandboxMode: true }
-          : job.payload;
-
       this.sendToSocket(worker.socket, {
         type: 'ws:worker.job',
-        job: {
-          ...job,
-          payload: jobPayload,
-        },
+        job,
       });
     });
   }
@@ -625,10 +635,6 @@ export class WorkerHub {
 
     if (job.kind === 'cli.turn') {
       const snapshot = this.kernel.getSnapshot();
-      const explicitSandbox =
-        payload.sandboxMode === true || isSandboxEnabled(snapshot.settings);
-      // Strictly honor BYOS native CLI rules: NEVER fake a real CLI unless sandbox.enabled is true
-      this.gatewayRegistry.setSandboxMode(explicitSandbox);
 
       const model = readString(payload, 'model') ?? snapshot.settings.mainModel;
       const prompt = readString(payload, 'prompt') ?? '';
@@ -818,6 +824,7 @@ export class WorkerHub {
         this.socketToDeviceId.set(socket, device.id);
 
         await this.announceWorkerDevice(device);
+        await this.onWorkerRegistered?.(device);
         return;
       }
 

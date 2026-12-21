@@ -22,7 +22,6 @@ interface DaemonArgs {
   home?: string;
   staticDir?: string;
   channel: 'stable' | 'dev';
-  seedMode?: 'empty' | 'prototype';
 }
 
 function expandHome(raw: string): string {
@@ -89,7 +88,6 @@ function parseArgs(argv: string[]): DaemonArgs {
   const envModeRaw = process.env.DYNAMIC_DAEMON_MODE?.trim();
   const envMode: DaemonMode =
     envModeRaw === 'hub' || envModeRaw === 'worker' ? envModeRaw : 'standalone';
-  const envSeedRaw = process.env.DYNAMIC_SEED_MODE?.trim();
 
   const parsed: DaemonArgs = {
     mode: envMode,
@@ -99,7 +97,6 @@ function parseArgs(argv: string[]): DaemonArgs {
     home: process.env.DYNAMIC_HOME?.trim() || undefined,
     staticDir: process.env.DYNAMIC_STATIC_DIR?.trim() || undefined,
     channel: envChannel,
-    seedMode: envSeedRaw === 'prototype' || envSeedRaw === 'empty' ? envSeedRaw : undefined,
   };
 
   const envPort = process.env.DYNAMIC_PORT ? Number.parseInt(process.env.DYNAMIC_PORT, 10) : NaN;
@@ -139,11 +136,6 @@ function parseArgs(argv: string[]): DaemonArgs {
     } else if (arg === '--channel' && argv[i + 1]) {
       const ch = argv[++i].trim();
       parsed.channel = ch === 'dev' ? 'dev' : 'stable';
-    } else if (arg === '--seed-mode' && argv[i + 1]) {
-      const sm = argv[++i].trim();
-      if (sm === 'empty' || sm === 'prototype') {
-        parsed.seedMode = sm;
-      }
     }
   }
 
@@ -165,7 +157,6 @@ Options:
   --home <dir>           Data directory (default: ~/.dynamic or ~/.dynamic-dev)
   --static-dir <dir>     Override static Web UI directory (env: DYNAMIC_STATIC_DIR)
   --channel <ch>         stable | dev (default: stable)
-  --seed-mode <mode>     empty | prototype (default: empty)
   -v, --version          Print version
   -h, --help             Show this help message
 `);
@@ -193,7 +184,6 @@ async function main(): Promise<void> {
     DYNAMIC_HOME: homeDir,
     DYNAMIC_PORT: String(port),
     ...(args.token ? { DYNAMIC_WORKER_TOKEN: args.token } : {}),
-    ...(args.seedMode ? { DYNAMIC_SEED_MODE: args.seedMode } : {}),
   };
 
   let hubServer: HubServerInstance | null = null;
@@ -209,7 +199,6 @@ async function main(): Promise<void> {
         channel: args.channel,
         homeDir,
         port,
-        ...(args.seedMode ? { seedMode: args.seedMode } : {}),
       },
       workerToken: args.token || undefined,
       env,

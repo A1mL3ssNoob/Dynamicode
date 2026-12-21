@@ -34,26 +34,19 @@ const RANGE_LABELS: Record<UsageRangeId, string> = {
   month: '本月',
 };
 
-const SCALE = 26.75;
-
-function rangeMultiplier(range: UsageRangeId): number {
-  if (range === 'today') return 1;
-  if (range === 'week') return 6.4;
-  return 27.2;
-}
-
-function computeMonthValue(snapshot: WorkspaceSnapshot): {
-  month: number;
+function computeRecordedSummary(snapshot: WorkspaceSnapshot): {
+  count: number;
+  recordedCost: number;
   fee: number;
   times: number;
+  hasQuotas: boolean;
 } {
-  const day = snapshot.usageLogs.reduce((acc, x) => acc + x.cost, 0) * SCALE;
-  const month = day * 21;
-  const fee = Math.max(
-    1,
-    snapshot.quotas.reduce((acc, q) => acc + q.fee, 0),
-  );
-  return { month, fee, times: month / fee };
+  const count = snapshot.usageLogs.length;
+  const recordedCost = snapshot.usageLogs.reduce((acc, x) => acc + x.cost, 0);
+  const hasQuotas = snapshot.quotas.length > 0;
+  const fee = snapshot.quotas.reduce((acc, q) => acc + q.fee, 0);
+  const times = fee > 0 ? recordedCost / fee : 0;
+  return { count, recordedCost, fee, times, hasQuotas };
 }
 
 /* ------------------------------------------- Right Panel: Subscription Quota */
@@ -61,7 +54,7 @@ export const UsageQuotaRightPanel: React.FC<{ snapshot: WorkspaceSnapshot }> = (
   snapshot,
 }) => {
   const { navigate, toggleRightPanel } = useApp();
-  const val = computeMonthValue(snapshot);
+  const val = computeRecordedSummary(snapshot);
 
   return (
     <>
@@ -71,33 +64,49 @@ export const UsageQuotaRightPanel: React.FC<{ snapshot: WorkspaceSnapshot }> = (
       />
       <div className="right-body scroll col" style={{ gap: 10 }}>
         <div className="card quota value-card">
-          <span className="k">本月折合</span>
-          <span className="v num">{formatUsd(val.month)}</span>
+          <span className="k">{val.hasQuotas ? '实录折合' : '实录用量汇总'}</span>
+          <span className="v num">{formatUsd(val.recordedCost)}</span>
           <div className="row" style={{ marginTop: 'auto' }}>
-            <span className="muted grow">订阅 {formatUsd(val.fee)} / 月</span>
-            <span className="value-x num">{val.times.toFixed(1)} 倍</span>
+            {val.hasQuotas ? (
+              <>
+                <span className="muted grow">订阅 {formatUsd(val.fee)} / 月</span>
+                <span className="value-x num">{val.times.toFixed(1)} 倍</span>
+              </>
+            ) : (
+              <span className="muted grow num">{val.count} 次请求 · {formatUsd(val.recordedCost)}</span>
+            )}
           </div>
-          <Meter
-            progress={val.times > 0 ? Math.min(1, 1 / val.times) : 0}
-            variant="accent"
-          />
+          {val.hasQuotas && (
+            <Meter
+              progress={val.times > 0 ? Math.min(1, 1 / val.times) : 0}
+              variant="accent"
+            />
+          )}
         </div>
 
-        {snapshot.quotas.map((q) => (
-          <div key={q.id} className="card quota" style={{ minHeight: 118 }}>
-            <div className="top">
-              <span style={{ fontWeight: 600 }} className="grow">
-                {q.name}
-              </span>
-              <span className="pct num">{Math.round(q.used * 100)}%</span>
+        {snapshot.quotas.length === 0 ? (
+          <div className="card pad">
+            <div className="muted" style={{ fontSize: 13, lineHeight: 1.55 }}>
+              暂无订阅额度追踪数据。使用已登录的原生 CLI 发起对话或会话后，将自动汇总真实用量。
             </div>
-            <Meter
-              progress={q.used}
-              variant={q.used > 0.8 ? 'danger' : q.used > 0.6 ? 'warn' : 'accent'}
-            />
-            <span className="muted">{q.reset}</span>
           </div>
-        ))}
+        ) : (
+          snapshot.quotas.map((q) => (
+            <div key={q.id} className="card quota" style={{ minHeight: 118 }}>
+              <div className="top">
+                <span style={{ fontWeight: 600 }} className="grow">
+                  {q.name}
+                </span>
+                <span className="pct num">{Math.round(q.used * 100)}%</span>
+              </div>
+              <Meter
+                progress={q.used}
+                variant={q.used > 0.8 ? 'danger' : q.used > 0.6 ? 'warn' : 'accent'}
+              />
+              <span className="muted">{q.reset}</span>
+            </div>
+          ))
+        )}
 
         <button
           type="button"
@@ -232,42 +241,44 @@ export const UsageView: React.FC<UsageViewProps> = ({ snapshot, tab }) => {
     ));
   };
 
-  const mult = rangeMultiplier(range);
-
   const filteredLogs = useMemo(() => {
-    let list = snapshot.usageLogs.filter(
+    const list = snapshot.usageLogs.filter(
       (x) => modelFilter === 'all' || x.model === modelFilter,
     );
-    if (range === 'today') {
-      list = list.slice(0, 48);
-    }
     return list;
-  }, [snapshot.usageLogs, modelFilter, range]);
+  }, [snapshot.usageLogs, modelFilter]);
 
   const modelStatsRows = useMemo(() => {
-    return snapshot.models
-      .map((m) => {
-        const all = snapshot.usageLogs.filter((x) => x.model === m.id);
+    const modelIds = Array.from(
+      new Set([
+        ...snapshot.models.map((m) => m.id),
+        ...snapshot.usageLogs.map((x) => x.model),
+      ]),
+    );
+    return modelIds
+      .map((modelId) => {
+        const all = snapshot.usageLogs.filter((x) => x.model === modelId);
         if (all.length === 0) return null;
         const ok = all.filter((x) => x.ok);
         const avg = (fn: (x: UsageRequestLog) => number) =>
           ok.reduce((acc, x) => acc + fn(x), 0) / Math.max(1, ok.length);
         const inTok = ok.reduce((acc, x) => acc + x.input, 0);
         const cacheTok = ok.reduce((acc, x) => acc + x.cache, 0);
+        const modelDef = snapshot.models.find((m) => m.id === modelId);
         return {
-          model: m,
-          count: Math.round(all.length * SCALE * mult),
+          model: modelDef ?? { id: modelId, name: getModelName(modelId) },
+          count: all.length,
           ttft: avg((x) => x.ttft),
           tps: avg((x) => x.tps),
           hit: inTok > 0 ? cacheTok / inTok : 0,
           okRate: ok.length / all.length,
           perReq: avg((x) => x.cost),
-          totalCost: ok.reduce((acc, x) => acc + x.cost, 0) * SCALE * mult,
+          totalCost: ok.reduce((acc, x) => acc + x.cost, 0),
         };
       })
       .filter((r): r is NonNullable<typeof r> => r !== null)
       .sort((a, b) => b.count - a.count);
-  }, [snapshot.models, snapshot.usageLogs, mult]);
+  }, [snapshot.models, snapshot.usageLogs, getModelName]);
 
   const navTab = (next: UsageTabId) => navigate(`#/settings/usage/${next}`);
 
@@ -276,9 +287,9 @@ export const UsageView: React.FC<UsageViewProps> = ({ snapshot, tab }) => {
     const sumField = (key: 'input' | 'cache' | 'output' | 'cost') =>
       filteredLogs.reduce((acc, x) => acc + x[key], 0);
     const fmtBigTokens = (raw: number) => {
-      const scaled = raw * mult;
-      if (scaled >= 1e6) return `${(scaled / 1e6).toFixed(1)}M`;
-      return `${Math.round(scaled / 1000)}K`;
+      if (raw >= 1e6) return `${(raw / 1e6).toFixed(1)}M`;
+      if (raw >= 1000) return `${(raw / 1000).toFixed(1)}K`;
+      return String(Math.round(raw));
     };
 
     return (
@@ -395,7 +406,7 @@ export const UsageView: React.FC<UsageViewProps> = ({ snapshot, tab }) => {
               <div className="card stat" style={{ minHeight: 96 }}>
                 <span className="k">请求</span>
                 <span className="v num">
-                  {Math.round(filteredLogs.length * mult * SCALE).toLocaleString()}
+                  {filteredLogs.length.toLocaleString()}
                 </span>
               </div>
               <div className="card stat" style={{ minHeight: 96 }}>
@@ -413,7 +424,7 @@ export const UsageView: React.FC<UsageViewProps> = ({ snapshot, tab }) => {
               <div className="card stat money" style={{ minHeight: 96 }}>
                 <span className="k">折合美元</span>
                 <span className="v num">
-                  {formatUsd(sumField('cost') * SCALE * mult)}
+                  {formatUsd(sumField('cost'))}
                 </span>
               </div>
             </div>
@@ -580,13 +591,13 @@ export const UsageView: React.FC<UsageViewProps> = ({ snapshot, tab }) => {
 
   /* ---------------- Tab 2: Subscription Quota ---------------- */
   if (activeTab === 'quota') {
-    const val = computeMonthValue(snapshot);
+    const val = computeRecordedSummary(snapshot);
     const maxTtft = Math.max(0.01, ...modelStatsRows.map((r) => r.ttft));
     const maxTps = Math.max(1, ...modelStatsRows.map((r) => r.tps));
     const hourly = snapshot.hourlyTokensK;
     const hourlyMax = Math.max(35, ...hourly);
     const hourlyTotal = hourly.reduce((a, b) => a + b, 0);
-    const currentHour = 12;
+    const currentHour = new Date().getHours();
 
     return (
       <>
@@ -623,7 +634,7 @@ export const UsageView: React.FC<UsageViewProps> = ({ snapshot, tab }) => {
                 onClick={() => navigate('#/settings/account')}
               >
                 <Icon name="settings" size="sm" />
-                管理订阅
+                管理账号与 CLI
               </button>
             </>
           }
@@ -631,50 +642,75 @@ export const UsageView: React.FC<UsageViewProps> = ({ snapshot, tab }) => {
 
         <div className="main-body scroll">
           <div className="page" style={{ paddingTop: 0 }}>
-            <div className="grid c4">
-              <div className="card quota value-card" style={{ minHeight: 190 }}>
-                <span className="k">本月折合</span>
-                <span className="v num">{formatUsd(val.month)}</span>
-                <div className="row" style={{ marginTop: 'auto' }}>
-                  <span className="muted grow">订阅 {formatUsd(val.fee)} / 月</span>
-                  <span className="value-x num">{val.times.toFixed(1)} 倍</span>
-                </div>
-                <Meter
-                  progress={val.times > 0 ? Math.min(1, 1 / val.times) : 0}
-                  variant="accent"
-                />
-              </div>
-
-              {snapshot.quotas.map((q) => (
-                <div key={q.id} className="card quota" style={{ minHeight: 190 }}>
-                  <div className="top">
-                    <span style={{ fontWeight: 600 }} className="grow">
-                      {q.name}
+            {snapshot.quotas.length === 0 ? (
+              <div className="card pad" style={{ marginBottom: 16 }}>
+                <div className="row" style={{ gap: 16, flexWrap: 'wrap' }}>
+                  <div className="col grow" style={{ gap: 4 }}>
+                    <span className="muted" style={{ fontSize: 13 }}>
+                      实录用量汇总
                     </span>
-                    <StatusBadge
-                      status={q.used > 0.6 ? 'wait' : 'done'}
-                      label={q.used > 0.6 ? '用得较快' : '充足'}
-                    />
+                    <span className="serif num" style={{ fontSize: 28, fontWeight: 600 }}>
+                      {val.count.toLocaleString()} 次请求 · {formatUsd(val.recordedCost)}
+                    </span>
+                    <span className="muted" style={{ fontSize: 13 }}>
+                      当前无预填假额度。通过已登录的原生 CLI 运行真实会话后，请求计数、Token 与折合费用会实时记录在此。
+                    </span>
                   </div>
-                  <div className="row" style={{ alignItems: 'baseline' }}>
-                    <span className="pct num">{Math.round(q.used * 100)}%</span>
-                    <span className="muted">5 小时窗口</span>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => navigate('#/settings/account')}
+                  >
+                    查看已登录 CLI
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="grid c4">
+                <div className="card quota value-card" style={{ minHeight: 190 }}>
+                  <span className="k">实录折合</span>
+                  <span className="v num">{formatUsd(val.recordedCost)}</span>
+                  <div className="row" style={{ marginTop: 'auto' }}>
+                    <span className="muted grow">订阅 {formatUsd(val.fee)} / 月</span>
+                    <span className="value-x num">{val.times.toFixed(1)} 倍</span>
                   </div>
                   <Meter
-                    progress={q.used}
-                    variant={q.used > 0.6 ? 'warn' : 'accent'}
+                    progress={val.times > 0 ? Math.min(1, 1 / val.times) : 0}
+                    variant="accent"
                   />
-                  <div className="row" style={{ marginTop: 6 }}>
-                    <span className="muted grow">本周</span>
-                    <span className="num">{Math.round(q.week * 100)}%</span>
-                  </div>
-                  <Meter progress={q.week} />
-                  <span className="muted" style={{ marginTop: 'auto' }}>
-                    {q.reset}
-                  </span>
                 </div>
-              ))}
-            </div>
+
+                {snapshot.quotas.map((q) => (
+                  <div key={q.id} className="card quota" style={{ minHeight: 190 }}>
+                    <div className="top">
+                      <span style={{ fontWeight: 600 }} className="grow">
+                        {q.name}
+                      </span>
+                      <StatusBadge
+                        status={q.used > 0.6 ? 'wait' : 'done'}
+                        label={q.used > 0.6 ? '用得较快' : '充足'}
+                      />
+                    </div>
+                    <div className="row" style={{ alignItems: 'baseline' }}>
+                      <span className="pct num">{Math.round(q.used * 100)}%</span>
+                      <span className="muted">5 小时窗口</span>
+                    </div>
+                    <Meter
+                      progress={q.used}
+                      variant={q.used > 0.6 ? 'warn' : 'accent'}
+                    />
+                    <div className="row" style={{ marginTop: 6 }}>
+                      <span className="muted grow">本周</span>
+                      <span className="num">{Math.round(q.week * 100)}%</span>
+                    </div>
+                    <Meter progress={q.week} />
+                    <span className="muted" style={{ marginTop: 'auto' }}>
+                      {q.reset}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
 
             {/* 各模型表现 */}
             <div className="section">

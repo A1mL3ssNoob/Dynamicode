@@ -1,16 +1,19 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   CiRunSchema,
-  createPrototypeSeedState,
+  createEmptySeedState,
   type AppSettings,
   type CiRun,
+  type IntegrationItem,
+  type ReleaseState,
   type ReviewItem,
 } from '@dynamic/protocol';
 import {
   ApprovalPolicy,
+  DEFAULT_RELEASE_REPO,
   DefaultIntegrationsGateway,
   GitHubCliAdapter,
   McpClientHost,
@@ -21,8 +24,11 @@ import {
   createIntegrationsGateway,
   evaluateApprovalAction,
   evaluateMergeGate,
+  isReleaseNewer,
   mapGhChecksToCiRun,
+  parseSha256Sums,
   parseUnifiedDiff,
+  selectPlatformReleaseAsset,
   verifyFileSha256,
   verifySha256,
   type CommandRunner,
@@ -30,7 +36,37 @@ import {
 } from '../src/index.js';
 
 function cloneSeedSettings(): AppSettings {
-  return structuredClone(createPrototypeSeedState().settings);
+  return structuredClone(createEmptySeedState().settings);
+}
+
+function makeReleaseState(): ReleaseState {
+  return {
+    currentVersion: '0.9.3',
+    availableVersion: '0.9.4',
+    phase: null,
+    keptVersions: ['0.9.2', '0.9.1'],
+    releases: [
+      { ver: '0.9.4', date: '2026-12-20', prs: [214], notes: ['Dual merge gate'] },
+      { ver: '0.9.3', date: '2026-12-19', prs: [210], notes: ['Channel grouping'] },
+      { ver: '0.9.2', date: '2026-12-18', prs: [205], notes: ['Session view modes'] },
+      { ver: '0.9.1', date: '2026-12-17', prs: [201], notes: ['Usage telemetry'] },
+    ],
+    devBuild: {
+      ver: '0.9.5-dev.3',
+      branch: 'main',
+      device: 'local',
+      port: 5174,
+      dataDir: '~/.dynamic-dev',
+      status: 'online',
+    },
+  };
+}
+
+function makeIntegrations(): IntegrationItem[] {
+  return [
+    { id: 'gh', cat: 'cli', name: 'GitHub CLI', icon: 'merge', where: ['local'], on: true },
+    { id: 'github-mcp', cat: 'mcp', name: 'GitHub MCP', icon: 'merge', where: ['PR'], on: true },
+  ];
 }
 
 function makeCiRun(result: 'ok' | 'fail' | 'run'): CiRun {
@@ -71,8 +107,8 @@ function makeReview(overrides: Partial<ReviewItem> = {}): ReviewItem {
     project: 'shop',
     repo: 'you/shop-app',
     branch: 'agent/t-139',
-    author: 'Claude Opus',
-    model: 'codex',
+    author: 'Claude',
+    model: 'claude-sonnet-4-5',
     time: '10:16',
     dur: '40s',
     tokens: '9.6K',
@@ -314,11 +350,10 @@ describe('ReleaseManager (idle gating, rollback, GitHub check, SHA-256)', () => 
   });
 
   it('pauses auto-update on manual rollback and keeps previous versions', () => {
-    const seed = createPrototypeSeedState();
-    const settings = structuredClone(seed.settings);
+    const settings = cloneSeedSettings();
     settings.release.auto = true;
 
-    const manager = new ReleaseManager({ initialState: seed.release });
+    const manager = new ReleaseManager({ initialState: makeReleaseState() });
 
     // Apply available update 0.9.4 first
     const applied = manager.applyUpdate();
@@ -337,7 +372,7 @@ describe('ReleaseManager (idle gating, rollback, GitHub check, SHA-256)', () => 
     expect(rb.state.availableVersion).toBe('0.9.4');
 
     // Automatic health-check rollback does not pause rel.auto
-    const autoSettings = structuredClone(seed.settings);
+    const autoSettings = cloneSeedSettings();
     autoSettings.release.auto = true;
     const autoRb = manager.rollback('0.9.2', autoSettings, { automatic: true });
     expect(autoRb.ok).toBe(true);
@@ -350,8 +385,7 @@ describe('ReleaseManager (idle gating, rollback, GitHub check, SHA-256)', () => 
   });
 
   it('checks GitHub Releases respecting stable/beta channel and falls back gracefully offline', async () => {
-    const seed = createPrototypeSeedState();
-    const settings = structuredClone(seed.settings);
+    const settings = cloneSeedSettings();
     settings.release.channel = 'stable';
 
     const mockFetch: FetchLike = async () => ({
@@ -377,7 +411,7 @@ describe('ReleaseManager (idle gating, rollback, GitHub check, SHA-256)', () => 
     });
 
     const mgr = new ReleaseManager({
-      initialState: seed.release,
+      initialState: makeReleaseState(),
       repo: 'you/dynamic',
       fetchImpl: mockFetch,
     });
@@ -395,7 +429,7 @@ describe('ReleaseManager (idle gating, rollback, GitHub check, SHA-256)', () => 
 
     // Offline fallback never throws
     const offlineMgr = new ReleaseManager({
-      initialState: seed.release,
+      initialState: makeReleaseState(),
       repo: 'you/dynamic',
       fetchImpl: async () => {
         throw new Error('ENOTFOUND api.github.com');
@@ -403,7 +437,241 @@ describe('ReleaseManager (idle gating, rollback, GitHub check, SHA-256)', () => 
     });
     const offlineRes = await offlineMgr.checkForUpdates(settings);
     expect(offlineRes.online).toBe(false);
+    expect(offlineRes.updateAvailable).toBe(false);
     expect(offlineRes.error).toContain('ENOTFOUND');
+    expect(offlineMgr.getState().phase).toBe('error');
+  });
+
+  it('matches platform installer assets, parses SHA256SUMS.txt, and compares build tags', async () => {
+    const sampleAssets = [
+      {
+        name: 'Dynamicode_0.1.1_x64_en-US.msi',
+        size: 1000,
+        browser_download_url: 'https://example.test/Dynamicode_0.1.1_x64_en-US.msi',
+      },
+      {
+        name: 'Dynamicode_0.1.1_x64-setup.exe',
+        size: 2048,
+        browser_download_url: 'https://example.test/Dynamicode_0.1.1_x64-setup.exe',
+      },
+      {
+        name: 'Dynamicode_0.1.1_aarch64.dmg',
+        size: 3000,
+        browser_download_url: 'https://example.test/Dynamicode_0.1.1_aarch64.dmg',
+      },
+      {
+        name: 'Dynamicode_0.1.1_x64.dmg',
+        size: 3100,
+        browser_download_url: 'https://example.test/Dynamicode_0.1.1_x64.dmg',
+      },
+      {
+        name: 'Dynamicode_0.1.1_amd64.deb',
+        size: 4000,
+        browser_download_url: 'https://example.test/Dynamicode_0.1.1_amd64.deb',
+      },
+      {
+        name: 'Dynamicode_0.1.1_amd64.AppImage',
+        size: 4200,
+        browser_download_url: 'https://example.test/Dynamicode_0.1.1_amd64.AppImage',
+      },
+    ];
+
+    expect(selectPlatformReleaseAsset(sampleAssets, 'win32', 'x64')?.name).toBe(
+      'Dynamicode_0.1.1_x64-setup.exe',
+    );
+    expect(
+      selectPlatformReleaseAsset(
+        sampleAssets.filter((a) => !a.name.endsWith('-setup.exe')),
+        'win32',
+        'x64',
+      )?.name,
+    ).toBe('Dynamicode_0.1.1_x64_en-US.msi');
+    expect(selectPlatformReleaseAsset(sampleAssets, 'darwin', 'arm64')?.name).toBe(
+      'Dynamicode_0.1.1_aarch64.dmg',
+    );
+    expect(selectPlatformReleaseAsset(sampleAssets, 'darwin', 'x64')?.name).toBe(
+      'Dynamicode_0.1.1_x64.dmg',
+    );
+    expect(selectPlatformReleaseAsset(sampleAssets, 'linux', 'x64')?.name).toBe(
+      'Dynamicode_0.1.1_amd64.AppImage',
+    );
+    expect(
+      selectPlatformReleaseAsset(
+        sampleAssets.filter((a) => !a.name.endsWith('.AppImage')),
+        'linux',
+        'x64',
+      )?.name,
+    ).toBe('Dynamicode_0.1.1_amd64.deb');
+
+    // Build tag comparison (CI builds & stable releases)
+    expect(isReleaseNewer('v0.1.0-ci.12', '0.1.0', 'v0.1.0-ci.11')).toBe(true);
+    expect(isReleaseNewer('v0.1.0-ci.11', '0.1.0', 'v0.1.0-ci.11')).toBe(false);
+    expect(isReleaseNewer('v0.1.1', '0.1.0', 'v0.1.0-ci.12')).toBe(true);
+    expect(isReleaseNewer('v0.1.0', '0.1.0', 'v0.1.0-ci.12')).toBe(true);
+
+    const expectedHash = computeSha256('installer-bytes');
+    const sums = parseSha256Sums(
+      `${expectedHash}  ./dist/Dynamicode_0.1.1_x64-setup.exe\n# comment\n`,
+    );
+    expect(sums.get('Dynamicode_0.1.1_x64-setup.exe')).toBe(expectedHash);
+
+    // End-to-end checkForUpdates fetching releases JSON + SHA256SUMS.txt
+    const settings = cloneSeedSettings();
+    settings.release.channel = 'beta';
+    const requestedUrls: string[] = [];
+
+    const mockFetch: FetchLike = async (input) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.includes('/releases?per_page=15')) {
+        return {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          json: async () => [
+            {
+              tag_name: 'v0.1.0-ci.12',
+              html_url: `https://github.com/${DEFAULT_RELEASE_REPO}/releases/tag/v0.1.0-ci.12`,
+              draft: false,
+              prerelease: true,
+              published_at: '2026-12-21T08:00:00Z',
+              body: '- Real updater support (#12)',
+              assets: [
+                {
+                  name: 'Dynamicode_0.1.0-ci.12_x64-setup.exe',
+                  size: 15,
+                  browser_download_url:
+                    'https://objects.example.test/Dynamicode_0.1.0-ci.12_x64-setup.exe',
+                },
+                {
+                  name: 'SHA256SUMS.txt',
+                  size: 120,
+                  browser_download_url: 'https://objects.example.test/SHA256SUMS.txt',
+                },
+              ],
+            },
+          ],
+        };
+      }
+      if (url.endsWith('SHA256SUMS.txt')) {
+        return {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          json: async () => ({}),
+          text: async () => `${expectedHash}  Dynamicode_0.1.0-ci.12_x64-setup.exe\n`,
+        };
+      }
+      return {
+        ok: false,
+        status: 404,
+        statusText: 'Not Found',
+        json: async () => ({}),
+      };
+    };
+
+    const mgr = new ReleaseManager({
+      initialState: {
+        ...makeReleaseState(),
+        currentVersion: '0.1.0',
+        availableVersion: null,
+        repo: undefined,
+      },
+      currentBuildTag: 'v0.1.0-ci.11',
+      platform: 'win32',
+      arch: 'x64',
+      fetchImpl: mockFetch,
+    });
+
+    const res = await mgr.checkForUpdates(settings);
+    expect(requestedUrls[0]).toBe(
+      `https://api.github.com/repos/${DEFAULT_RELEASE_REPO}/releases?per_page=15`,
+    );
+    expect(res.online).toBe(true);
+    expect(res.repo).toBe(DEFAULT_RELEASE_REPO);
+    expect(res.updateAvailable).toBe(true);
+    expect(res.availableTag).toBe('v0.1.0-ci.12');
+    expect(res.availableAssetName).toBe('Dynamicode_0.1.0-ci.12_x64-setup.exe');
+    expect(res.availableAssetSize).toBe(15);
+    expect(res.availableDownloadUrl).toBe(
+      'https://objects.example.test/Dynamicode_0.1.0-ci.12_x64-setup.exe',
+    );
+    expect(res.availableSha256).toBe(expectedHash);
+    expect(res.lastCheckedAt).toBeTruthy();
+    expect(res.releases).toHaveLength(1);
+    expect(mgr.getState().availableSha256).toBe(expectedHash);
+  });
+
+  it('streams installer download, verifies SHA-256, and deletes file on mismatch', async () => {
+    const chunk1 = Buffer.from('installer-part-1-');
+    const chunk2 = Buffer.from('installer-part-2');
+    const fullBytes = Buffer.concat([chunk1, chunk2]);
+    const validSha256 = computeSha256(fullBytes);
+
+    const makeStreamFetch = (): FetchLike => async () => ({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      headers: {
+        get: (name: string) =>
+          name.toLowerCase() === 'content-length' ? String(fullBytes.byteLength) : null,
+      },
+      body: new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(chunk1);
+          controller.enqueue(chunk2);
+          controller.close();
+        },
+      }),
+      json: async () => ({}),
+    });
+
+    const dir = mkdtempSync(join(tmpdir(), 'dynamic-upd-'));
+    try {
+      const mgr = new ReleaseManager({
+        initialState: makeReleaseState(),
+        fetchImpl: makeStreamFetch(),
+      });
+
+      const progressEvents: number[] = [];
+      const downloaded = await mgr.downloadUpdate({
+        downloadUrl: 'https://objects.example.test/Dynamicode_0.9.4_x64-setup.exe',
+        updatesDir: dir,
+        tag: 'v0.9.4',
+        assetName: 'Dynamicode_0.9.4_x64-setup.exe',
+        expectedSha256: validSha256,
+        onProgress: (p) => progressEvents.push(p),
+      });
+
+      expect(downloaded.verified).toBe(true);
+      expect(downloaded.sha256).toBe(validSha256);
+      expect(downloaded.bytes).toBe(fullBytes.byteLength);
+      expect(existsSync(downloaded.downloadedPath)).toBe(true);
+      expect(readFileSync(downloaded.downloadedPath).equals(fullBytes)).toBe(true);
+      expect(progressEvents.length).toBeGreaterThanOrEqual(2);
+      expect(progressEvents[progressEvents.length - 1]).toBe(1);
+      expect(mgr.getState().phase).toBe('ready');
+      expect(mgr.getState().downloadedPath).toBe(downloaded.downloadedPath);
+
+      // SHA-256 mismatch must throw and delete the partial/downloaded file
+      const badDir = join(dir, 'bad-check');
+      await expect(
+        mgr.downloadUpdate({
+          downloadUrl: 'https://objects.example.test/Dynamicode_0.9.5_x64-setup.exe',
+          updatesDir: badDir,
+          tag: 'v0.9.5',
+          assetName: 'Dynamicode_0.9.5_x64-setup.exe',
+          expectedSha256: 'f'.repeat(64),
+        }),
+      ).rejects.toThrow(/SHA-256/i);
+
+      expect(existsSync(join(badDir, 'v0.9.5', 'Dynamicode_0.9.5_x64-setup.exe'))).toBe(false);
+      expect(existsSync(join(badDir, 'v0.9.5', 'Dynamicode_0.9.5_x64-setup.exe.part'))).toBe(false);
+      expect(mgr.getState().phase).toBe('error');
+      expect(mgr.getState().downloadedPath).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('verifies SHA-256 checksums for buffers and files', async () => {
@@ -723,7 +991,9 @@ describe('McpClientHost (L2 JSON-RPC 2.0 stdio MCP client)', () => {
 
 describe('DefaultIntegrationsGateway facade', () => {
   it('enforces approval policy, routes gh & release tools, and respects enabled flags', async () => {
-    const seed = createPrototypeSeedState();
+    const settings = cloneSeedSettings();
+    const integrations = makeIntegrations();
+    const releaseState = makeReleaseState();
     const runner: CommandRunner = async ({ args }) => {
       if (args[0] === 'pr' && args[1] === 'list') {
         return { exitCode: 0, stdout: '[]', stderr: '' };
@@ -735,14 +1005,14 @@ describe('DefaultIntegrationsGateway facade', () => {
     };
 
     const gateway = createIntegrationsGateway({
-      settings: seed.settings,
-      integrations: seed.integrations,
-      releaseState: seed.release,
+      settings,
+      integrations,
+      releaseState,
       github: { runner },
     });
 
     expect(gateway).toBeInstanceOf(DefaultIntegrationsGateway);
-    expect(gateway.list().length).toBe(seed.integrations.length);
+    expect(gateway.list().length).toBe(integrations.length);
     expect(gateway.checkApprovalLevel('read')).toBe('L0');
     expect(gateway.checkApprovalLevel('merge')).toBe('L2');
 

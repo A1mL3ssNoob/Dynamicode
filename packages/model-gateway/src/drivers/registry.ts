@@ -49,6 +49,7 @@ export function resolveProviderForModel(
   }
 
   if (
+    lowered.startsWith('anthropic/') ||
     lowered === 'opus' ||
     lowered === 'sonnet' ||
     lowered === 'haiku' ||
@@ -58,10 +59,8 @@ export function resolveProviderForModel(
   }
 
   if (
+    lowered.startsWith('openai/') ||
     lowered === 'codex' ||
-    lowered === 'astra' ||
-    lowered === 'gpt6' ||
-    lowered === 'gptmini' ||
     lowered.startsWith('gpt') ||
     lowered.startsWith('o1') ||
     lowered.startsWith('o3') ||
@@ -71,9 +70,8 @@ export function resolveProviderForModel(
   }
 
   if (
+    lowered.startsWith('google/') ||
     lowered === 'gemini' ||
-    lowered === 'flash' ||
-    lowered === 'flashlite' ||
     lowered.startsWith('gemini')
   ) {
     return 'gemini';

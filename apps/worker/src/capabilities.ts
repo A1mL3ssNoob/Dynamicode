@@ -4,11 +4,13 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   detectAllClis,
+  detectCliAccounts,
   type CliDetectionResult,
   type KnownCliName,
 } from '@dynamic/model-gateway';
 import {
   DeviceNodeSchema,
+  type CliAccountStatus,
   type CliProviderKind,
   type DeviceIcon,
   type DeviceNode,
@@ -34,12 +36,14 @@ export interface CapabilitiesDiscoveryOptions {
   cliTimeoutMs?: number;
   tailscaleTimeoutMs?: number;
   skipTailscale?: boolean;
+  skipCliAccounts?: boolean;
   env?: NodeJS.ProcessEnv;
 }
 
 export interface DiscoveredCapabilities {
   device: DeviceNode;
   clis: Record<KnownCliName, CliDetectionResult>;
+  cliAccounts: CliAccountStatus[];
   tailscaleIp?: string;
   hostname: string;
 }
@@ -291,8 +295,13 @@ export async function discoverNodeCapabilities(
   const hostname = os.hostname() || 'localhost';
   const defaultCwd = options.defaultCwd ?? env.DYNAMIC_WORKER_CWD ?? process.cwd();
 
-  const [clis, tailscaleIp] = await Promise.all([
+  const [clis, cliAccounts, tailscaleIp] = await Promise.all([
     detectAllClis({ timeoutMs: options.cliTimeoutMs ?? 2000, env }).catch(() => emptyCliMap()),
+    options.skipCliAccounts
+      ? Promise.resolve<CliAccountStatus[]>([])
+      : detectCliAccounts({ timeoutMs: options.cliTimeoutMs ?? 3000, env }).catch(
+          (): CliAccountStatus[] => [],
+        ),
     options.skipTailscale
       ? Promise.resolve(undefined)
       : detectTailscaleIp(options.tailscaleTimeoutMs ?? 1500, env).catch(() => undefined),
@@ -300,13 +309,34 @@ export async function discoverNodeCapabilities(
 
   const installedTools: string[] = [];
   const cliProvidersSet = new Set<CliProviderKind>();
+  const accountByProvider = new Map(cliAccounts.map((acc) => [acc.provider, acc]));
 
   for (const result of Object.values(clis)) {
     if (result.installed) {
       installedTools.push(result.name);
       if (result.providerKind) {
-        cliProvidersSet.add(result.providerKind);
+        const account = accountByProvider.get(result.providerKind);
+        if (account) {
+          if (account.authenticated) {
+            cliProvidersSet.add(result.providerKind);
+          }
+        } else if (options.skipCliAccounts || result.providerKind === 'acp') {
+          cliProvidersSet.add(result.providerKind);
+        }
       }
+    }
+  }
+
+  for (const account of cliAccounts) {
+    if (
+      account.installed &&
+      account.authenticated &&
+      (account.provider === 'claude' ||
+        account.provider === 'codex' ||
+        account.provider === 'gemini' ||
+        account.provider === 'acp')
+    ) {
+      cliProvidersSet.add(account.provider);
     }
   }
 
@@ -374,6 +404,7 @@ export async function discoverNodeCapabilities(
     capabilities: Array.from(capabilities),
     tools: Array.from(new Set(installedTools)),
     cliProviders,
+    cliAccounts,
     repos,
     uptime: metrics.uptime,
   });
@@ -381,6 +412,7 @@ export async function discoverNodeCapabilities(
   return {
     device,
     clis,
+    cliAccounts,
     tailscaleIp,
     hostname,
   };

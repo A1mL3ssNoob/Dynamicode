@@ -55,7 +55,7 @@ export interface NewDemandIntent {
   modelId: string;
   modelName: string;
   modelRationale: string;
-  ranking: RouteRankingResult;
+  ranking: RouteRankingResult | null;
   suggestedTitle: string;
   requiresSession: boolean;
   issuePriority: IssuePriority;
@@ -577,7 +577,9 @@ export function classifyIntent(
   return {
     kind: 'new_demand',
     confidence: 0.88,
-    reason: `识别为新的「${ruleName}」需求，归入「${project?.name ?? '默认'}」，按评测分配给 ${modelName}`,
+    reason: modelId
+      ? `识别为新的「${ruleName}」需求，归入「${project?.name ?? '默认'}」，分配给 ${modelName}`
+      : modelRationale,
     projectId: project?.id ?? null,
     projectName: project?.name ?? null,
     projectBadge,

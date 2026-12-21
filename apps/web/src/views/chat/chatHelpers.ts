@@ -417,7 +417,8 @@ export function getThreadWho(
 ): string {
   if (thread.sessions.length === 0) return '主 Bot';
   const active = getActiveSession(thread.id, snapshot);
-  return getModelName(active?.model ?? thread.model);
+  const modelId = active?.model || thread.model;
+  return modelId ? getModelName(modelId) : '未配置模型';
 }
 
 export function getThreadNow(

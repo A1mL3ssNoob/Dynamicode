@@ -262,17 +262,33 @@ function renderSessViewMenu(menu: PopoverMenuState, ctx: AppContextValue): React
 }
 
 function renderSessModelMenu(menu: PopoverMenuState, ctx: AppContextValue): React.ReactNode {
-  const { snapshot, closeMenu, dispatchAction, showToast, vendors, models, getModelName } = ctx;
+  const { snapshot, closeMenu, navigate, dispatchAction, showToast, vendors, getModelName } = ctx;
   if (!snapshot) return null;
   const sid = String(menu.data?.id ?? '');
   const s = getSessionById(sid, snapshot);
   if (!s) return null;
 
+  if (snapshot.models.length === 0) {
+    return (
+      <>
+        <div className="menu-label">暂无可用模型</div>
+        <PopoverMenuItem
+          icon="user"
+          label="请先登录至少一个原生 CLI"
+          onClick={() => {
+            closeMenu();
+            navigate('#/settings/account');
+          }}
+        />
+      </>
+    );
+  }
+
   return (
     <VendorModelPicker
       value={s.model}
       vendors={vendors}
-      models={models}
+      models={snapshot.models}
       headerLabel="切换后用交接包接续上下文"
       onSelect={async (modelId) => {
         closeMenu();

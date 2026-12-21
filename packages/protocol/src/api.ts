@@ -15,6 +15,7 @@ import {
   ScheduleNotifySchema,
   ScheduleUntilSchema,
   SessionViewModeSchema,
+  WorkspaceModeSchema,
   WorkspaceSnapshotSchema,
 } from './domain.js';
 import { CanonicalEventSchema } from './events.js';
@@ -33,7 +34,7 @@ import {
 export const HealthResponseSchema = z.object({
   ok: z.boolean(),
   version: z.string(),
-  mode: z.enum(['prototype', 'empty']),
+  mode: WorkspaceModeSchema,
   port: z.number().int().positive(),
   dataDir: z.string(),
   uptimeSec: z.number().nonnegative(),
@@ -268,7 +269,7 @@ export const TriggerReleaseActionRequestSchema = z.object({
 export type TriggerReleaseActionRequest = z.infer<typeof TriggerReleaseActionRequestSchema>;
 
 export const ResetWorkspaceRequestSchema = z.object({
-  mode: z.enum(['prototype', 'empty']),
+  mode: WorkspaceModeSchema.default('empty'),
 });
 export type ResetWorkspaceRequest = z.infer<typeof ResetWorkspaceRequestSchema>;
 

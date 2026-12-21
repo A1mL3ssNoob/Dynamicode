@@ -75,7 +75,8 @@ export const BotSettingsView: React.FC<BotSettingsViewProps> = ({ channelId, sna
 
   const tokensK = getBotTokensK(bot, snapshot);
   const project = getChannelProject(channel, snapshot);
-  const mainModelName = getModelName(snapshot.settings.mainModel);
+  const mainModelId = snapshot.settings.mainModel || snapshot.models[0]?.id || '';
+  const mainModelName = mainModelId ? getModelName(mainModelId) : '未配置（请先登录原生 CLI）';
 
   // Build context boundary rows matching Prototype/app/views/channels.js `ctxRows()`
   const prefAndDecideCount = bot.memories.filter((m) => m.kind !== 'proj').length;
@@ -354,7 +355,11 @@ export const BotSettingsView: React.FC<BotSettingsViewProps> = ({ channelId, sna
               >
                 <span className="lbl grow">模型</span>
                 <span className="muted">
-                  {isMain ? mainModelName : `和主 Bot 一样，${mainModelName}`}
+                  {isMain
+                    ? mainModelName
+                    : mainModelId
+                      ? `和主 Bot 一样，${mainModelName}`
+                      : mainModelName}
                 </span>
                 <Icon name="right" size="xs" />
               </div>

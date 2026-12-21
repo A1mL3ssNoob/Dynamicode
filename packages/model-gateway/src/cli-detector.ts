@@ -2,7 +2,11 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { CliProviderKind } from '@dynamic/protocol';
+import {
+  CliAccountStatusSchema,
+  type CliAccountStatus,
+  type CliProviderKind,
+} from '@dynamic/protocol';
 
 export const KNOWN_CLIS = [
   'claude',
@@ -203,6 +207,21 @@ export function extractVersionString(rawOutput: string): string | undefined {
   return lines[0].slice(0, 80);
 }
 
+async function runBinarySafe(
+  binaryPath: string,
+  args: string[],
+  timeoutMs: number,
+  platform: NodeJS.Platform,
+  env?: NodeJS.ProcessEnv,
+): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+  const ext = path.extname(binaryPath).toLowerCase();
+  if (platform === 'win32' && (ext === '.cmd' || ext === '.bat')) {
+    const comspec = env?.ComSpec ?? process.env.ComSpec ?? 'cmd.exe';
+    return runExecFileSafe(comspec, ['/d', '/s', '/c', binaryPath, ...args], timeoutMs, env);
+  }
+  return runExecFileSafe(binaryPath, args, timeoutMs, env);
+}
+
 async function probeVersion(
   binaryPath: string,
   versionArgs: string[],
@@ -210,20 +229,7 @@ async function probeVersion(
   platform: NodeJS.Platform,
   env?: NodeJS.ProcessEnv,
 ): Promise<string | undefined> {
-  const ext = path.extname(binaryPath).toLowerCase();
-  if (platform === 'win32' && (ext === '.cmd' || ext === '.bat')) {
-    const comspec = env?.ComSpec ?? process.env.ComSpec ?? 'cmd.exe';
-    const res = await runExecFileSafe(
-      comspec,
-      ['/d', '/s', '/c', binaryPath, ...versionArgs],
-      timeoutMs,
-      env,
-    );
-    const combined = `${res.stdout}\n${res.stderr}`.trim();
-    return combined ? extractVersionString(combined) : undefined;
-  }
-
-  const res = await runExecFileSafe(binaryPath, versionArgs, timeoutMs, env);
+  const res = await runBinarySafe(binaryPath, versionArgs, timeoutMs, platform, env);
   const combined = `${res.stdout}\n${res.stderr}`.trim();
   return combined ? extractVersionString(combined) : undefined;
 }
@@ -307,4 +313,352 @@ export async function detectProviderClis(
 ): Promise<CliDetectionResult[]> {
   const providers: KnownCliName[] = ['claude', 'codex', 'gemini', 'opencode'];
   return Promise.all(providers.map((name) => detectCli(name, options)));
+}
+
+export interface ParsedAuthProbe {
+  authenticated: boolean;
+  accountLabel?: string;
+  planTier?: string;
+  error?: string;
+}
+
+/**
+ * Pure parser for `claude auth status` JSON output.
+ */
+export function parseClaudeAuthStatusOutput(stdout: string, stderr = ''): ParsedAuthProbe {
+  const raw = stdout.trim();
+  if (!raw) {
+    return {
+      authenticated: false,
+      error: stderr.trim() || 'claude auth status 未返回有效信息',
+    };
+  }
+
+  const start = raw.indexOf('{');
+  const end = raw.lastIndexOf('}');
+  if (start === -1 || end === -1 || end < start) {
+    return {
+      authenticated: false,
+      error: raw.slice(0, 160),
+    };
+  }
+
+  try {
+    const parsed = JSON.parse(raw.slice(start, end + 1)) as Record<string, unknown>;
+    const loggedIn = Boolean(parsed.loggedIn);
+    const email = typeof parsed.email === 'string' && parsed.email.trim() ? parsed.email.trim() : undefined;
+    const orgName =
+      typeof parsed.orgName === 'string' && parsed.orgName.trim() ? parsed.orgName.trim() : undefined;
+    const planTier =
+      (typeof parsed.planTier === 'string' && parsed.planTier.trim() ? parsed.planTier.trim() : undefined) ??
+      (typeof parsed.subscriptionType === 'string' && parsed.subscriptionType.trim()
+        ? parsed.subscriptionType.trim()
+        : undefined);
+
+    return {
+      authenticated: loggedIn,
+      accountLabel: email ?? orgName,
+      planTier,
+      error: loggedIn ? undefined : 'Claude CLI 尚未登录（请运行 claude 登录）',
+    };
+  } catch (err) {
+    return {
+      authenticated: false,
+      error: err instanceof Error ? err.message : '解析 claude auth status 失败',
+    };
+  }
+}
+
+/**
+ * Pure parser for `gh auth status` output.
+ */
+export function parseGhAuthStatusOutput(
+  stdout: string,
+  stderr: string,
+  ok: boolean,
+): ParsedAuthProbe {
+  const combined = `${stdout}\n${stderr}`.trim();
+  const match = combined.match(/Logged in to [^\s]+ account\s+([^\s(]+)/i);
+  const accountLabel = match?.[1]?.trim();
+
+  if (ok && (accountLabel || /Logged in to/i.test(combined))) {
+    return {
+      authenticated: true,
+      accountLabel,
+    };
+  }
+
+  return {
+    authenticated: false,
+    accountLabel,
+    error: combined ? combined.split(/\r?\n/)[0].slice(0, 160) : 'GitHub CLI 未登录（请运行 gh auth login）',
+  };
+}
+
+/**
+ * Pure parser for `codex login status` / `codex auth status` output.
+ */
+export function parseCodexAuthStatusOutput(
+  stdout: string,
+  stderr: string,
+  ok: boolean,
+): ParsedAuthProbe {
+  const combined = `${stdout}\n${stderr}`.trim();
+  if (!combined) {
+    return {
+      authenticated: false,
+      error: 'Codex CLI 未登录（请运行 codex login）',
+    };
+  }
+
+  const start = combined.indexOf('{');
+  const end = combined.lastIndexOf('}');
+  if (start !== -1 && end > start) {
+    try {
+      const parsed = JSON.parse(combined.slice(start, end + 1)) as Record<string, unknown>;
+      const loggedIn = Boolean(parsed.loggedIn ?? parsed.authenticated);
+      const email =
+        typeof parsed.email === 'string' && parsed.email.trim()
+          ? parsed.email.trim()
+          : typeof parsed.account === 'string' && parsed.account.trim()
+            ? parsed.account.trim()
+            : undefined;
+      const planTier =
+        typeof parsed.plan === 'string' && parsed.plan.trim()
+          ? parsed.plan.trim()
+          : typeof parsed.planTier === 'string' && parsed.planTier.trim()
+            ? parsed.planTier.trim()
+            : undefined;
+      return {
+        authenticated: loggedIn,
+        accountLabel: email,
+        planTier,
+        error: loggedIn ? undefined : 'Codex CLI 未登录（请运行 codex login）',
+      };
+    } catch {
+      // Fall through to text parsing
+    }
+  }
+
+  const lower = combined.toLowerCase();
+  const explicitlyNotLoggedIn =
+    lower.includes('not logged in') ||
+    lower.includes('unauthenticated') ||
+    lower.includes('logged out') ||
+    lower.includes('no credentials');
+  const explicitlyLoggedIn =
+    !explicitlyNotLoggedIn &&
+    (lower.includes('logged in') || lower.includes('authenticated'));
+
+  const emailMatch = combined.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
+  const authenticated = ok && explicitlyLoggedIn;
+
+  return {
+    authenticated,
+    accountLabel: emailMatch?.[0],
+    error: authenticated ? undefined : combined.split(/\r?\n/)[0].slice(0, 160),
+  };
+}
+
+/**
+ * Pure parser for `gemini` auth status probe output.
+ */
+export function parseGeminiAuthStatusOutput(
+  stdout: string,
+  stderr: string,
+  ok: boolean,
+): ParsedAuthProbe {
+  const combined = `${stdout}\n${stderr}`.trim();
+  if (!combined) {
+    return {
+      authenticated: false,
+      error: 'Gemini CLI 未登录（请运行 gemini 登录 Google 账号）',
+    };
+  }
+
+  const start = combined.indexOf('{');
+  const end = combined.lastIndexOf('}');
+  if (start !== -1 && end > start) {
+    try {
+      const parsed = JSON.parse(combined.slice(start, end + 1)) as Record<string, unknown>;
+      const loggedIn = Boolean(parsed.loggedIn ?? parsed.authenticated);
+      const accountLabel =
+        typeof parsed.email === 'string' && parsed.email.trim() ? parsed.email.trim() : undefined;
+      return {
+        authenticated: loggedIn,
+        accountLabel,
+        error: loggedIn ? undefined : 'Gemini CLI 未登录',
+      };
+    } catch {
+      // Fall through to text parsing
+    }
+  }
+
+  const lower = combined.toLowerCase();
+  const notLoggedIn =
+    lower.includes('not logged in') ||
+    lower.includes('unauthenticated') ||
+    lower.includes('unknown command') ||
+    lower.includes('unknown argument');
+  const loggedIn = ok && !notLoggedIn && (lower.includes('logged in') || lower.includes('authenticated'));
+  const emailMatch = combined.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
+
+  return {
+    authenticated: loggedIn,
+    accountLabel: emailMatch?.[0],
+    error: loggedIn ? undefined : combined.split(/\r?\n/)[0].slice(0, 160),
+  };
+}
+
+async function probeClaudeAccount(
+  options: CliDetectOptions,
+  checkedAt: string,
+): Promise<CliAccountStatus> {
+  const platform = options.platform ?? process.platform;
+  const detected = await detectCli('claude', options);
+  if (!detected.installed || !detected.binaryPath) {
+    return CliAccountStatusSchema.parse({
+      provider: 'claude',
+      cliName: 'claude',
+      installed: false,
+      authenticated: false,
+      checkedAt,
+    });
+  }
+
+  const authTimeout = Math.max(options.timeoutMs ?? 0, 5000);
+  const res = await runBinarySafe(detected.binaryPath, ['auth', 'status'], authTimeout, platform, options.env);
+  const parsed = parseClaudeAuthStatusOutput(res.stdout, res.stderr);
+
+  return CliAccountStatusSchema.parse({
+    provider: 'claude',
+    cliName: 'claude',
+    installed: true,
+    authenticated: parsed.authenticated,
+    accountLabel: parsed.accountLabel,
+    planTier: parsed.planTier,
+    version: detected.version,
+    binaryPath: detected.binaryPath,
+    checkedAt,
+    error: parsed.error,
+  });
+}
+
+async function probeGhAccount(
+  options: CliDetectOptions,
+  checkedAt: string,
+): Promise<CliAccountStatus> {
+  const platform = options.platform ?? process.platform;
+  const detected = await detectCli('gh', options);
+  if (!detected.installed || !detected.binaryPath) {
+    return CliAccountStatusSchema.parse({
+      provider: 'github',
+      cliName: 'gh',
+      installed: false,
+      authenticated: false,
+      checkedAt,
+    });
+  }
+
+  const authTimeout = Math.max(options.timeoutMs ?? 0, 5000);
+  const res = await runBinarySafe(detected.binaryPath, ['auth', 'status'], authTimeout, platform, options.env);
+  const parsed = parseGhAuthStatusOutput(res.stdout, res.stderr, res.ok);
+
+  return CliAccountStatusSchema.parse({
+    provider: 'github',
+    cliName: 'gh',
+    installed: true,
+    authenticated: parsed.authenticated,
+    accountLabel: parsed.accountLabel,
+    version: detected.version,
+    binaryPath: detected.binaryPath,
+    checkedAt,
+    error: parsed.error,
+  });
+}
+
+async function probeCodexAccount(
+  options: CliDetectOptions,
+  checkedAt: string,
+): Promise<CliAccountStatus> {
+  const platform = options.platform ?? process.platform;
+  const detected = await detectCli('codex', options);
+  if (!detected.installed || !detected.binaryPath) {
+    return CliAccountStatusSchema.parse({
+      provider: 'codex',
+      cliName: 'codex',
+      installed: false,
+      authenticated: false,
+      checkedAt,
+    });
+  }
+
+  const authTimeout = Math.max(options.timeoutMs ?? 0, 4000);
+  let res = await runBinarySafe(detected.binaryPath, ['login', 'status'], authTimeout, platform, options.env);
+  if (!res.ok && /unknown|unrecognized|invalid/i.test(`${res.stdout}\n${res.stderr}`)) {
+    res = await runBinarySafe(detected.binaryPath, ['auth', 'status'], authTimeout, platform, options.env);
+  }
+  const parsed = parseCodexAuthStatusOutput(res.stdout, res.stderr, res.ok);
+
+  return CliAccountStatusSchema.parse({
+    provider: 'codex',
+    cliName: 'codex',
+    installed: true,
+    authenticated: parsed.authenticated,
+    accountLabel: parsed.accountLabel,
+    planTier: parsed.planTier,
+    version: detected.version,
+    binaryPath: detected.binaryPath,
+    checkedAt,
+    error: parsed.error,
+  });
+}
+
+async function probeGeminiAccount(
+  options: CliDetectOptions,
+  checkedAt: string,
+): Promise<CliAccountStatus> {
+  const platform = options.platform ?? process.platform;
+  const detected = await detectCli('gemini', options);
+  if (!detected.installed || !detected.binaryPath) {
+    return CliAccountStatusSchema.parse({
+      provider: 'gemini',
+      cliName: 'gemini',
+      installed: false,
+      authenticated: false,
+      checkedAt,
+    });
+  }
+
+  const authTimeout = Math.max(options.timeoutMs ?? 0, 4000);
+  const res = await runBinarySafe(detected.binaryPath, ['auth', 'status'], authTimeout, platform, options.env);
+  const parsed = parseGeminiAuthStatusOutput(res.stdout, res.stderr, res.ok);
+
+  return CliAccountStatusSchema.parse({
+    provider: 'gemini',
+    cliName: 'gemini',
+    installed: true,
+    authenticated: parsed.authenticated,
+    accountLabel: parsed.accountLabel,
+    version: detected.version,
+    binaryPath: detected.binaryPath,
+    checkedAt,
+    error: parsed.error,
+  });
+}
+
+/**
+ * Probe real local authentication status for official CLIs (`claude`, `codex`, `gemini`, `gh`).
+ * Never throws; always returns honest, live-probed CliAccountStatus entries.
+ */
+export async function detectCliAccounts(
+  options: CliDetectOptions = {},
+): Promise<CliAccountStatus[]> {
+  const checkedAt = new Date().toISOString();
+  return Promise.all([
+    probeClaudeAccount(options, checkedAt),
+    probeCodexAccount(options, checkedAt),
+    probeGeminiAccount(options, checkedAt),
+    probeGhAccount(options, checkedAt),
+  ]);
 }

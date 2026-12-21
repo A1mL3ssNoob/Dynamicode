@@ -53,12 +53,13 @@ export interface ModelSelectionResult {
   ruleName: string;
   modelId: string;
   modelName: string;
-  cliProvider: CliProviderKind;
+  cliProvider?: CliProviderKind;
   strategy: RoutingStrategy;
   isManualOverride: boolean;
   filteredByInstalledClis: boolean;
   installedCliProviders: CliProviderKind[];
-  ranking: RouteRankingResult;
+  ranking: RouteRankingResult | null;
+  reason: string;
   rationale: string;
 }
 
@@ -70,7 +71,7 @@ export interface GuideRewriteInput {
 
 export interface GuideRewriteResult {
   rule: RoutingRule;
-  ranking: RouteRankingResult;
+  ranking: RouteRankingResult | null;
   summary: string;
   changedModel: boolean;
   previousModelId: string;
@@ -263,26 +264,90 @@ export function selectWorkerDevice(
   };
 }
 
+const NO_AUTHENTICATED_CLI_REASON =
+  '尚未登录任何原生 CLI，请先前往「设置 → 账号与原生 CLI」登录';
+
+const NO_BENCHMARKS_REASON = '尚未拉取评测数据，先使用已登录 CLI 的可用模型';
+
+function isModelCliProvider(provider: string): provider is CliProviderKind {
+  return (
+    provider === 'claude' ||
+    provider === 'codex' ||
+    provider === 'gemini' ||
+    provider === 'acp'
+  );
+}
+
 /**
- * Collect the unique set of CLI providers installed on currently online Worker devices.
+ * Resolve authenticated CLI providers across online devices (and snapshot-level `cliAccounts`).
+ *
+ * When `cliAccounts` metadata is present on online devices or the snapshot, ONLY providers with
+ * `authenticated === true` are included (installed-but-unauthenticated CLIs are strictly excluded).
+ * Falls back to `device.cliProviders` only when no `cliAccounts` metadata is present.
  */
-export function getOnlineInstalledCliProviders(
-  snapshot: WorkspaceSnapshot,
-): CliProviderKind[] {
+export function resolveOnlineAuthenticatedCliProviders(snapshot: WorkspaceSnapshot): {
+  providers: CliProviderKind[];
+  hasExplicitAuthInfo: boolean;
+} {
+  const onlineDevices = snapshot.devices.filter((d) => d.status === 'online');
+  const devicesWithAccounts = onlineDevices.filter(
+    (d) => Array.isArray(d.cliAccounts) && d.cliAccounts.length > 0,
+  );
+
+  if (devicesWithAccounts.length > 0) {
+    const authProviders = new Set<CliProviderKind>();
+    for (const device of devicesWithAccounts) {
+      for (const acc of device.cliAccounts ?? []) {
+        if (acc.authenticated === true && isModelCliProvider(acc.provider)) {
+          authProviders.add(acc.provider);
+        }
+      }
+    }
+    return {
+      providers: Array.from(authProviders),
+      hasExplicitAuthInfo: true,
+    };
+  }
+
+  if (Array.isArray(snapshot.cliAccounts) && snapshot.cliAccounts.length > 0) {
+    const authProviders = new Set<CliProviderKind>();
+    for (const acc of snapshot.cliAccounts) {
+      if (acc.authenticated === true && isModelCliProvider(acc.provider)) {
+        authProviders.add(acc.provider);
+      }
+    }
+    return {
+      providers: Array.from(authProviders),
+      hasExplicitAuthInfo: true,
+    };
+  }
+
   const providers = new Set<CliProviderKind>();
-  for (const device of snapshot.devices) {
-    if (device.status !== 'online') continue;
+  for (const device of onlineDevices) {
     for (const provider of device.cliProviders) {
       providers.add(provider);
     }
   }
-  return Array.from(providers);
+  return {
+    providers: Array.from(providers),
+    hasExplicitAuthInfo: false,
+  };
+}
+
+/**
+ * Collect the unique set of available (authenticated when `cliAccounts` is present)
+ * CLI providers on currently online Worker devices.
+ */
+export function getOnlineInstalledCliProviders(
+  snapshot: WorkspaceSnapshot,
+): CliProviderKind[] {
+  return resolveOnlineAuthenticatedCliProviders(snapshot).providers;
 }
 
 /**
  * Deterministic model selection using `@dynamic/model-gateway`'s `rankModelsForRule`,
- * honoring `strongest` vs `balanced` strategy, manual overrides, and online Worker
- * installed native CLI availability (when auto-routing and not in sandbox mode).
+ * honoring `strongest` vs `balanced` strategy, manual overrides, online Worker
+ * authenticated native CLI availability, and honest empty-catalog / empty-benchmark fallbacks.
  */
 export function selectModelForTask(input: ModelSelectionInput): ModelSelectionResult {
   const { snapshot, ruleId, manualOverrideModelId } = input;
@@ -301,18 +366,55 @@ export function selectModelForTask(input: ModelSelectionInput): ModelSelectionRe
       : baseRule;
 
   const isAuto = !effectiveRule.manualModel || effectiveRule.manualModel === 'auto';
-  const sandboxEnabled = snapshot.settings.sandbox?.enabled === true;
 
+  // 1. Honest empty-models guard: never crash or invent phantom models when no CLI is logged in
+  if (snapshot.models.length === 0) {
+    return {
+      ruleId: effectiveRule.id,
+      ruleName: effectiveRule.name,
+      modelId: '',
+      modelName: '',
+      cliProvider: undefined,
+      strategy: effectiveRule.strategy,
+      isManualOverride: false,
+      filteredByInstalledClis: false,
+      installedCliProviders: [],
+      ranking: null,
+      reason: NO_AUTHENTICATED_CLI_REASON,
+      rationale: NO_AUTHENTICATED_CLI_REASON,
+    };
+  }
+
+  // 2. Filter candidate models to authenticated native CLIs on online Workers
   let candidateModels = snapshot.models;
   let filteredByInstalledClis = false;
   let installedCliProviders: CliProviderKind[] = [];
 
-  if (isAuto && !sandboxEnabled) {
-    installedCliProviders = getOnlineInstalledCliProviders(snapshot);
+  if (isAuto) {
+    const authInfo = resolveOnlineAuthenticatedCliProviders(snapshot);
+    installedCliProviders = authInfo.providers;
+
+    if (authInfo.hasExplicitAuthInfo && installedCliProviders.length === 0) {
+      return {
+        ruleId: effectiveRule.id,
+        ruleName: effectiveRule.name,
+        modelId: '',
+        modelName: '',
+        cliProvider: undefined,
+        strategy: effectiveRule.strategy,
+        isManualOverride: false,
+        filteredByInstalledClis: true,
+        installedCliProviders: [],
+        ranking: null,
+        reason: NO_AUTHENTICATED_CLI_REASON,
+        rationale: NO_AUTHENTICATED_CLI_REASON,
+      };
+    }
+
     if (installedCliProviders.length > 0) {
-      const installedSet = new Set<CliProviderKind>(installedCliProviders);
+      const allowedSet = new Set<CliProviderKind>(installedCliProviders);
       const matchingModels = snapshot.models.filter((m) =>
-        installedSet.has(resolveProviderForModel(m.id, snapshot.models)),
+        allowedSet.has(resolveProviderForModel(m.id, snapshot.models)),
       );
       if (matchingModels.length > 0) {
         candidateModels = matchingModels;
@@ -321,6 +423,40 @@ export function selectModelForTask(input: ModelSelectionInput): ModelSelectionRe
     }
   }
 
+  // 3. Honest empty-benchmarks fallback: pick mainModel (if valid) or first authenticated model
+  const hasBenchmarks = Object.keys(snapshot.benchmarks).length > 0;
+  if (!hasBenchmarks) {
+    const manualModelDef = !isAuto
+      ? snapshot.models.find((m) => m.id === effectiveRule.manualModel)
+      : undefined;
+    const preferredMain = snapshot.settings.mainModel
+      ? candidateModels.find((m) => m.id === snapshot.settings.mainModel)
+      : undefined;
+    const picked = manualModelDef ?? preferredMain ?? candidateModels[0];
+    const modelId = picked?.id ?? effectiveRule.manualModel;
+    const modelName = picked?.name ?? modelId;
+    const cliProvider = modelId ? resolveProviderForModel(modelId, snapshot.models) : undefined;
+    const rationale = !isAuto
+      ? `${effectiveRule.name}：按指定使用 ${modelName}`
+      : NO_BENCHMARKS_REASON;
+
+    return {
+      ruleId: effectiveRule.id,
+      ruleName: effectiveRule.name,
+      modelId,
+      modelName,
+      cliProvider,
+      strategy: effectiveRule.strategy,
+      isManualOverride: !isAuto,
+      filteredByInstalledClis,
+      installedCliProviders,
+      ranking: null,
+      reason: rationale,
+      rationale,
+    };
+  }
+
+  // 4. Deterministic benchmark ranking over eligible authenticated models
   const ranking = rankModelsForRule({
     rule: effectiveRule,
     models: candidateModels,
@@ -336,7 +472,7 @@ export function selectModelForTask(input: ModelSelectionInput): ModelSelectionRe
   const strategyLabel = effectiveRule.strategy === 'strongest' ? '要最强' : '兼顾成本';
   const cliNote =
     filteredByInstalledClis && installedCliProviders.length > 0
-      ? ` · 已结合本机已安装的 ${installedCliProviders.join(' / ')} CLI 按评测择优`
+      ? ` · 已结合本机已登录的 ${installedCliProviders.join(' / ')} CLI 按评测择优`
       : '';
   const rationale = ranking.isManualOverride
     ? `${effectiveRule.name}：按指定使用 ${modelName}（${ranking.reason}）`
@@ -353,6 +489,7 @@ export function selectModelForTask(input: ModelSelectionInput): ModelSelectionRe
     filteredByInstalledClis,
     installedCliProviders,
     ranking,
+    reason: rationale,
     rationale,
   };
 }
@@ -379,12 +516,15 @@ export function rewriteRoutingRuleFromGuide(input: GuideRewriteInput): GuideRewr
     throw new Error(`Routing rule "${ruleId}" does not exist`);
   }
 
-  const prevRanking = rankModelsForRule({
-    rule: currentRule,
-    models: snapshot.models,
-    benchmarks: snapshot.benchmarks,
-    prices: snapshot.modelPrices,
-  });
+  const hasModels = snapshot.models.length > 0;
+  const prevRanking = hasModels
+    ? rankModelsForRule({
+        rule: currentRule,
+        models: snapshot.models,
+        benchmarks: snapshot.benchmarks,
+        prices: snapshot.modelPrices,
+      })
+    : null;
 
   const guideText = snapshot.orchestrationGuide.content;
   const preset = DEFAULT_GUIDE_PRESETS[ruleId];
@@ -451,29 +591,35 @@ export function rewriteRoutingRuleFromGuide(input: GuideRewriteInput): GuideRewr
     typicalTokensK: preset?.typicalTokensK ?? currentRule.typicalTokensK,
   };
 
-  const nextRanking = rankModelsForRule({
-    rule: nextRule,
-    models: snapshot.models,
-    benchmarks: snapshot.benchmarks,
-    prices: snapshot.modelPrices,
-  });
+  const nextRanking = hasModels
+    ? rankModelsForRule({
+        rule: nextRule,
+        models: snapshot.models,
+        benchmarks: snapshot.benchmarks,
+        prices: snapshot.modelPrices,
+      })
+    : null;
 
-  const changedModel = prevRanking.selectedModelId !== nextRanking.selectedModelId;
+  const previousModelId = prevRanking?.selectedModelId ?? '';
+  const newModelId = nextRanking?.selectedModelId ?? '';
+  const changedModel = previousModelId !== newModelId;
   const weightsDesc = Object.entries(nextRule.weights)
     .map(([k, v]) => `${k} ${v}%`)
     .join(' / ');
 
-  const summary = changedModel
-    ? `已按编排指南重写「${nextRule.name}」权重（${weightsDesc}），推荐模型由 ${prevRanking.selectedModelId} 切换为 ${nextRanking.selectedModelId}`
-    : `已按编排指南重写「${nextRule.name}」权重（${weightsDesc}），推荐模型保持为 ${nextRanking.selectedModelId}`;
+  const summary = !nextRanking
+    ? `已按编排指南重写「${nextRule.name}」权重（${weightsDesc}），登录原生 CLI 后自动按权重排名`
+    : changedModel
+      ? `已按编排指南重写「${nextRule.name}」权重（${weightsDesc}），推荐模型由 ${previousModelId} 切换为 ${newModelId}`
+      : `已按编排指南重写「${nextRule.name}」权重（${weightsDesc}），推荐模型保持为 ${newModelId}`;
 
   return {
     rule: nextRule,
     ranking: nextRanking,
     summary,
     changedModel,
-    previousModelId: prevRanking.selectedModelId,
-    newModelId: nextRanking.selectedModelId,
+    previousModelId,
+    newModelId,
   };
 }
 

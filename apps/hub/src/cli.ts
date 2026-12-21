@@ -12,7 +12,6 @@ Environment Variables:
   DYNAMIC_CHANNEL        stable | dev (default: stable)
   DYNAMIC_HOME           Data directory (default: ~/.dynamic or ~/.dynamic-dev)
   DYNAMIC_PORT           HTTP/WS port (default: 5173 or 5174)
-  DYNAMIC_SEED_MODE      empty | prototype (default: empty)
   DYNAMIC_WORKER_TOKEN   Optional shared secret for /ws/worker auth
 
 Options:
@@ -47,7 +46,7 @@ async function main(): Promise<void> {
       ? installedClis
           .map((c) => `${c.name}${c.version ? ` (${c.version})` : ''}`)
           .join(', ')
-      : 'none detected (install claude/codex/gemini/opencode or enable Sandbox in Settings)';
+      : 'none detected (install & sign in to claude / codex / gemini / gh)';
 
   console.log(`
 ┌──────────────────────────────────────────────────────────┐
