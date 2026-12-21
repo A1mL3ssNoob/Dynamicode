@@ -27,8 +27,9 @@ const WORKER_ACTOR: EventActor = {
   name: 'Worker Hub',
 };
 
-const DEFAULT_JOB_TIMEOUT_MS = 120_000;
+const DEFAULT_JOB_TIMEOUT_MS = 180_000;
 const DEFAULT_EXEC_TIMEOUT_MS = 30_000;
+const DEFAULT_INACTIVITY_THRESHOLD_MS = 30_000;
 
 export interface ConnectedWorkerInfo {
   deviceId: string;
@@ -58,6 +59,8 @@ export interface WorkerHubOptions {
   workerToken?: string;
   defaultCwd?: string;
   defaultJobTimeoutMs?: number;
+  /** Minimum timeoutMs above which timeout acts as a sliding inactivity timer (default: 30_000) */
+  inactivityTimeoutThresholdMs?: number;
   onTerminalData?: (event: TerminalDataRelayEvent) => void;
   onTerminalExit?: (event: TerminalExitRelayEvent) => void;
   onWorkerRegistered?: (device: DeviceNode) => void | Promise<void>;
@@ -71,6 +74,9 @@ interface PendingJobEntry {
   onChunk?: (chunk: CliStreamChunk) => void;
   resolve: (result: WorkerJobResult) => void;
   timer: ReturnType<typeof setTimeout>;
+  maxWallTimer?: ReturnType<typeof setTimeout>;
+  resetIdleTimer?: () => void;
+  clearTimers: () => void;
 }
 
 interface ConnectedWorkerSocket {
@@ -182,6 +188,7 @@ export class WorkerHub {
   private readonly workerToken?: string;
   private readonly defaultCwd: string;
   private readonly defaultJobTimeoutMs: number;
+  private readonly inactivityTimeoutThresholdMs: number;
   private readonly onTerminalData?: (event: TerminalDataRelayEvent) => void;
   private readonly onTerminalExit?: (event: TerminalExitRelayEvent) => void;
   private readonly onWorkerRegistered?: (device: DeviceNode) => void | Promise<void>;
@@ -196,6 +203,8 @@ export class WorkerHub {
     this.workerToken = options.workerToken?.trim() || undefined;
     this.defaultCwd = options.defaultCwd ?? process.cwd();
     this.defaultJobTimeoutMs = options.defaultJobTimeoutMs ?? DEFAULT_JOB_TIMEOUT_MS;
+    this.inactivityTimeoutThresholdMs =
+      options.inactivityTimeoutThresholdMs ?? DEFAULT_INACTIVITY_THRESHOLD_MS;
     this.onTerminalData = options.onTerminalData;
     this.onTerminalExit = options.onTerminalExit;
     this.onWorkerRegistered = options.onWorkerRegistered;
@@ -386,7 +395,7 @@ export class WorkerHub {
             jobId,
           });
         }
-        clearTimeout(pending.timer);
+        pending.clearTimers();
         this.pendingJobs.delete(jobId);
         pending.resolve({
           jobId,
@@ -408,7 +417,7 @@ export class WorkerHub {
               jobId: id,
             });
           }
-          clearTimeout(pending.timer);
+          pending.clearTimers();
           this.pendingJobs.delete(id);
           pending.resolve({
             jobId: id,
@@ -520,7 +529,7 @@ export class WorkerHub {
 
   close(): void {
     for (const [, pending] of this.pendingJobs) {
-      clearTimeout(pending.timer);
+      pending.clearTimers();
       pending.resolve({
         jobId: pending.jobId,
         deviceId: pending.deviceId,
@@ -575,11 +584,13 @@ export class WorkerHub {
     hooks?: DispatchJobHooks,
   ): Promise<WorkerJobResult> {
     const timeoutMs = job.timeoutMs ?? this.defaultJobTimeoutMs;
+    const useIdleTimeout = timeoutMs >= this.inactivityTimeoutThresholdMs;
 
     return new Promise<WorkerJobResult>((resolve) => {
-      const timer = setTimeout(() => {
+      const failOnTimeout = (reason: string) => {
         const entry = this.pendingJobs.get(job.id);
         if (!entry) return;
+        entry.clearTimers();
         this.pendingJobs.delete(job.id);
         if (worker.socket.readyState === 1) {
           this.sendToSocket(worker.socket, {
@@ -591,10 +602,30 @@ export class WorkerHub {
           jobId: job.id,
           deviceId: worker.deviceId,
           ok: false,
-          error: `Worker 任务超时（${timeoutMs}ms）`,
+          error: reason,
         });
-      }, timeoutMs);
-      timer.unref?.();
+      };
+
+      const armIdleTimer = (): ReturnType<typeof setTimeout> => {
+        const t = setTimeout(() => {
+          failOnTimeout(
+            useIdleTimeout
+              ? `Worker 任务长时间无输出响应（已静默 ${Math.round(timeoutMs / 1000)}s）`
+              : `Worker 任务超时（${timeoutMs}ms）`,
+          );
+        }, timeoutMs);
+        t.unref?.();
+        return t;
+      };
+
+      const maxWallMs = Math.max(timeoutMs * 4, 900_000);
+      let maxWallTimer: ReturnType<typeof setTimeout> | undefined;
+      if (useIdleTimeout) {
+        maxWallTimer = setTimeout(() => {
+          failOnTimeout(`Worker 任务超过最长运行上限（${Math.round(maxWallMs / 60_000)} 分钟）`);
+        }, maxWallMs);
+        maxWallTimer.unref?.();
+      }
 
       const pending: PendingJobEntry = {
         jobId: job.id,
@@ -603,8 +634,24 @@ export class WorkerHub {
         chunks: [],
         onChunk: hooks?.onChunk,
         resolve,
-        timer,
+        timer: armIdleTimer(),
+        maxWallTimer,
+        clearTimers: () => {
+          clearTimeout(pending.timer);
+          if (pending.maxWallTimer) {
+            clearTimeout(pending.maxWallTimer);
+            pending.maxWallTimer = undefined;
+          }
+        },
       };
+
+      if (useIdleTimeout) {
+        pending.resetIdleTimer = () => {
+          clearTimeout(pending.timer);
+          pending.timer = armIdleTimer();
+        };
+      }
+
       this.pendingJobs.set(job.id, pending);
 
       if (hooks?.signal) {
@@ -873,6 +920,7 @@ export class WorkerHub {
       case 'ws:worker.chunk': {
         const pending = this.pendingJobs.get(msg.jobId);
         if (pending) {
+          pending.resetIdleTimer?.();
           pending.chunks.push(msg.chunk);
           pending.onChunk?.(msg.chunk);
         }
@@ -887,7 +935,7 @@ export class WorkerHub {
         const pending = this.pendingJobs.get(msg.result.jobId);
         if (!pending) return;
 
-        clearTimeout(pending.timer);
+        pending.clearTimers();
         this.pendingJobs.delete(msg.result.jobId);
 
         // Preserve accumulated streamed chunks on `data` if worker didn't bundle them
@@ -944,7 +992,7 @@ export class WorkerHub {
       // Fail all in-flight jobs for this worker cleanly
       for (const [jobId, pending] of this.pendingJobs) {
         if (pending.deviceId === deviceId) {
-          clearTimeout(pending.timer);
+          pending.clearTimers();
           this.pendingJobs.delete(jobId);
           pending.resolve({
             jobId,

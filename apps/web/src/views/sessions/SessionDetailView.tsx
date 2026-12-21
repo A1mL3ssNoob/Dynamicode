@@ -129,7 +129,8 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
   const liveStreamLen =
     (liveStream?.text?.length ?? 0) +
     (liveStream?.thinking?.length ?? 0) +
-    (liveStream?.activeTool?.length ?? 0);
+    (liveStream?.tools?.length ?? 0) * 16 +
+    (liveStream?.tools?.reduce((acc, t) => acc + (t.out?.length ?? 0) + (t.running ? 1 : 0), 0) ?? 0);
 
   const trackedTurn = session ? turnStates[session.id] : undefined;
   const turnPhaseKey = trackedTurn ? `${trackedTurn.phase}:${trackedTurn.updatedAt}` : '';
@@ -391,7 +392,6 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
           snapshot={snapshot}
           turnState={effectiveTurnState}
           wsDisconnected={wsDisconnected}
-          onStopTurn={handleStopTurn}
           onRetryTurn={(retryText) => void handleSend(retryText)}
           onDismissTurn={() => clearTurnState(session.id)}
         />
@@ -432,6 +432,8 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
               ? '会话已结束，发消息会重新打开'
               : '继续这个会话'
           }
+          isRunning={isTurnActive(effectiveTurnState?.phase)}
+          onStop={handleStopTurn}
           onSend={handleSend}
           barLeft={
             <>

@@ -13,6 +13,10 @@ export interface SpawnCliOptions {
   env?: Record<string, string>;
   signal?: AbortSignal;
   timeoutMs?: number;
+  /** Hard wall-clock ceiling when inactivity/idle timeout mode is active (default: max(timeoutMs * 4, 900_000)) */
+  maxWallMs?: number;
+  /** Override whether timeoutMs acts as an inactivity/idle timeout (default: timeoutMs >= 30_000) */
+  idleTimeoutMode?: boolean;
   platform?: NodeJS.Platform;
 }
 
@@ -162,7 +166,14 @@ export function spawnCliProcess(
 
   let aborted = false;
   let timedOut = false;
-  let timeoutHandle: NodeJS.Timeout | undefined;
+  let idleHandle: NodeJS.Timeout | undefined;
+  let wallHandle: NodeJS.Timeout | undefined;
+  let onActivity: (() => void) | undefined;
+
+  const triggerTimeout = (): void => {
+    timedOut = true;
+    terminateChildProcess(child, platform);
+  };
 
   const onAbort = (): void => {
     aborted = true;
@@ -178,17 +189,43 @@ export function spawnCliProcess(
   }
 
   if (options.timeoutMs && options.timeoutMs > 0) {
-    timeoutHandle = setTimeout(() => {
-      timedOut = true;
-      terminateChildProcess(child, platform);
-    }, options.timeoutMs);
-    timeoutHandle.unref();
+    const useIdleMode = options.idleTimeoutMode ?? options.timeoutMs >= 30_000;
+    if (useIdleMode) {
+      const idleMs = options.timeoutMs;
+      const maxWallMs = options.maxWallMs ?? Math.max(idleMs * 4, 900_000);
+
+      const resetIdleTimer = (): void => {
+        if (idleHandle) clearTimeout(idleHandle);
+        idleHandle = setTimeout(triggerTimeout, idleMs);
+        idleHandle.unref();
+      };
+
+      onActivity = resetIdleTimer;
+      resetIdleTimer();
+      child.stdout?.on('data', resetIdleTimer);
+      child.stderr?.on('data', resetIdleTimer);
+
+      wallHandle = setTimeout(triggerTimeout, maxWallMs);
+      wallHandle.unref();
+    } else {
+      wallHandle = setTimeout(triggerTimeout, options.timeoutMs);
+      wallHandle.unref();
+    }
   }
 
   const dispose = (): void => {
-    if (timeoutHandle) {
-      clearTimeout(timeoutHandle);
-      timeoutHandle = undefined;
+    if (idleHandle) {
+      clearTimeout(idleHandle);
+      idleHandle = undefined;
+    }
+    if (wallHandle) {
+      clearTimeout(wallHandle);
+      wallHandle = undefined;
+    }
+    if (onActivity) {
+      child.stdout?.off('data', onActivity);
+      child.stderr?.off('data', onActivity);
+      onActivity = undefined;
     }
     if (options.signal) {
       options.signal.removeEventListener('abort', onAbort);

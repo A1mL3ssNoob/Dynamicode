@@ -857,6 +857,124 @@ export function extractLiveBenchScores(
 }
 
 /**
+ * Build a crisp, focused research prompt for Main Bot benchmark lookup (`主 Bot 联网补全`).
+ * Prioritizes models missing `LiveBench 2026-12-16` (`lcb` / `livebench-reasoning`) scores;
+ * if all models already have LiveBench scores, selects up to `maxModels` missing secondary
+ * domains (`vision` / `math` / `long`). Capping at `maxModels = 6` keeps search duration fast (~25–60s).
+ */
+export function buildMainBotBenchmarkPrompt(
+  models: ModelDefinition[],
+  existingBenchmarks: Record<string, ModelBenchmark>,
+  maxModels = 6,
+): { prompt: string; targetModels: ModelDefinition[] } {
+  const cap = Math.max(1, Math.floor(maxModels));
+  const lcbScores = existingBenchmarks.lcb?.scores ?? {};
+  const reasonScores = existingBenchmarks['livebench-reasoning']?.scores ?? {};
+
+  const missingLiveBench = models.filter(
+    (m) => !(m.id in lcbScores) || !(m.id in reasonScores),
+  );
+
+  let targetModels: ModelDefinition[];
+  let focusHint: string;
+
+  if (missingLiveBench.length > 0) {
+    targetModels = missingLiveBench.slice(0, cap);
+    focusHint =
+      '重点补全这些模型在 LiveBench 2026、SWE-bench、Artificial Analysis、GPQA、MMMU、OSWorld 的官方成绩。';
+  } else {
+    const hasSecondary = (modelId: string, keys: string[]): boolean =>
+      keys.some((k) => {
+        const sc = existingBenchmarks[k]?.scores;
+        return Boolean(sc && modelId in sc);
+      });
+
+    const missingSecondary = models.filter(
+      (m) =>
+        !hasSecondary(m.id, ['mainbot-vision', 'swe-multimodal', 'mmmu', 'screenspot']) ||
+        !hasSecondary(m.id, ['mainbot-math', 'livebench-math']) ||
+        !hasSecondary(m.id, ['mainbot-long', 'mrcr']),
+    );
+    targetModels = (missingSecondary.length > 0 ? missingSecondary : models).slice(0, cap);
+    focusHint =
+      '这些模型已有主榜成绩，请重点补全视觉（MMMU / ScreenSpot）、数学（LiveBench Math / AIME）、长上下文（MRCR）与 Agent（OSWorld / τ²-bench）等次级领域官方成绩。';
+  }
+
+  const modelLines = targetModels.map((m) => `- ${m.id} (${m.name})`).join('\n');
+  const prompt = [
+    '请使用联网搜索查证以下模型在权威公开排行榜（LiveBench 2026、SWE-bench、Artificial Analysis、GPQA、MMMU、OSWorld）的最新官方成绩。',
+    focusHint,
+    '执行约束：',
+    '1. 最多执行 3–4 次高命中率的汇总榜搜索，避免逐项发散查询导致超时。',
+    '2. 必须严格使用下方列出的精确 modelId 字符串，绝不改写 modelId。',
+    '3. 只输出你能附上真实 https:// 官方来源链接且分数在 0–100 范围内的公开成绩；查不到的直接省略，绝不估算或编造。',
+    '4. 最终只返回严格 JSON（不要附带多余解释）：',
+    '{"scores":[{"modelId":"...","domain":"code|front|vision|reason|agent|math|text|data|long|fact","score":0,"sourceName":"...","sourceUrl":"https://..."}]}',
+    '',
+    '待查证模型（精确 modelId）：',
+    modelLines,
+  ].join('\n');
+
+  return { prompt, targetModels };
+}
+
+/**
+ * Pure helper merging validated `MainBotResearchScore[]` into a cloned copy of `existingBenchmarks`.
+ * Preserves all existing benchmarks and user-entered `手动录入` scores intact.
+ */
+export function mergeMainBotScoresIntoBenchmarks(
+  existingBenchmarks: Record<string, ModelBenchmark>,
+  verifiedEntries: MainBotResearchScore[],
+  fetchedAt: string,
+): { benchmarks: Record<string, ModelBenchmark>; addedCount: number } {
+  const benchmarks: Record<string, ModelBenchmark> = {};
+  for (const [id, bench] of Object.entries(existingBenchmarks)) {
+    benchmarks[id] = {
+      ...bench,
+      scores: { ...bench.scores },
+    };
+  }
+
+  let addedCount = 0;
+  for (const entry of verifiedEntries) {
+    const benchId = `mainbot-${entry.domain}`;
+    const meta = MAINBOT_DOMAIN_NAMES[entry.domain] ?? {
+      name: `主 Bot 核验 · ${entry.domain}`,
+      what: '主 Bot 实时查证的官方公开榜单成绩',
+    };
+    const prev = benchmarks[benchId];
+    if (!prev) {
+      benchmarks[benchId] = {
+        id: benchId,
+        name: meta.name,
+        what: meta.what,
+        src: entry.sourceName,
+        cohort: entry.sourceName,
+        unit: '%',
+        scores: { [entry.modelId]: entry.score },
+        sourceUrl: entry.sourceUrl,
+        fetchedAt,
+        verified: true,
+      };
+      addedCount += 1;
+    } else {
+      // Never overwrite a manual entry if benchId somehow belonged to manual data
+      if (prev.src === '手动录入') continue;
+      if (prev.scores[entry.modelId] !== entry.score) {
+        prev.scores[entry.modelId] = entry.score;
+        addedCount += 1;
+      }
+      prev.fetchedAt = fetchedAt;
+      prev.verified = true;
+      if (!prev.sourceUrl) prev.sourceUrl = entry.sourceUrl;
+      if (!prev.cohort) prev.cohort = entry.sourceName;
+    }
+  }
+
+  return { benchmarks, addedCount };
+}
+
+/**
  * Parse and strictly validate JSON returned by the optional `mainBotResearcher` callback.
  * ONLY accepts entries with:
  * - modelId present in `allowedModelIds`
@@ -1113,56 +1231,33 @@ export async function fetchLiveBenchmarks(
 
   // 4. Optional Main Bot Live Research Callback
   if (options.mainBotResearcher && updatedModels.length > 0) {
+    const { prompt, targetModels } = buildMainBotBenchmarkPrompt(updatedModels, benchmarks);
     const allowedIds = new Set(updatedModels.map((m) => m.id));
-    const modelLines = updatedModels.map((m) => `- ${m.id} (${m.name})`).join('\n');
-    const prompt = [
-      '请查证以下模型在官方公开排行榜（SWE-bench / GPQA / LiveBench / OSWorld / Tau-bench / MMMU）的真实成绩。',
-      '严格要求：只输出你能附上真实 https:// 官方来源链接的公开分数，找不到的留空，绝不编造或估算。',
-      '请严格返回 JSON 格式：',
-      '{"scores":[{"modelId":"...","domain":"code|front|vision|reason|agent|math|text|data|long|fact","score":0,"sourceName":"...","sourceUrl":"https://..."}]}',
-      '',
-      '待查证模型：',
-      modelLines,
-    ].join('\n');
 
-    try {
-      const raw = await options.mainBotResearcher(prompt);
-      const verifiedEntries = parseMainBotResearchResponse(raw, allowedIds);
-      if (verifiedEntries.length > 0) {
-        sourcesSucceeded.push('主 Bot 官网与公开榜抓取');
-        for (const entry of verifiedEntries) {
-          const benchId = `mainbot-${entry.domain}`;
-          const meta = MAINBOT_DOMAIN_NAMES[entry.domain] ?? {
-            name: `主 Bot 核验 · ${entry.domain}`,
-            what: '主 Bot 实时查证的官方公开榜单成绩',
-          };
-          if (!benchmarks[benchId]) {
-            benchmarks[benchId] = {
-              id: benchId,
-              name: meta.name,
-              what: meta.what,
-              src: entry.sourceName,
-              cohort: entry.sourceName,
-              unit: '%',
-              scores: {},
-              sourceUrl: entry.sourceUrl,
-              fetchedAt,
-              verified: true,
-            };
+    if (targetModels.length > 0) {
+      try {
+        const raw = await options.mainBotResearcher(prompt);
+        const verifiedEntries = parseMainBotResearchResponse(raw, allowedIds);
+        if (verifiedEntries.length > 0) {
+          sourcesSucceeded.push('主 Bot 官网与公开榜抓取');
+          const merged = mergeMainBotScoresIntoBenchmarks(benchmarks, verifiedEntries, fetchedAt);
+          for (const [id, bench] of Object.entries(merged.benchmarks)) {
+            benchmarks[id] = bench;
           }
-          benchmarks[benchId].scores[entry.modelId] = entry.score;
-          recordDomainScore(
-            entry.domain,
-            entry.modelId,
-            entry.score,
-            entry.sourceName,
-            entry.sourceUrl,
-          );
+          for (const entry of verifiedEntries) {
+            recordDomainScore(
+              entry.domain,
+              entry.modelId,
+              entry.score,
+              entry.sourceName,
+              entry.sourceUrl,
+            );
+          }
         }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        errors.push(`主 Bot 联网核验失败：${msg}`);
       }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      errors.push(`主 Bot 联网核验失败：${msg}`);
     }
   }
 

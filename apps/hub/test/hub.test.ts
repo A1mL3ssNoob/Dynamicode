@@ -837,12 +837,20 @@ describe('@dynamic/hub integration', () => {
           );
           return;
         }
+        const promptText = job.payload.prompt ?? '';
+        let replyText = `已完成处理：${promptText}`;
+        if (promptText.trim() === '你好') {
+          replyText = '你好！我是实时模型回复，可以直接帮你想思路或拆任务。';
+        } else if (promptText.includes('用户登录接口') && job.sessionId === 'main') {
+          replyText =
+            '收到，我为你创建一个后台执行线程来落地登录接口和单元测试。\n<dispatch_thread>{"title":"实现用户登录接口并补充单元测试","category":"backend","prompt":"实现用户登录接口并补充单元测试","summary":["实现登录 API 接口","补充完整单元测试"]}</dispatch_thread>';
+        }
         workerWs.send(
           JSON.stringify({
             type: 'ws:worker.chunk',
             jobId: job.id,
             sessionId: job.sessionId,
-            chunk: { kind: 'text', text: `已完成处理：${job.payload.prompt ?? ''}` },
+            chunk: { kind: 'text', text: replyText },
           }),
         );
         workerWs.send(
@@ -852,7 +860,7 @@ describe('@dynamic/hub integration', () => {
               jobId: job.id,
               deviceId: localDevice.id,
               ok: true,
-              data: { text: `已完成处理：${job.payload.prompt ?? ''}` },
+              data: { text: replyText },
               durationMs: 15,
             },
           }),
@@ -899,37 +907,42 @@ describe('@dynamic/hub integration', () => {
       return res.data;
     };
 
-    // 1. Chat small talk & new demand routed to authenticated Claude model on local Worker
-    const hi = await cmd('chat.send', { channelId: 'main', text: '你好' });
+    // 1. 100% real model-driven Main Bot chat (ZERO canned replies, ZERO regex auto-threads)
+    const hi = await cmd<{ sessionId: string }>('chat.send', {
+      channelId: 'main',
+      text: '你好',
+      awaitTurn: true,
+    });
     expect(hi.ok).toBe(true);
+    expect(hi.data?.sessionId).toBe('main');
     expect(hi.snapshot.threads).toHaveLength(0);
+    const mainChatAfterHi = hi.snapshot.chatMessages.main ?? [];
+    const lastBotAfterHi = [...mainChatAfterHi].reverse().find((m) => m.k === 'bot');
+    expect(lastBotAfterHi?.k === 'bot' && lastBotAfterHi.text).toBe(
+      '你好！我是实时模型回复，可以直接帮你想思路或拆任务。',
+    );
 
-    const firstDemand = await cmd('chat.send', {
+    // Explicit `<dispatch_thread>` from the real model strips the tag from chat and opens a Thread + Session
+    const firstDemand = await cmd<{ sessionId: string }>('chat.send', {
       channelId: 'main',
       text: '帮我实现一个用户登录接口并补充单元测试',
+      awaitTurn: true,
     });
     expect(firstDemand.ok).toBe(true);
     expect(firstDemand.snapshot.threads).toHaveLength(1);
     expect(firstDemand.snapshot.threads[0].device).toBe(localDevice.id);
-
-    await new Promise<void>((resolve, reject) => {
-      const deadline = Date.now() + 3000;
-      const check = () => {
-        const snap = hub.kernel.getSnapshot();
-        const th = snap.threads[0];
-        const sess = snap.sessions.find((s) => s.id === th?.sessions[0]);
-        if (th?.status === 'done' && sess?.status === 'done') {
-          resolve();
-          return;
-        }
-        if (Date.now() > deadline) {
-          reject(new Error(`Background chat.send turn did not complete`));
-          return;
-        }
-        setTimeout(check, 20);
-      };
-      check();
-    });
+    expect(firstDemand.snapshot.threads[0].status).toBe('done');
+    const mainChatAfterDemand = firstDemand.snapshot.chatMessages.main ?? [];
+    expect(
+      mainChatAfterDemand.some((m) => m.k === 'bot' && m.text.includes('<dispatch_thread>')),
+    ).toBe(false);
+    expect(
+      mainChatAfterDemand.some((m) => m.k === 'bot' && m.text.includes('后台执行线程')),
+    ).toBe(true);
+    const execSess = firstDemand.snapshot.sessions.find(
+      (s) => s.id === firstDemand.snapshot.threads[0].sessions[0],
+    );
+    expect(execSess?.status).toBe('done');
 
     // 2. Project, Channel, Bot CRUD
     const proj = await cmd<{ id: string; channelId: string }>('project.create', {
@@ -1082,9 +1095,9 @@ describe('@dynamic/hub integration', () => {
 
     await hub.syncLiveCatalog(true);
 
-    // Health reports bumped version 0.1.3
+    // Health reports bumped version 0.1.4
     const health = await getJson<{ version: string }>(hub.url, '/api/health');
-    expect(health.data.version).toBe('0.1.3');
+    expect(health.data.version).toBe('0.1.4');
 
     // Connect Worker with multi-disk diskVolumes and inspect effort + thinking chunks
     const workerDevice: DeviceNode = {
@@ -1503,7 +1516,7 @@ describe('@dynamic/hub integration', () => {
     expect(fs.readFileSync(downloadedPath)).toEqual(installerBytes);
   });
 
-  it('heals stale persisted release state on startup (0.1.0 + 0.1.1 ready -> 0.1.3 clean), exposes visible Main Bot benchmark research session, and streams ordered ws:turn.status events', async () => {
+  it('heals stale persisted release state on startup (0.1.0 + 0.1.1 ready -> 0.1.4 clean), exposes visible Main Bot benchmark research session, and streams ordered ws:turn.status events', async () => {
     // 1. Startup version reconciliation on a pre-populated persisted KernelHost
     const store = new EventStore({ dbPath: ':memory:' });
     const preKernel = new KernelHost({ eventStore: store });
@@ -1531,7 +1544,7 @@ describe('@dynamic/hub integration', () => {
     });
 
     const reconciledSnap = hub.kernel.getSnapshot();
-    expect(reconciledSnap.release.currentVersion).toBe('0.1.3');
+    expect(reconciledSnap.release.currentVersion).toBe('0.1.4');
     expect(reconciledSnap.release.availableVersion).toBeNull();
     expect(reconciledSnap.release.phase).toBeNull();
     expect(reconciledSnap.release.downloadedPath).toBeUndefined();
@@ -1580,7 +1593,10 @@ describe('@dynamic/hub integration', () => {
       };
       if (job.kind !== 'cli.turn') return;
 
-      const isResearch = (job.payload.prompt ?? '').includes('官方公开排行榜');
+      const isResearch =
+        (job.payload.prompt ?? '').includes('官方公开排行榜') ||
+        (job.payload.prompt ?? '').includes('权威') ||
+        (job.payload.prompt ?? '').includes('sourceUrl');
       const replyText = isResearch
         ? JSON.stringify({
             scores: [
@@ -1649,22 +1665,24 @@ describe('@dynamic/hub integration', () => {
         (m.event as { entityId?: string }).entityId === workerDevice.id,
     );
 
-    // 2. Visible Main Bot benchmark research session (`useMainBot: true`)
+    // 2. Visible Main Bot benchmark research session (`useMainBot: true`, `awaitTurn: true`)
     const benchResearchRes = await postJson<{
       ok: boolean;
       snapshot: WorkspaceSnapshot;
-      data?: { sessionId?: string };
+      data?: { sessionId?: string; startedMainBot?: boolean };
     }>(hub.url, '/api/commands', {
       type: 'benchmark.refresh',
-      payload: { useMainBot: true },
+      payload: { useMainBot: true, awaitTurn: true },
     });
     expect(benchResearchRes.status).toBe(200);
     expect(benchResearchRes.data.ok).toBe(true);
+    expect(benchResearchRes.data.data?.startedMainBot).toBe(true);
     const researchSid = benchResearchRes.data.data?.sessionId;
     expect(researchSid).toBeTruthy();
 
     const researchSess = benchResearchRes.data.snapshot.sessions.find((s) => s.id === researchSid);
     expect(researchSess?.title).toBe('主 Bot 联网补全模型评测');
+    expect(researchSess?.sandbox).toBe('workspace-write');
     expect(researchSess?.status).toBe('done');
     expect(
       benchResearchRes.data.snapshot.transcripts[researchSid!]?.some((t) => t.k === 'user'),
@@ -1674,6 +1692,25 @@ describe('@dynamic/hub integration', () => {
         'anthropic/claude-sonnet-4.5'
       ],
     ).toBe(84.2);
+
+    // Also verify default non-blocking `useMainBot: true` returns immediately with sessionId
+    const asyncBenchRes = await postJson<{
+      ok: boolean;
+      data?: { sessionId?: string; startedMainBot?: boolean };
+    }>(hub.url, '/api/commands', {
+      type: 'benchmark.refresh',
+      payload: { useMainBot: true },
+    });
+    expect(asyncBenchRes.status).toBe(200);
+    expect(asyncBenchRes.data.ok).toBe(true);
+    expect(asyncBenchRes.data.data?.startedMainBot).toBe(true);
+    expect(asyncBenchRes.data.data?.sessionId).toBeTruthy();
+    await webCollector.waitFor(
+      (m) =>
+        m.type === 'ws:turn.status' &&
+        m.sessionId === asyncBenchRes.data.data?.sessionId &&
+        m.phase === 'completed',
+    );
 
     // 3. Ordered real-time ws:turn.status events on session.create
     const sessRes = await postJson<{
@@ -1717,5 +1754,149 @@ describe('@dynamic/hub integration', () => {
     webWs.close();
     preKernel.close();
     store.close();
+  });
+
+  it('resets WorkerHub sliding inactivity timeout on every ws:worker.chunk and broadcasts ws:session.chunk live', async () => {
+    const hub = await startTestHub({
+      workerInactivityTimeoutThresholdMs: 100,
+    });
+
+    const webWs = new WebSocket(hub.wsUrl);
+    const webCollector = createMessageCollector(webWs);
+    await waitForWsOpen(webWs);
+    await webCollector.waitFor((m) => m.type === 'ws:snapshot');
+
+    const workerDevice: DeviceNode = {
+      id: 'worker-idle-test',
+      name: 'Idle Timeout Worker',
+      role: 'Worker',
+      icon: 'monitor',
+      os: 'windows',
+      osVersion: 'Windows 11',
+      arch: 'x64',
+      status: 'online',
+      cpu: 5,
+      mem: [8, 32],
+      disk: [100, 512],
+      uptime: '1h',
+      latency: '2ms',
+      capabilities: ['Git'],
+      tools: ['powershell', 'git', 'claude'],
+      cliProviders: ['claude'],
+      cliAccounts: CLAUDE_AUTH_ACCOUNTS,
+      repos: [],
+      tailscaleIp: '100.64.0.88',
+    };
+
+    const workerWs = new WebSocket(hub.workerWsUrl);
+    await waitForWsOpen(workerWs);
+
+    workerWs.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+      if (msg.type !== 'ws:worker.job') return;
+      const job = msg.job as {
+        id: string;
+        sessionId?: string;
+        payload: { prompt?: string };
+      };
+      if (job.payload.prompt === 'stream-past-idle-timeout') {
+        // Send 3 chunks spaced 70ms apart, then result at 260ms — total > 160ms idle timeout!
+        setTimeout(() => {
+          workerWs.send(
+            JSON.stringify({
+              type: 'ws:worker.chunk',
+              jobId: job.id,
+              sessionId: job.sessionId,
+              chunk: { kind: 'thinking', text: 'Step 1' },
+            }),
+          );
+        }, 70);
+        setTimeout(() => {
+          workerWs.send(
+            JSON.stringify({
+              type: 'ws:worker.chunk',
+              jobId: job.id,
+              sessionId: job.sessionId,
+              chunk: { kind: 'text', text: 'Part 1 ' },
+            }),
+          );
+        }, 140);
+        setTimeout(() => {
+          workerWs.send(
+            JSON.stringify({
+              type: 'ws:worker.chunk',
+              jobId: job.id,
+              sessionId: job.sessionId,
+              chunk: { kind: 'text', text: 'Part 2' },
+            }),
+          );
+        }, 210);
+        setTimeout(() => {
+          workerWs.send(
+            JSON.stringify({
+              type: 'ws:worker.result',
+              result: {
+                jobId: job.id,
+                deviceId: workerDevice.id,
+                ok: true,
+                data: { text: 'Part 1 Part 2' },
+                durationMs: 260,
+              },
+            }),
+          );
+        }, 260);
+      }
+      // For 'silent-hang', send nothing to verify inactivity timeout still fires cleanly
+    });
+
+    workerWs.send(JSON.stringify({ type: 'ws:worker.register', device: workerDevice }));
+    await webCollector.waitFor(
+      (m) =>
+        m.type === 'ws:event' &&
+        (m.event as { type?: string; entityId?: string }).type === 'device.registered' &&
+        (m.event as { entityId?: string }).entityId === workerDevice.id,
+    );
+
+    const streamedChunks: unknown[] = [];
+    const aliveRes = await hub.workerHub.dispatchJob(
+      workerDevice.id,
+      {
+        id: 'job-idle-alive',
+        kind: 'cli.turn',
+        sessionId: 'S-idle-alive',
+        timeoutMs: 160,
+        payload: { prompt: 'stream-past-idle-timeout', provider: 'claude' },
+      },
+      {
+        onChunk: (chunk) => streamedChunks.push(chunk),
+      },
+    );
+    expect(aliveRes.ok).toBe(true);
+    expect(streamedChunks).toHaveLength(3);
+
+    await webCollector.waitFor(
+      (m) =>
+        m.type === 'ws:session.chunk' &&
+        m.sessionId === 'S-idle-alive' &&
+        (m.chunk as { text?: string })?.text === 'Part 2',
+    );
+    const wsChunks = webCollector.messages.filter(
+      (m) => m.type === 'ws:session.chunk' && m.sessionId === 'S-idle-alive',
+    );
+    expect(wsChunks).toHaveLength(3);
+
+    // Silent job with no chunks still times out after inactivity window
+    const silentRes = await hub.workerHub.dispatchJob(workerDevice.id, {
+      id: 'job-idle-silent',
+      kind: 'cli.turn',
+      sessionId: 'S-idle-silent',
+      timeoutMs: 140,
+      payload: { prompt: 'silent-hang', provider: 'claude' },
+    });
+    expect(silentRes.ok).toBe(false);
+    expect(silentRes.error).toMatch(/无输出响应|timed out/i);
+
+    workerWs.close();
+    webWs.close();
   });
 });

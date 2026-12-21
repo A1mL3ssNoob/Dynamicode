@@ -16,6 +16,7 @@ import type { ClientTurnState } from '../../types/view-context';
 import { CiChip, ReviewChip } from './AskCardView';
 import { ChatComposer } from './ChatComposer';
 import { ThreadStrip } from './ChatRightPanel';
+import { LiveThinkingBlock, LiveToolsList } from './LiveStreamBlocks';
 import {
   formatScheduleFreq,
   formatScheduleNextRun,
@@ -352,6 +353,7 @@ export const ChatView: React.FC<ChatViewProps> = ({ channelId, snapshot }) => {
     rightPanel,
     toggleRightPanel,
     dispatchAction,
+    streamingChunks,
     turnStates,
     wsState,
     startOptimisticTurn,
@@ -393,6 +395,21 @@ export const ChatView: React.FC<ChatViewProps> = ({ channelId, snapshot }) => {
   const turnPhaseKey = channelTurnState
     ? `${channelTurnState.phase}:${channelTurnState.updatedAt}`
     : '';
+  const chatLiveStream =
+    (linkedSessionId ? streamingChunks[linkedSessionId] : undefined) ??
+    (activeId === 'main' ? streamingChunks['main'] : undefined);
+  const chatLiveTools = chatLiveStream?.tools ?? [];
+  const hasChatLiveStream = Boolean(
+    chatLiveStream &&
+      (chatLiveStream.thinking.trim().length > 0 ||
+        chatLiveTools.length > 0 ||
+        chatLiveStream.text.trim().length > 0),
+  );
+  const chatLiveStreamLen =
+    (chatLiveStream?.text?.length ?? 0) +
+    (chatLiveStream?.thinking?.length ?? 0) +
+    chatLiveTools.length * 16 +
+    chatLiveTools.reduce((acc, t) => acc + (t.out?.length ?? 0) + (t.running ? 1 : 0), 0);
 
   // Mark channel as read when opened
   useEffect(() => {
@@ -402,13 +419,13 @@ export const ChatView: React.FC<ChatViewProps> = ({ channelId, snapshot }) => {
     }
   }, [channel, dispatchAction]);
 
-  // Stick scroll to bottom when switching channel, receiving messages, or turn updates
+  // Stick scroll to bottom when switching channel, receiving messages, or streaming updates
   useEffect(() => {
     const el = scrollRef.current;
     if (el) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [activeId, messages.length, ui.typingChannelId, turnPhaseKey]);
+  }, [activeId, messages.length, ui.typingChannelId, turnPhaseKey, chatLiveStreamLen]);
 
   const handleSend = async (text: string) => {
     startOptimisticTurn(turnKey, {
@@ -582,16 +599,39 @@ export const ChatView: React.FC<ChatViewProps> = ({ channelId, snapshot }) => {
             </div>
           )}
 
+          {hasChatLiveStream && chatLiveStream && (
+            <div className="msg-bot">
+              <div className="msg-meta">
+                <Avatar
+                  kind={channel.kind === 'bot' ? 'bot' : 'ch'}
+                  name={botDisplayName}
+                  color={bot.color}
+                  small
+                />
+                <b>{botDisplayName}</b>
+              </div>
+              {chatLiveStream.thinking && (
+                <LiveThinkingBlock
+                  text={chatLiveStream.thinking}
+                  hasTextStarted={Boolean(chatLiveStream.text.trim())}
+                />
+              )}
+              {chatLiveTools.length > 0 && <LiveToolsList tools={chatLiveTools} />}
+              {chatLiveStream.text && (
+                <div className="msg-text">
+                  <MarkdownText text={chatLiveStream.text} />
+                </div>
+              )}
+            </div>
+          )}
+
           {channelTurnState && (
             <div className="col" style={{ gap: 6 }}>
               <TurnStatusPill
                 turn={channelTurnState}
                 wsDisconnected={wsDisconnected}
-                onStop={
-                  linkedSessionId
-                    ? () => void dispatchAction('session.stop', { id: linkedSessionId })
-                    : undefined
-                }
+                hasActiveToolStep={Boolean(chatLiveTools.some((t) => t.running))}
+                hasStreamingText={Boolean(chatLiveStream?.text?.trim())}
                 onRetry={(retryText) => void handleSend(retryText)}
                 onDismiss={() => clearTurnState(turnKey)}
               />
@@ -642,6 +682,12 @@ export const ChatView: React.FC<ChatViewProps> = ({ channelId, snapshot }) => {
           channel.kind === 'bot'
             ? `给 ${botDisplayName} 发消息`
             : `在「${channel.name}」里发消息`
+        }
+        isRunning={Boolean(channelTurnState && isTurnActive(channelTurnState.phase))}
+        onStop={
+          linkedSessionId
+            ? () => void dispatchAction('session.stop', { id: linkedSessionId })
+            : () => clearTurnState(turnKey)
         }
         onSend={handleSend}
         barLeft={

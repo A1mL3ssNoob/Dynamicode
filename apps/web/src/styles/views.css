@@ -40,9 +40,9 @@
 .tr-think-head:hover { background: var(--bg-300); color: var(--text-0); }
 .tr-think-head.live { cursor: default; }
 .tr-think-head.live:hover { background: none; color: var(--text-300); }
-.tr-think-body { margin: 2px 0 0 7px; padding: 2px 0 2px 14px; border-left: 1.5px solid var(--bg-400); font-size: 14.5px; line-height: 1.65; color: var(--text-300); white-space: pre-wrap;
-  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.tr-think-body { margin: 2px 0 0 7px; padding: 4px 8px 4px 14px; border-left: 1.5px solid var(--bg-400); font-size: 14px; line-height: 1.65; color: var(--text-300); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 220px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--bg-500) transparent; }
 .tr-think.open .tr-think-body { display: block; -webkit-line-clamp: unset; }
+.tr-tool-out .code { max-height: 260px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--bg-500) transparent; }
 .tr-plan { border-radius: var(--r-lg); background: var(--bg-200); padding: 10px 14px 12px; display: flex; flex-direction: column; gap: 6px; }
 .tr-plan-head { display: flex; align-items: center; gap: 6px; color: var(--text-300); font-size: 13.5px; margin-bottom: 2px; }
 .plan-item { display: flex; align-items: center; gap: 10px; font-size: 14.5px; color: var(--text-100); }
@@ -919,27 +919,29 @@
   color: var(--text-0);
 }
 
-/* ---------- live turn status pill (.turn-pill) ---------- */
+/* ---------- borderless inline turn status line (.turn-pill) ---------- */
 .turn-pill {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 8px 12px;
-  border-radius: var(--r-lg);
-  background: var(--bg-200);
-  box-shadow: inset 0 0 0 0.5px var(--border-strong);
+  gap: 2px;
+  padding: 6px 2px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
   font-size: 13.5px;
-  color: var(--text-100);
+  color: var(--text-300);
 }
 .turn-pill-row {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   min-width: 0;
 }
 .turn-pill-dot {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   flex: none;
   background: var(--accent);
@@ -966,57 +968,79 @@
 }
 @keyframes turnPulse {
   0%, 100% { box-shadow: 0 0 0 2px var(--accent-soft); }
-  50% { box-shadow: 0 0 0 6px transparent; }
+  50% { box-shadow: 0 0 0 5px transparent; }
 }
 @keyframes turnPulseWarn {
   0%, 100% { box-shadow: 0 0 0 2px var(--warn-soft); }
-  50% { box-shadow: 0 0 0 6px transparent; }
+  50% { box-shadow: 0 0 0 5px transparent; }
 }
 .turn-pill-stage {
-  font-weight: 500;
-  color: var(--text-0);
+  font-weight: 400;
+  color: var(--text-300);
   min-width: 0;
 }
-.turn-pill-chip {
-  display: inline-flex;
-  align-items: center;
-  height: 22px;
-  padding: 0 8px;
-  border-radius: var(--r-sm);
-  background: var(--bg-0);
-  box-shadow: inset 0 0 0 0.5px var(--border-strong);
-  color: var(--text-300);
-  font-size: 12px;
-  max-width: 220px;
-}
-.turn-pill-sub {
-  padding-left: 16px;
-  font-size: 12.5px;
-  line-height: 1.5;
-  color: var(--text-300);
-  word-break: break-word;
-}
-.turn-pill-sub.slow {
-  color: var(--warn);
-}
-.turn-pill-sub.err {
+.turn-pill-stage.err {
+  font-weight: 500;
   color: var(--danger);
 }
-.turn-pill-slow {
-  background: color-mix(in srgb, var(--warn-soft) 65%, var(--bg-200));
-  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--warn) 38%, transparent);
+.turn-pill-inline-err {
+  color: var(--text-200);
+  font-size: 13px;
+  word-break: break-word;
 }
-.turn-pill-warn {
-  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--danger) 40%, transparent);
+.turn-pill-slow-note {
+  color: var(--warn);
+  font-size: 12.5px;
 }
+.turn-pill-slow,
+.turn-pill-warn,
 .turn-pill-err {
-  background: var(--danger-soft);
-  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--danger) 38%, transparent);
+  background: transparent;
+  box-shadow: none;
+  border: none;
+}
+.turn-pill-warn .turn-pill-stage {
+  color: var(--danger);
 }
 .inline-elapsed {
   font-size: 12.5px;
-  color: var(--text-300);
+  color: var(--text-400);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   flex: none;
+}
+
+/* ---------- in-place composer stop button (.send.stop / .send-btn.stop) ---------- */
+.send-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: var(--r-md);
+  background: var(--accent);
+  color: #fff;
+  display: grid;
+  place-items: center;
+  transition: background .12s, opacity .12s, transform .08s;
+}
+.send-btn:hover { background: var(--accent-hover); }
+.send-btn.off { opacity: .4; }
+.send-btn svg { stroke-width: 2; }
+.send.stop,
+.send-btn.stop {
+  background: var(--text-0);
+  color: var(--bg-0);
+  opacity: 1;
+}
+.send.stop:hover,
+.send-btn.stop:hover {
+  background: var(--danger);
+  color: #fff;
+}
+.send.stop:active,
+.send-btn.stop:active {
+  transform: scale(0.95);
+}
+.send.stop svg,
+.send-btn.stop svg {
+  fill: currentColor;
+  stroke: none;
 }

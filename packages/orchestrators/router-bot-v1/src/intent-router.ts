@@ -9,6 +9,166 @@ import type {
 import { selectModelForTask, type WorkCategory } from './planner-scheduler.js';
 import { parseNaturalSchedule, type ParsedScheduleSpec } from './schedule-runner.js';
 
+/**
+ * Concise system prompt for the real Main Bot LLM.
+ * The real LLM decides whether to answer directly in chat OR emit a structured
+ * `<dispatch_thread>` directive for an actionable engineering/research/ops task.
+ */
+export const MAIN_BOT_SYSTEM_PROMPT = [
+  '你是 Dynamicode 的主 Bot（总调度助手）。',
+  '1. 对于问候、闲聊、提问、讨论、追问、澄清或简短建议，请直接在对话中自然、简明地回答，绝不要为了寒暄或普通问答开启后台线程。',
+  '2. 只有当用户明确下达了一个需要后台执行的具体工程、编码、设计、调研、运维或代码审查任务时，才在回复的最末尾追加一个结构化派单标签：',
+  '<dispatch_thread>',
+  '{"title":"简短任务标题","category":"backend|frontend|design|research|ops|review|general","prompt":"给执行 Agent 的完整任务指令","summary":["关键目标1","关键目标2"]}',
+  '</dispatch_thread>',
+  '3. 若无需开启后台线程，绝对不要输出 `<dispatch_thread>` 标签。',
+].join('\n');
+
+export const DispatchThreadCategorySchema = z.enum([
+  'backend',
+  'frontend',
+  'design',
+  'research',
+  'ops',
+  'review',
+  'general',
+]);
+export type DispatchThreadCategory = z.infer<typeof DispatchThreadCategorySchema>;
+
+export const ParsedDispatchThreadDirectiveSchema = z.object({
+  title: z.string().min(1),
+  category: DispatchThreadCategorySchema,
+  ruleId: z.enum(['backend', 'front', 'debug', 'vision', 'research']),
+  prompt: z.string().min(1),
+  summary: z.array(z.string()),
+  projectId: z.string().min(1).optional(),
+});
+export type ParsedDispatchThreadDirective = z.infer<typeof ParsedDispatchThreadDirectiveSchema>;
+
+export interface ParseDispatchThreadResult {
+  cleanReply: string;
+  dispatch?: ParsedDispatchThreadDirective;
+}
+
+const RAW_DIRECTIVE_JSON_SCHEMA = z.object({
+  title: z.string().trim().min(1),
+  category: z.string().trim().optional(),
+  prompt: z.string().trim().min(1),
+  summary: z.array(z.string()).optional(),
+  projectId: z.string().trim().min(1).optional(),
+});
+
+function normalizeDirectiveCategory(raw?: string): DispatchThreadCategory {
+  const lower = (raw ?? '').trim().toLowerCase();
+  switch (lower) {
+    case 'backend':
+    case 'be':
+    case 'api':
+      return 'backend';
+    case 'frontend':
+    case 'front':
+    case 'fe':
+    case 'ui':
+      return 'frontend';
+    case 'design':
+    case 'vision':
+    case 'proto':
+    case 'ux':
+      return 'design';
+    case 'research':
+    case 'docs':
+    case 'doc':
+      return 'research';
+    case 'ops':
+    case 'debug':
+    case 'devops':
+    case 'infra':
+      return 'ops';
+    case 'review':
+    case 'audit':
+      return 'review';
+    case 'general':
+    default:
+      return 'general';
+  }
+}
+
+/**
+ * Map a model-emitted `<dispatch_thread>` category into one of the 5 workspace routing rule IDs.
+ */
+export function mapDirectiveCategoryToRuleId(category: DispatchThreadCategory): WorkCategory {
+  switch (category) {
+    case 'frontend':
+      return 'front';
+    case 'design':
+      return 'vision';
+    case 'research':
+      return 'research';
+    case 'ops':
+      return 'debug';
+    case 'backend':
+    case 'review':
+    case 'general':
+    default:
+      return 'backend';
+  }
+}
+
+/**
+ * Parse a structured `<dispatch_thread>{...}</dispatch_thread>` directive from the real Main Bot LLM reply.
+ *
+ * - Strips valid `<dispatch_thread>...</dispatch_thread>` blocks cleanly from `cleanReply`.
+ * - Validates `title` & `prompt` and maps `category` to a workspace routing rule ID.
+ * - If no valid `<dispatch_thread>` block exists, returns `{ cleanReply: rawText.trim() }` with `dispatch: undefined`.
+ */
+export function parseDispatchThreadDirective(rawText: string): ParseDispatchThreadResult {
+  const tagRegex = /<dispatch_thread>\s*([\s\S]*?)\s*<\/dispatch_thread>/i;
+  const match = tagRegex.exec(rawText);
+  if (!match) {
+    return { cleanReply: rawText.trim() };
+  }
+
+  let jsonCandidate = match[1].trim();
+  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(jsonCandidate);
+  if (fenced) {
+    jsonCandidate = fenced[1].trim();
+  }
+
+  try {
+    const parsedJson: unknown = JSON.parse(jsonCandidate);
+    const validated = RAW_DIRECTIVE_JSON_SCHEMA.safeParse(parsedJson);
+    if (!validated.success) {
+      return { cleanReply: rawText.trim() };
+    }
+
+    const category = normalizeDirectiveCategory(validated.data.category);
+    const ruleId = mapDirectiveCategoryToRuleId(category);
+    const summary = (validated.data.summary ?? [])
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+
+    const dispatch: ParsedDispatchThreadDirective = ParsedDispatchThreadDirectiveSchema.parse({
+      title: validated.data.title,
+      category,
+      ruleId,
+      prompt: validated.data.prompt,
+      summary,
+      ...(validated.data.projectId ? { projectId: validated.data.projectId } : {}),
+    });
+
+    const before = rawText.slice(0, match.index).trimEnd();
+    const after = rawText.slice(match.index + match[0].length).trimStart();
+    const cleanReply = [before, after].filter(Boolean).join('\n\n').trim();
+
+    return {
+      cleanReply,
+      dispatch,
+    };
+  } catch {
+    return { cleanReply: rawText.trim() };
+  }
+}
+
 export const IntentKindSchema = z.enum([
   'small_talk',
   'schedule_create',

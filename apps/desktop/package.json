@@ -1,6 +1,6 @@
 {
   "name": "@dynamic/desktop",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "private": true,
   "description": "Ultra-thin Tauri v2 cross-platform desktop shell for Dynamicode (zero business logic)",
   "type": "module",

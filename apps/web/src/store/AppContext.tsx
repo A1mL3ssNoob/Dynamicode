@@ -34,6 +34,7 @@ import type {
   ConnectionStatus,
   DesktopModePatch,
   DesktopRuntimeConfig,
+  LiveToolStep,
   ModalState,
   ModelDescriptor,
   OptimisticTurnInput,
@@ -52,7 +53,14 @@ import type {
   WsSocketState,
 } from '../types/view-context';
 
-export type { ClientTurnPhase, ClientTurnState, OptimisticTurnInput, WsSocketState };
+export type {
+  ClientTurnPhase,
+  ClientTurnState,
+  LiveToolStep,
+  OptimisticTurnInput,
+  StreamingChunkState,
+  WsSocketState,
+};
 
 const THEME_STORAGE_KEY = 'dade-theme';
 
@@ -617,11 +625,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 return next;
               }
 
-              const cur = prev[sessionId] ?? { thinking: '', text: '' };
+              const cur: StreamingChunkState = prev[sessionId] ?? {
+                thinking: '',
+                text: '',
+                tools: [],
+              };
               if (chunk.kind === 'thinking') {
+                const nextThinking =
+                  cur.thinking.length > 0 && chunk.text.startsWith(cur.thinking)
+                    ? chunk.text
+                    : cur.thinking + chunk.text;
                 return {
                   ...prev,
-                  [sessionId]: { ...cur, thinking: cur.thinking + chunk.text },
+                  [sessionId]: { ...cur, thinking: nextThinking },
                 };
               }
               if (chunk.kind === 'text') {
@@ -634,16 +650,47 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 };
               }
               if (chunk.kind === 'tool_start') {
-                const label = `${chunk.verb} ${chunk.arg}`.trim();
+                const label = [chunk.verb, chunk.arg].filter(Boolean).join(' ');
+                const idx = cur.tools.findIndex((t) => t.callId === chunk.callId);
+                const step: LiveToolStep = {
+                  callId: chunk.callId,
+                  verb: chunk.verb,
+                  arg: chunk.arg,
+                  running: true,
+                };
+                const nextTools =
+                  idx >= 0
+                    ? cur.tools.map((t, i) => (i === idx ? { ...t, ...step } : t))
+                    : [...cur.tools, step];
                 return {
                   ...prev,
-                  [sessionId]: { ...cur, activeTool: label },
+                  [sessionId]: { ...cur, activeTool: label || undefined, tools: nextTools },
+                };
+              }
+              if (chunk.kind === 'tool_output') {
+                const idx = cur.tools.findIndex((t) => t.callId === chunk.callId);
+                if (idx < 0) return prev;
+                const nextTools = cur.tools.map((t, i) =>
+                  i === idx ? { ...t, out: (t.out ?? '') + chunk.out } : t,
+                );
+                return {
+                  ...prev,
+                  [sessionId]: { ...cur, tools: nextTools },
                 };
               }
               if (chunk.kind === 'tool_end') {
+                const nextTools = cur.tools.map((t) =>
+                  t.callId === chunk.callId
+                    ? { ...t, running: false, ok: chunk.ok, out: chunk.out ?? t.out }
+                    : t,
+                );
+                const lastRunning = [...nextTools].reverse().find((t) => t.running);
+                const nextActiveTool = lastRunning
+                  ? [lastRunning.verb, lastRunning.arg].filter(Boolean).join(' ')
+                  : undefined;
                 return {
                   ...prev,
-                  [sessionId]: { ...cur, activeTool: undefined },
+                  [sessionId]: { ...cur, activeTool: nextActiveTool, tools: nextTools },
                 };
               }
               return prev;

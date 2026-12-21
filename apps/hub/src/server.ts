@@ -40,7 +40,7 @@ import {
 import { CommandHandler, type LiveCatalogSyncSummary } from './command-handler.js';
 import { WorkerHub, type ConnectedWorkerInfo } from './worker-hub.js';
 
-export const HUB_VERSION = '0.1.3';
+export const HUB_VERSION = '0.1.4';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -85,6 +85,8 @@ export interface HubServerOptions {
   gatewayRegistry?: ModelGatewayRegistry;
   /** Optional shared Worker authentication token (defaults to `env.DYNAMIC_WORKER_TOKEN`) */
   workerToken?: string;
+  /** Optional WorkerHub inactivity timeout threshold in ms (defaults to `30_000`) */
+  workerInactivityTimeoutThresholdMs?: number;
   /** Static SPA build directory (defaults to `apps/web/dist`) */
   staticDir?: string;
   /** Schedule background tick interval in ms (defaults to `60_000`; `0` disables) */
@@ -450,6 +452,9 @@ export async function createHubServer(
     kernel,
     gatewayRegistry,
     workerToken,
+    ...(options.workerInactivityTimeoutThresholdMs !== undefined
+      ? { inactivityTimeoutThresholdMs: options.workerInactivityTimeoutThresholdMs }
+      : {}),
     onTerminalData: (ev) => {
       broadcastToWeb({
         type: 'ws:terminal.data',

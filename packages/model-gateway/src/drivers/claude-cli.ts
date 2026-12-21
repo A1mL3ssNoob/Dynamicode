@@ -256,10 +256,15 @@ export function buildClaudeCliArgs(req: CliTurnRequest): string[] {
 
   switch (req.sandbox) {
     case 'read-only':
-      args.push('--permission-mode', 'plan');
+      args.push('--permission-mode', 'plan', '--allowedTools', 'WebSearch,WebFetch,Read,Glob,Grep');
       break;
     case 'workspace-write':
-      args.push('--permission-mode', 'acceptEdits');
+      args.push(
+        '--permission-mode',
+        'acceptEdits',
+        '--allowedTools',
+        'WebSearch,WebFetch,Read,Glob,Grep',
+      );
       break;
     case 'danger-full-access':
       args.push('--dangerously-skip-permissions');

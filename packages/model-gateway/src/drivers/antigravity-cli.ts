@@ -81,11 +81,30 @@ interface JsonRpcMessage {
 
 class JsonRpcError extends Error {
   readonly code?: number;
-  constructor(message: string, code?: number) {
+  readonly data?: unknown;
+  constructor(message: string, code?: number, data?: unknown) {
     super(message);
     this.name = 'JsonRpcError';
     this.code = code;
+    this.data = data;
   }
+}
+
+function formatJsonRpcErrorMessage(error: { code?: number; message?: string; data?: unknown }): string {
+  const base = error.message ?? `ACP RPC error ${error.code ?? ''}`.trim();
+  if (error.data === undefined || error.data === null) return base;
+  const detail =
+    typeof error.data === 'string'
+      ? error.data.trim()
+      : (() => {
+          try {
+            return JSON.stringify(error.data);
+          } catch {
+            return String(error.data);
+          }
+        })();
+  if (!detail || base.includes(detail)) return base;
+  return `${base}: ${detail}`;
 }
 
 const ALL_ANTIGRAVITY_EFFORTS: ReasoningEffort[] = [
@@ -652,8 +671,6 @@ export function buildAntigravityAcpArgs(
   const args = [...baseArgs];
   if (sandbox === 'danger-full-access' && !args.includes('--dangerously-skip-permissions')) {
     args.push('--dangerously-skip-permissions');
-  } else if (sandbox === 'read-only' && !args.includes('--sandbox')) {
-    args.push('--sandbox');
   }
   return args;
 }
@@ -736,8 +753,9 @@ export async function discoverAntigravityAcpModels(
       if (msg.error) {
         waiter.reject(
           new JsonRpcError(
-            msg.error.message ?? `ACP RPC error ${msg.error.code ?? ''}`,
+            formatJsonRpcErrorMessage(msg.error),
             msg.error.code,
+            msg.error.data,
           ),
         );
       } else {

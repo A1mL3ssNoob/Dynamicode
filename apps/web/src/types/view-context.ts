@@ -178,10 +178,20 @@ export interface ToastState {
   fresh?: boolean;
 }
 
+export interface LiveToolStep {
+  callId: string;
+  verb: string;
+  arg: string;
+  out?: string;
+  ok?: boolean;
+  running: boolean;
+}
+
 export interface StreamingChunkState {
   thinking: string;
   text: string;
   activeTool?: string;
+  tools: LiveToolStep[];
 }
 
 export interface CommandResult<T = unknown> {

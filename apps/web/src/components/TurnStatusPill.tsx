@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from 'react';
 import { Icon } from './Icons';
-import { EFFORT_LABELS } from './Primitives';
 import type { ClientTurnPhase, ClientTurnState } from '../types/view-context';
 
 export type { ClientTurnPhase, ClientTurnState };
@@ -56,21 +55,19 @@ export function formatElapsed(ms: number): string {
 function stageLabelFor(turn: ClientTurnState): string {
   switch (turn.phase) {
     case 'sending':
-      return '正在发送到引擎…';
+      return '正在发送…';
     case 'queued':
-      return '引擎已接收，准备启动…';
+      return '已送达，准备启动…';
     case 'connecting':
-      return '正在启动模型进程…';
+      return '正在启动模型…';
     case 'waiting_model':
-      return '已送达模型，等待首字响应…';
+      return '等待模型响应…';
     case 'thinking':
-      return '模型思考中…';
+      return '思考中…';
     case 'tool_calling':
-      return `正在调用工具：${turn.toolName || '执行中'}`;
+      return '处理中…';
     case 'streaming':
-      return '正在输出回复…';
-    case 'completed':
-      return '已完成';
+      return '正在输出…';
     case 'failed':
       return '执行失败';
     case 'aborted':
@@ -83,51 +80,59 @@ function stageLabelFor(turn: ClientTurnState): string {
 export interface TurnStatusPillProps {
   turn: ClientTurnState;
   wsDisconnected?: boolean;
+  /** True when a native tool step is already rendered in the transcript */
+  hasActiveToolStep?: boolean;
+  /** True when live assistant text is already streaming in the transcript */
+  hasStreamingText?: boolean;
+  /** @deprecated Stop button now lives in-place inside ChatComposer */
   onStop?: () => void;
   onRetry?: (prompt: string) => void;
   onDismiss?: () => void;
   className?: string;
 }
 
+/**
+ * Quiet, borderless inline status line sitting naturally in the transcript flow
+ * (`dot + muted stage label + tabular elapsed timer`), matching Claude Code / T3 Code.
+ */
 export const TurnStatusPill: React.FC<TurnStatusPillProps> = ({
   turn,
   wsDisconnected = false,
-  onStop,
+  hasActiveToolStep = false,
+  hasStreamingText = false,
   onRetry,
   onDismiss,
   className = '',
 }) => {
   const active = isTurnActive(turn.phase);
   const elapsedMs = useElapsedMs(active, turn.startedAt);
+
+  if (turn.phase === 'completed') return null;
+  if (!wsDisconnected && turn.phase === 'tool_calling' && hasActiveToolStep) return null;
+  if (!wsDisconnected && turn.phase === 'streaming' && hasStreamingText) return null;
+
   const idleSinceUpdateMs = active
     ? Math.max(0, turn.startedAt + elapsedMs - turn.updatedAt)
     : 0;
   const isSlow = active && idleSinceUpdateMs > 15_000;
   const isError = turn.phase === 'failed';
   const isAborted = turn.phase === 'aborted';
-
   const label = stageLabelFor(turn);
-  const showDetail = Boolean(turn.detail && turn.detail !== label);
-  const effortLabel = turn.effort ? EFFORT_LABELS[turn.effort] : null;
 
   if (isError || isAborted) {
     return (
       <div className={`turn-pill turn-pill-err ${className}`.trim()} role="status">
         <div className="turn-pill-row">
           <span className={`turn-pill-dot ${isError ? 'err' : 'muted'}`} />
-          <span className="turn-pill-stage">{label}</span>
-          {turn.model && (
-            <span className="turn-pill-chip">
-              {turn.model}
-              {effortLabel ? ` · ${effortLabel}` : ''}
-            </span>
+          <span className={`turn-pill-stage ${isError ? 'err' : ''}`}>{label}</span>
+          {(turn.error || turn.detail) && (
+            <span className="turn-pill-inline-err">{turn.error || turn.detail}</span>
           )}
-          <div className="grow" />
           {onRetry && turn.optimisticPrompt && (
             <button
               type="button"
-              className="btn"
-              style={{ height: 26, padding: '0 10px', fontSize: 12.5 }}
+              className="text-btn"
+              style={{ fontSize: 12.5, marginLeft: 4 }}
               onClick={() => onRetry(turn.optimisticPrompt!)}
             >
               <Icon name="refresh" size="xs" />
@@ -138,7 +143,7 @@ export const TurnStatusPill: React.FC<TurnStatusPillProps> = ({
             <button
               type="button"
               className="icon-btn"
-              style={{ width: 26, height: 26 }}
+              style={{ width: 22, height: 22 }}
               aria-label="关闭"
               onClick={onDismiss}
             >
@@ -146,11 +151,6 @@ export const TurnStatusPill: React.FC<TurnStatusPillProps> = ({
             </button>
           )}
         </div>
-        {(turn.error || showDetail) && (
-          <div className="turn-pill-sub err">
-            {turn.error || turn.detail}
-          </div>
-        )}
       </div>
     );
   }
@@ -164,52 +164,21 @@ export const TurnStatusPill: React.FC<TurnStatusPillProps> = ({
       <div className="turn-pill-row">
         <span
           className={`turn-pill-dot ${
-            wsDisconnected
-              ? 'err'
-              : turn.phase === 'completed'
-                ? 'ok'
-                : isSlow
-                  ? 'slow'
-                  : 'active'
+            wsDisconnected ? 'err' : isSlow ? 'slow' : 'active'
           }`}
         />
-        <span className="turn-pill-stage ellipsis">{label}</span>
+        <span className="turn-pill-stage ellipsis">
+          {wsDisconnected ? '与本地引擎连接中断，正在重连…' : label}
+        </span>
         {active && (
           <span className="inline-elapsed num">{formatElapsed(elapsedMs)}</span>
         )}
-        {turn.model && (
-          <span className="turn-pill-chip ellipsis">
-            {turn.model}
-            {effortLabel ? ` · ${effortLabel}` : ''}
+        {isSlow && !wsDisconnected && (
+          <span className="turn-pill-slow-note">
+            响应较慢（已等待 {Math.floor(idleSinceUpdateMs / 1000)}s），仍在运行中
           </span>
         )}
-        <div className="grow" />
-        {active && onStop && (
-          <button
-            type="button"
-            className="btn ghost"
-            style={{ height: 26, padding: '0 8px', fontSize: 12.5 }}
-            onClick={onStop}
-          >
-            <Icon name="stop" size="xs" />
-            停止
-          </button>
-        )}
       </div>
-
-      {showDetail && <div className="turn-pill-sub">{turn.detail}</div>}
-
-      {isSlow && !wsDisconnected && (
-        <div className="turn-pill-sub slow">
-          模型响应较慢（已等待 {Math.floor(idleSinceUpdateMs / 1000)}s），进程仍在运行中
-        </div>
-      )}
-
-      {wsDisconnected && (
-        <div className="turn-pill-sub err">
-          与本地引擎连接中断，正在重连…
-        </div>
-      )}
     </div>
   );
 };

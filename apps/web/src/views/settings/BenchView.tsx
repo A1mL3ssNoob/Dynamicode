@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import type { ModelBenchmark, ModelDefinition, WorkspaceSnapshot } from '@dynamic/protocol';
 import { Icon } from '../../components/Icons';
 import { MainHeader, ToggleSwitch } from '../../components/Primitives';
@@ -140,22 +140,49 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
   const [refreshError, setRefreshError] = useState<string | null>(null);
   const [showHidden, setShowHidden] = useState(false);
   const [unscoredOpen, setUnscoredOpen] = useState(false);
-  const [researchSessionId, setResearchSessionId] = useState<string | null>(null);
-  const refreshElapsed = useElapsedSeconds(refreshMode !== null);
+  const [activeResearchSessionId, setActiveResearchSessionId] = useState<string | null>(null);
+  const [mainBotPending, setMainBotPending] = useState(false);
 
-  // Detect any active or recently created Main Bot benchmark research session
+  // Detect any active or recently tracked Main Bot benchmark research session
+  const runningResearchSession = useMemo(
+    () =>
+      snapshot.sessions.find(
+        (s) =>
+          s.status === 'run' &&
+          (s.id === activeResearchSessionId || s.title.includes('主 Bot 联网')),
+      ) ?? null,
+    [snapshot.sessions, activeResearchSessionId],
+  );
+
   const activeResearchSession = useMemo(() => {
-    const running = snapshot.sessions.find(
-      (s) =>
-        s.status === 'run' &&
-        (s.id === researchSessionId || s.title.includes('主 Bot 联网')),
-    );
-    if (running) return running;
-    if (researchSessionId) {
-      return snapshot.sessions.find((s) => s.id === researchSessionId) ?? null;
+    if (runningResearchSession) return runningResearchSession;
+    if (activeResearchSessionId) {
+      return snapshot.sessions.find((s) => s.id === activeResearchSessionId) ?? null;
     }
     return null;
-  }, [snapshot.sessions, researchSessionId]);
+  }, [runningResearchSession, snapshot.sessions, activeResearchSessionId]);
+
+  useEffect(() => {
+    if (runningResearchSession && runningResearchSession.id !== activeResearchSessionId) {
+      setActiveResearchSessionId(runningResearchSession.id);
+    }
+  }, [runningResearchSession, activeResearchSessionId]);
+
+  useEffect(() => {
+    if (mainBotPending && activeResearchSession && activeResearchSession.status !== 'run') {
+      setMainBotPending(false);
+    }
+  }, [mainBotPending, activeResearchSession]);
+
+  const isMainBotRunning =
+    refreshMode === 'mainbot' ||
+    activeResearchSession?.status === 'run' ||
+    (mainBotPending && !activeResearchSession);
+  const isMainBotFailed = !isMainBotRunning && activeResearchSession?.status === 'fail';
+  const isMainBotDone = !isMainBotRunning && activeResearchSession?.status === 'done';
+
+  const fastRefreshElapsed = useElapsedSeconds(refreshMode === 'fast');
+  const mainBotElapsed = useElapsedSeconds(isMainBotRunning);
 
   // Inline score editor state
   const [editingCell, setEditingCell] = useState<{
@@ -208,7 +235,7 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
   }, [snapshot]);
 
   const handleRefresh = async (useMainBot: boolean) => {
-    if (refreshing) return;
+    if (refreshing || (useMainBot && isMainBotRunning)) return;
     setRefreshMode(useMainBot ? 'mainbot' : 'fast');
     setLastRefreshMainBot(useMainBot);
     setRefreshError(null);
@@ -216,6 +243,7 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
     const beforePicks = { ...currentPicks };
     const res = await dispatchAction<{
       sessionId?: string;
+      startedMainBot?: boolean;
       sourcesSucceeded?: string[];
       matchedScores?: number;
       benchCount?: number;
@@ -223,21 +251,31 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
       useMainBot,
       sources: snapshot.settings.benchmarks.sources,
     });
-    if (useMainBot && res.data?.sessionId) {
-      setResearchSessionId(res.data.sessionId);
-    } else if (useMainBot) {
+    if (useMainBot) {
       const nextSnap = res.snapshot ?? snapshot;
-      const latestResearch = nextSnap.sessions.find((s) =>
-        s.title.includes('主 Bot 联网'),
-      );
-      if (latestResearch) {
-        setResearchSessionId(latestResearch.id);
+      const resolvedSid =
+        res.data?.sessionId ??
+        nextSnap.sessions.find((s) => s.status === 'run' && s.title.includes('主 Bot 联网'))?.id ??
+        nextSnap.sessions.find((s) => s.title.includes('主 Bot 联网'))?.id ??
+        null;
+      if (resolvedSid) {
+        setActiveResearchSessionId(resolvedSid);
+      }
+      if (res.ok && res.data?.startedMainBot) {
+        setMainBotPending(true);
       }
     }
     setRefreshMode(null);
     if (!res.ok) {
+      setMainBotPending(false);
       const errMsg = res.error || '拉取真实评测数据失败，请检查网络连接';
       setRefreshError(errMsg);
+      return;
+    }
+    if (useMainBot && res.data?.startedMainBot) {
+      if (!res.toast) {
+        showToast('已启动主 Bot 联网补全会话，可点击上方按钮实时查看');
+      }
       return;
     }
     const nextSnap = res.snapshot ?? snapshot;
@@ -1134,7 +1172,7 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
               {refreshMode === 'fast' ? (
                 <>
                   <span className="spinner" />
-                  正在拉取官方榜单… {formatElapsed(refreshElapsed)}
+                  正在拉取官方榜单… {formatElapsed(fastRefreshElapsed)}
                 </>
               ) : (
                 <>
@@ -1146,13 +1184,13 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
             <button
               type="button"
               className="btn primary"
-              disabled={refreshing}
+              disabled={refreshing || isMainBotRunning}
               onClick={() => void handleRefresh(true)}
             >
-              {refreshMode === 'mainbot' ? (
+              {isMainBotRunning ? (
                 <>
                   <span className="spinner" />
-                  主 Bot 正在会话中联网查证… {formatElapsed(refreshElapsed)}
+                  主 Bot 联网查证中… {formatElapsed(mainBotElapsed)}
                 </>
               ) : (
                 <>
@@ -1167,46 +1205,100 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
 
       <div className="main-body scroll">
         <div className="page narrow" style={{ paddingTop: 0 }}>
-          {(refreshMode === 'mainbot' || activeResearchSession) && (
+          {(isMainBotRunning || activeResearchSession) && (
             <div
               className="card row"
               style={{
                 padding: '10px 14px',
                 marginBottom: 12,
-                boxShadow: '0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent)',
+                boxShadow: `0 0 0 1px color-mix(in srgb, ${
+                  isMainBotFailed ? 'var(--danger)' : isMainBotDone ? 'var(--ok)' : 'var(--accent)'
+                } 35%, transparent)`,
               }}
             >
-              {refreshMode === 'mainbot' || activeResearchSession?.status === 'run' ? (
+              {isMainBotRunning ? (
                 <span className="spinner" />
+              ) : isMainBotFailed ? (
+                <span style={{ color: 'var(--danger)', display: 'grid' }}>
+                  <Icon name="alert" size="sm" />
+                </span>
               ) : (
                 <span style={{ color: 'var(--ok)', display: 'grid' }}>
                   <Icon name="okCircle" size="sm" />
                 </span>
               )}
               <div className="col grow" style={{ gap: 2 }}>
-                <span style={{ fontWeight: 600, fontSize: 13.5 }}>
-                  {refreshMode === 'mainbot'
-                    ? `主 Bot 正在会话中联网查证… ${formatElapsed(refreshElapsed)}`
-                    : activeResearchSession?.status === 'run'
-                      ? '主 Bot 正在会话中联网查证（全程透明可查）'
+                <span
+                  style={{
+                    fontWeight: 600,
+                    fontSize: 13.5,
+                    color: isMainBotFailed ? 'var(--danger)' : undefined,
+                  }}
+                >
+                  {isMainBotRunning
+                    ? `主 Bot 正在会话中联网查证… ${formatElapsed(mainBotElapsed)}`
+                    : isMainBotFailed
+                      ? '主 Bot 联网补全失败'
                       : '主 Bot 联网补全已完成'}
                 </span>
                 <span className="muted" style={{ fontSize: 12.5 }}>
-                  {activeResearchSession
-                    ? `${activeResearchSession.title} · ${activeResearchSession.state}`
-                    : '点击右侧按钮可实时查看主 Bot 的检索提示词、工具调用与原始回复'}
+                  {isMainBotRunning
+                    ? activeResearchSession?.state
+                      ? `${activeResearchSession.title} · ${activeResearchSession.state}`
+                      : '已启动后台查证会话，点击右侧按钮可实时查看检索过程与原始输出'
+                    : isMainBotFailed
+                      ? activeResearchSession?.state || '查证过程中出现错误，请查看会话详情或重试'
+                      : activeResearchSession?.state
+                        ? `${activeResearchSession.title} · ${activeResearchSession.state}`
+                        : '查证完成'}
                 </span>
               </div>
-              <button
-                type="button"
-                className="btn primary"
-                onClick={() => {
-                  const sid = activeResearchSession?.id || researchSessionId;
-                  navigate(sid ? `#/sessions/${encodeURIComponent(sid)}` : '#/sessions');
-                }}
-              >
-                查看主 Bot 实时会话 →
-              </button>
+              {isMainBotRunning ? (
+                <button
+                  type="button"
+                  className="btn primary"
+                  onClick={() => {
+                    const sid = activeResearchSession?.id || activeResearchSessionId;
+                    navigate(sid ? `#/sessions/${encodeURIComponent(sid)}` : '#/sessions');
+                  }}
+                >
+                  查看主 Bot 实时会话 →
+                </button>
+              ) : (
+                <div className="row" style={{ gap: 8 }}>
+                  {isMainBotFailed && (
+                    <button
+                      type="button"
+                      className="btn primary"
+                      disabled={refreshing || isMainBotRunning}
+                      onClick={() => void handleRefresh(true)}
+                    >
+                      重试
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => {
+                      const sid = activeResearchSession?.id || activeResearchSessionId;
+                      navigate(sid ? `#/sessions/${encodeURIComponent(sid)}` : '#/sessions');
+                    }}
+                  >
+                    查看会话详情 →
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    aria-label="关闭查证状态提示"
+                    onClick={() => {
+                      setActiveResearchSessionId(null);
+                      setMainBotPending(false);
+                    }}
+                  >
+                    <Icon name="x" size="xs" />
+                  </button>
+                </div>
+              )}
             </div>
           )}
 

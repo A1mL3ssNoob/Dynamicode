@@ -31,6 +31,7 @@ import {
   buildCodexAppServerTurnParams,
   buildCodexCliArgs,
   buildHandoffPacket,
+  buildMainBotBenchmarkPrompt,
   calculateCacheHitRate,
   calculateSwitchCost,
   computeCompositeScore,
@@ -53,6 +54,7 @@ import {
   mapModelAliasToCliModel,
   matchAcpEffortValue,
   matchAcpModelId,
+  mergeMainBotScoresIntoBenchmarks,
   modelMatchesLeaderboardEntry,
   normalizeBenchmarkScore,
   normalizeModelMatchTokens,
@@ -72,6 +74,7 @@ import {
   refreshBenchmarks,
   resolveProviderForModel,
   selectAcpPermissionOption,
+  spawnCliProcess,
   updateCodingAgentCli,
 } from '../src/index.js';
 
@@ -944,6 +947,111 @@ describe('@dynamic/model-gateway — Live Model Catalog & Multi-Source Benchmark
     // OpenRouter live pricing refreshed
     expect(res.modelPrices['anthropic/claude-opus-5.5']?.inputPerM).toBe(4);
   });
+
+  it('buildMainBotBenchmarkPrompt focuses on missing models capped at 6 and mergeMainBotScoresIntoBenchmarks preserves manual scores', () => {
+    const manyModels: ModelDefinition[] = Array.from({ length: 10 }, (_, i) => ({
+      id: `anthropic/claude-model-${i + 1}`,
+      vendor: 'anthropic',
+      name: `Claude Model ${i + 1}`,
+      note: '',
+    }));
+
+    // Model 1 & 2 already have both lcb and livebench-reasoning -> prompt must prioritize models 3..8 (capped at 6!)
+    const existing: Record<string, ModelBenchmark> = {
+      lcb: {
+        id: 'lcb',
+        name: 'LiveBench Coding',
+        what: '',
+        src: 'LiveBench Official (2026-12-16)',
+        cohort: 'LiveBench 2026-12-16',
+        unit: '%',
+        scores: {
+          'anthropic/claude-model-1': 80,
+          'anthropic/claude-model-2': 78,
+        },
+        verified: true,
+      },
+      'livebench-reasoning': {
+        id: 'livebench-reasoning',
+        name: 'LiveBench Reasoning',
+        what: '',
+        src: 'LiveBench Official (2026-12-16)',
+        cohort: 'LiveBench 2026-12-16',
+        unit: '%',
+        scores: {
+          'anthropic/claude-model-1': 90,
+          'anthropic/claude-model-2': 88,
+        },
+        verified: true,
+      },
+      'manual-custom': {
+        id: 'manual-custom',
+        name: '手工录入基准',
+        what: '',
+        src: '手动录入',
+        unit: '%',
+        scores: { 'anthropic/claude-model-1': 95 },
+        verified: true,
+      },
+    };
+
+    const built = buildMainBotBenchmarkPrompt(manyModels, existing, 6);
+    expect(built.targetModels).toHaveLength(6);
+    expect(built.targetModels.map((m) => m.id)).toEqual([
+      'anthropic/claude-model-3',
+      'anthropic/claude-model-4',
+      'anthropic/claude-model-5',
+      'anthropic/claude-model-6',
+      'anthropic/claude-model-7',
+      'anthropic/claude-model-8',
+    ]);
+    expect(built.prompt).toContain('anthropic/claude-model-3');
+    expect(built.prompt).not.toContain('anthropic/claude-model-1 ');
+
+    // When all models already have LiveBench scores, falls back to secondary domains (capped at 6)
+    const twoModels = manyModels.slice(0, 2);
+    const secondary = buildMainBotBenchmarkPrompt(twoModels, existing, 6);
+    expect(secondary.targetModels.map((m) => m.id)).toEqual([
+      'anthropic/claude-model-1',
+      'anthropic/claude-model-2',
+    ]);
+    expect(secondary.prompt).toContain('次级领域');
+
+    // Pure merge helper preserves existing & manual entries and sets cohort/verified/sourceUrl
+    const merged = mergeMainBotScoresIntoBenchmarks(
+      existing,
+      [
+        {
+          modelId: 'anthropic/claude-model-3',
+          domain: 'vision',
+          score: 84.5,
+          sourceName: 'MMMU Official',
+          sourceUrl: 'https://mmmu-benchmark.github.io/',
+        },
+        {
+          modelId: 'anthropic/claude-model-4',
+          domain: 'vision',
+          score: 81.2,
+          sourceName: 'MMMU Official',
+          sourceUrl: 'https://mmmu-benchmark.github.io/',
+        },
+      ],
+      '2026-12-21T12:00:00.000Z',
+    );
+    expect(merged.addedCount).toBe(2);
+    expect(merged.benchmarks['manual-custom'].scores['anthropic/claude-model-1']).toBe(95);
+    expect(merged.benchmarks['mainbot-vision']).toMatchObject({
+      cohort: 'MMMU Official',
+      verified: true,
+      sourceUrl: 'https://mmmu-benchmark.github.io/',
+      scores: {
+        'anthropic/claude-model-3': 84.5,
+        'anthropic/claude-model-4': 81.2,
+      },
+    });
+    // Input existingBenchmarks was not mutated
+    expect(existing['mainbot-vision']).toBeUndefined();
+  });
 });
 
 describe('@dynamic/model-gateway — CLI Drivers, Effort Flags, Thinking Hygiene & Registry', () => {
@@ -972,7 +1080,7 @@ describe('@dynamic/model-gateway — CLI Drivers, Effort Flags, Thinking Hygiene
       'gemini-2.5-pro',
     );
 
-    // Claude effort flag & --include-partial-messages
+    // Claude effort flag, --include-partial-messages & non-interactive WebSearch/WebFetch allowlist
     const claudeArgs = buildClaudeCliArgs(sampleReq);
     expect(claudeArgs).toContain('--output-format');
     expect(claudeArgs).toContain('stream-json');
@@ -981,6 +1089,12 @@ describe('@dynamic/model-gateway — CLI Drivers, Effort Flags, Thinking Hygiene
     expect(claudeArgs).toContain('claude-opus-5-5');
     expect(claudeArgs).toContain('--effort');
     expect(claudeArgs).toContain('high');
+    expect(claudeArgs).toContain('--allowedTools');
+    expect(claudeArgs).toContain('WebSearch,WebFetch,Read,Glob,Grep');
+
+    const claudeReadOnlyArgs = buildClaudeCliArgs({ ...sampleReq, sandbox: 'read-only' });
+    expect(claudeReadOnlyArgs).toContain('--allowedTools');
+    expect(claudeReadOnlyArgs).toContain('WebSearch,WebFetch,Read,Glob,Grep');
 
     const claudeNoEffort = buildClaudeCliArgs({ ...sampleReq, effort: 'none' });
     expect(claudeNoEffort).not.toContain('--effort');
@@ -1045,14 +1159,14 @@ describe('@dynamic/model-gateway — CLI Drivers, Effort Flags, Thinking Hygiene
     });
     expect(codexNone.args).not.toContain('-c');
 
-    // Antigravity ACP args & pure helpers
+    // Antigravity ACP args & pure helpers (never passes --sandbox on read-only)
     expect(buildAntigravityAcpArgs('workspace-write')).toEqual(['acp', '--stdio']);
     expect(buildAntigravityAcpArgs('danger-full-access')).toEqual([
       'acp',
       '--stdio',
       '--dangerously-skip-permissions',
     ]);
-    expect(buildAntigravityAcpArgs('read-only')).toEqual(['acp', '--stdio', '--sandbox']);
+    expect(buildAntigravityAcpArgs('read-only')).toEqual(['acp', '--stdio']);
 
     const acpSessionMeta = extractModelsFromAcpSessionNew({
       models: {
@@ -1582,4 +1696,50 @@ rl.on('line', (line) => {
     expect(chunks.some((c) => c.kind === 'error' && c.code === 'ABORTED')).toBe(true);
     expect(chunks[chunks.length - 1]?.kind).toBe('done');
   });
+
+  it(
+    'resets inactivity timeout when stdout/stderr emits data and enforces short wall timeout when silent',
+    async () => {
+      // 1. Active child emitting output every 120ms for ~480ms stays alive past 300ms idle timeout
+      const activeHandle = spawnCliProcess(
+        process.execPath,
+        [
+          '-e',
+          'let n=0; const t=setInterval(()=>{ process.stdout.write("tick\\n"); if(++n>=4){ clearInterval(t); process.exit(0); } }, 120);',
+        ],
+        {
+          cwd: process.cwd(),
+          timeoutMs: 300,
+          idleTimeoutMode: true,
+          maxWallMs: 5000,
+        },
+      );
+      const activeExit = await new Promise<number | null>((resolve) => {
+        activeHandle.child.on('close', (code) => {
+          activeHandle.dispose();
+          resolve(code);
+        });
+      });
+      expect(activeExit).toBe(0);
+      expect(activeHandle.wasTimedOut()).toBe(false);
+
+      // 2. Silent child with short wall-clock timeout (< 30_000ms) times out cleanly
+      const silentHandle = spawnCliProcess(
+        process.execPath,
+        ['-e', 'setTimeout(() => {}, 10000);'],
+        {
+          cwd: process.cwd(),
+          timeoutMs: 250,
+        },
+      );
+      await new Promise<void>((resolve) => {
+        silentHandle.child.on('close', () => {
+          silentHandle.dispose();
+          resolve();
+        });
+      });
+      expect(silentHandle.wasTimedOut()).toBe(true);
+    },
+    15_000,
+  );
 });

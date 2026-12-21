@@ -13,6 +13,7 @@ import { useApp } from '../../store/AppContext';
 import type { ClientTurnState } from '../../types/view-context';
 import { AskCardView } from '../chat/AskCardView';
 import { getAskById, useChatUiState } from '../chat/chatHelpers';
+import { LiveThinkingBlock, LiveToolsList } from '../chat/LiveStreamBlocks';
 import {
   groupTranscriptIntoBlocks,
   summarizeWorkSteps,
@@ -119,7 +120,7 @@ const TranscriptItemNode: React.FC<TranscriptItemNodeProps> = ({
           </div>
         );
       }
-      const defaultOpen = true;
+      const defaultOpen = false;
       const isOpen = openKeys[key] ?? defaultOpen;
       const secs = Math.max(1, Math.round(item.secs || 1));
       return (
@@ -133,14 +134,7 @@ const TranscriptItemNode: React.FC<TranscriptItemNodeProps> = ({
             <span>思考了 {secs} 秒</span>
             <Icon name={isOpen ? 'up' : 'down'} size="xs" />
           </button>
-          {isOpen && (
-            <div
-              className="tr-think-body"
-              style={{ display: 'block', WebkitLineClamp: 'unset', overflow: 'visible' }}
-            >
-              {trimmed}
-            </div>
-          )}
+          {isOpen && <div className="tr-think-body">{trimmed}</div>}
         </div>
       );
     }
@@ -288,7 +282,6 @@ export interface TranscriptViewProps {
   snapshot: WorkspaceSnapshot;
   turnState?: ClientTurnState;
   wsDisconnected?: boolean;
-  onStopTurn?: () => void;
   onRetryTurn?: (prompt: string) => void;
   onDismissTurn?: () => void;
 }
@@ -306,7 +299,6 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
   snapshot,
   turnState,
   wsDisconnected = false,
-  onStopTurn,
   onRetryTurn,
   onDismissTurn,
 }) => {
@@ -316,11 +308,12 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
   const blocks = groupTranscriptIntoBlocks(items, session);
 
   const liveStream = streamingChunks?.[session.id];
+  const liveTools = liveStream?.tools ?? [];
   const hasLiveStream = Boolean(
     liveStream &&
-      ((liveStream.thinking && liveStream.thinking.length > 0) ||
-        (liveStream.activeTool && liveStream.activeTool.length > 0) ||
-        (liveStream.text && liveStream.text.length > 0)),
+      ((liveStream.thinking && liveStream.thinking.trim().length > 0) ||
+        liveTools.length > 0 ||
+        (liveStream.text && liveStream.text.trim().length > 0)),
   );
 
   // Show immediate 0ms optimistic user bubble if the newly sent prompt hasn't landed at tail yet
@@ -496,25 +489,12 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
       {hasLiveStream && liveStream && (
         <>
           {liveStream.thinking && (
-            <div className="tr-think open">
-              <div className="tr-think-head live">
-                <span className="spinner" />
-                <span>正在思考</span>
-              </div>
-              <div className="tr-think-body">{liveStream.thinking}</div>
-            </div>
+            <LiveThinkingBlock
+              text={liveStream.thinking}
+              hasTextStarted={Boolean(liveStream.text.trim())}
+            />
           )}
-          {liveStream.activeTool && (
-            <div className="tr-tool">
-              <div className="tr-tool-head">
-                <span className="bullet run" />
-                <span className="verb">Tool</span>
-                <span className="grow ellipsis">{liveStream.activeTool}</span>
-                <span className="spinner" />
-                <span className="muted">运行中</span>
-              </div>
-            </div>
-          )}
+          {liveTools.length > 0 && <LiveToolsList tools={liveTools} />}
           {liveStream.text && (
             <div className="tr-text">
               <MarkdownText text={liveStream.text} />
@@ -523,12 +503,13 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
         </>
       )}
 
-      {/* Live T3-Code / Codex-style turn status pill */}
+      {/* Live borderless inline turn status indicator */}
       {turnState && (
         <TurnStatusPill
           turn={turnState}
           wsDisconnected={wsDisconnected}
-          onStop={onStopTurn}
+          hasActiveToolStep={Boolean(liveTools.some((t) => t.running))}
+          hasStreamingText={Boolean(liveStream?.text?.trim())}
           onRetry={onRetryTurn}
           onDismiss={onDismissTurn}
         />

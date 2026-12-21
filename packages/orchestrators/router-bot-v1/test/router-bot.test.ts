@@ -22,6 +22,8 @@ import {
   createStageHandoff,
   DiffReviewAgent,
   isNoisyChunk,
+  MAIN_BOT_SYSTEM_PROMPT,
+  parseDispatchThreadDirective,
   parseNaturalSchedule,
   PolicyGate,
   projectWorkerStream,
@@ -1097,7 +1099,7 @@ describe('3. Planner & Node Scheduler (Honest Empty / Authenticated-CLI Routing)
     expect(emptyRewrite.ranking).toBeNull();
     expect(Object.values(emptyRewrite.rule.weights).reduce((a, b) => a + b, 0)).toBe(100);
 
-    // Engine replies honestly in chat instead of spawning a broken thread when 0 models exist
+    // Engine does NOT emit canned replies or bogus threads on raw `chat.message.created` when 0 models exist
     const engine = createRouterBotV1Engine();
     const emptyMock = createMockKernelContext(emptySnap);
     await engine.onEvent(
@@ -1113,10 +1115,8 @@ describe('3. Planner & Node Scheduler (Honest Empty / Authenticated-CLI Routing)
       },
       emptyMock.ctx,
     );
-    expect(emptyMock.emittedEvents.some((e) => e.type === 'thread.created')).toBe(false);
+    expect(emptyMock.emittedEvents.length).toBe(0);
     expect(emptyMock.dispatchedJobs.length).toBe(0);
-    const botMsg = emptyMock.emittedEvents.find((e) => e.type === 'chat.message.created');
-    expect(String(botMsg?.payload.text)).toContain('尚未登录任何原生 CLI');
 
     // 2. Authenticated models present, 0 benchmarks fetched yet
     const noBenchSnap = createRealWorkspaceFixture();
@@ -1672,68 +1672,126 @@ describe('7. Schedule Runner (Natural-Language Parser & Stop-When-Achieved)', ()
   });
 });
 
-describe('8. RouterBotV1Engine End-to-End Orchestration', () => {
-  it('handles small talk without opening a thread, and dispatches new demands cleanly without raw tool noise in chat', async () => {
+describe('8. Model-Driven Main Bot Directive & RouterBotV1Engine Orchestration', () => {
+  it('parses <dispatch_thread> directives cleanly and returns undefined for normal chat replies', () => {
+    expect(MAIN_BOT_SYSTEM_PROMPT).toContain('<dispatch_thread>');
+
+    // 1. Normal chat reply -> dispatch is undefined
+    const normal = parseDispatchThreadDirective('  你好！有什么我可以帮你的？  ');
+    expect(normal.cleanReply).toBe('你好！有什么我可以帮你的？');
+    expect(normal.dispatch).toBeUndefined();
+
+    // 2. Structured <dispatch_thread> directive -> cleanReply stripped + parsed directive
+    const withDirective = parseDispatchThreadDirective(
+      [
+        '好的，我来开一个后台线程帮你实现优惠券核销接口。',
+        '',
+        '<dispatch_thread>',
+        '{"title":"新增优惠券核销接口","category":"backend","prompt":"在移动商城后端新增 POST /api/coupons/redeem 接口并补充单测","summary":["设计核销接口与幂等校验","编写单元测试并通过"]}',
+        '</dispatch_thread>',
+      ].join('\n'),
+    );
+    expect(withDirective.cleanReply).toBe('好的，我来开一个后台线程帮你实现优惠券核销接口。');
+    expect(withDirective.dispatch).toBeDefined();
+    expect(withDirective.dispatch?.title).toBe('新增优惠券核销接口');
+    expect(withDirective.dispatch?.category).toBe('backend');
+    expect(withDirective.dispatch?.ruleId).toBe('backend');
+    expect(withDirective.dispatch?.prompt).toContain('/api/coupons/redeem');
+    expect(withDirective.dispatch?.summary).toEqual([
+      '设计核销接口与幂等校验',
+      '编写单元测试并通过',
+    ]);
+
+    // 3. Frontend / design / ops category mapping + fenced json inside tag
+    const fencedFront = parseDispatchThreadDirective(
+      '马上处理。\n<dispatch_thread>\n```json\n{"title":"重构结账按钮","category":"frontend","prompt":"调整结账按钮圆角为 8px","summary":["更新样式"]}\n```\n</dispatch_thread>',
+    );
+    expect(fencedFront.cleanReply).toBe('马上处理。');
+    expect(fencedFront.dispatch?.category).toBe('frontend');
+    expect(fencedFront.dispatch?.ruleId).toBe('front');
+
+    // 4. Malformed JSON or missing required fields -> safe fallback without throwing
+    const malformed = parseDispatchThreadDirective('回复内容 <dispatch_thread>{bad json</dispatch_thread>');
+    expect(malformed.dispatch).toBeUndefined();
+    expect(malformed.cleanReply).toBe('回复内容 <dispatch_thread>{bad json</dispatch_thread>');
+
+    const missingPrompt = parseDispatchThreadDirective(
+      '回复内容 <dispatch_thread>{"title":"仅有标题"}</dispatch_thread>',
+    );
+    expect(missingPrompt.dispatch).toBeUndefined();
+  });
+
+  it('emits ZERO canned replies and ZERO bogus threads on raw chat.message.created ("你好", "这么快？")', async () => {
     const engine = createRouterBotV1Engine();
     expect(engine.id).toBe('router-bot-v1');
     expect(engine.version).toBe('1.0.0');
 
-    // A) Small talk
-    const mock1 = createMockKernelContext(createRealWorkspaceFixture());
-    await engine.onEvent(
-      {
-        id: 'evt-in-1',
-        seq: 1,
-        ts: '2026-12-21T10:30:00.000Z',
-        type: 'chat.message.created',
-        actor: { kind: 'user', id: 'u1', name: '你' },
-        entityType: 'chat',
-        entityId: 'main',
-        payload: { channelId: 'main', k: 'user', text: '今天天气怎么样？' },
-      },
-      mock1.ctx,
-    );
-
-    expect(mock1.emittedEvents.some((e) => e.type === 'thread.created')).toBe(false);
-    expect(mock1.emittedEvents.some((e) => e.type === 'chat.message.created')).toBe(true);
-    expect(mock1.dispatchedJobs.length).toBe(0);
-
-    // B) New demand
-    const mock2 = createMockKernelContext(createRealWorkspaceFixture());
-    await engine.onEvent(
-      {
-        id: 'evt-in-2',
-        seq: 2,
-        ts: '2026-12-21T10:31:00.000Z',
-        type: 'chat.message.created',
-        actor: { kind: 'user', id: 'u1', name: '你' },
-        entityType: 'chat',
-        entityId: 'main',
-        payload: {
-          channelId: 'main',
-          k: 'user',
-          text: '给移动商城加一个优惠券核销接口',
+    const mock = createMockKernelContext(createRealWorkspaceFixture());
+    for (const [idx, text] of ['你好', '这么快？', '今天天气怎么样？', '帮我写个接口'].entries()) {
+      await engine.onEvent(
+        {
+          id: `evt-raw-${idx}`,
+          seq: idx + 1,
+          ts: '2026-12-21T19:30:00.000Z',
+          type: 'chat.message.created',
+          actor: { kind: 'user', id: 'u1', name: '你' },
+          entityType: 'chat',
+          entityId: 'main',
+          payload: { channelId: 'main', k: 'user', text },
         },
-      },
-      mock2.ctx,
-    );
+        mock.ctx,
+      );
+    }
 
-    expect(mock2.emittedEvents.some((e) => e.type === 'thread.created')).toBe(true);
-    expect(mock2.emittedEvents.some((e) => e.type === 'issue.created')).toBe(true);
-    expect(mock2.emittedEvents.some((e) => e.type === 'session.created')).toBe(true);
+    expect(mock.emittedEvents.length).toBe(0);
+    expect(mock.dispatchedJobs.length).toBe(0);
+  });
+
+  it('dispatches structured threads from model directives with Thread + Issue + Session + Handoff + Dispatch Card and noise-free chat', async () => {
+    const engine = createRouterBotV1Engine();
+
+    // A) Model-driven dispatchStructuredThread
+    const mock = createMockKernelContext(createRealWorkspaceFixture());
+    const parsed = parseDispatchThreadDirective(
+      '好的，已为你安排后台线程。\n<dispatch_thread>{"title":"新增优惠券核销接口","category":"backend","prompt":"给移动商城加一个优惠券核销接口并补充测试","summary":["实现核销逻辑","补全 12 项单测"]}</dispatch_thread>',
+    );
+    expect(parsed.dispatch).toBeDefined();
+
+    const dispatched = await engine.dispatchStructuredThread(mock.ctx, {
+      channelId: 'main',
+      userText: '给移动商城加一个优惠券核销接口',
+      directive: parsed.dispatch!,
+      nowTime: '19:35',
+      actor: { kind: 'user', id: 'u1', name: '你' },
+    });
+
+    expect(dispatched.threadId).toBe('T-143');
+    expect(dispatched.sessionId).toBe('S-205');
+    expect(dispatched.issueId).toBe('DYN-19');
+    expect(dispatched.model).toBe('anthropic/claude-opus-4.6');
+    expect(dispatched.effort).toBe('high');
+    expect(dispatched.device).toBe('win-desk');
+
+    const threadEvt = mock.emittedEvents.find((e) => e.type === 'thread.created');
+    expect(threadEvt).toBeDefined();
+    expect((threadEvt?.payload.thread as { title?: string }).title).toBe('新增优惠券核销接口');
+    expect(mock.emittedEvents.some((e) => e.type === 'issue.created')).toBe(true);
+    expect(mock.emittedEvents.some((e) => e.type === 'session.created')).toBe(true);
+    expect(mock.emittedEvents.some((e) => e.type === 'handoff.created')).toBe(true);
+    expect(mock.savedHandoffs.length).toBe(1);
     expect(
-      mock2.emittedEvents.some(
+      mock.emittedEvents.some(
         (e) => e.type === 'chat.message.created' && e.payload.k === 'dispatch',
       ),
     ).toBe(true);
-    expect(mock2.dispatchedJobs.length).toBe(1);
+    expect(mock.dispatchedJobs.length).toBe(1);
 
-    const transcriptEvents = mock2.emittedEvents.filter(
+    const transcriptEvents = mock.emittedEvents.filter(
       (e) => e.type === 'transcript.entry.appended',
     );
     expect(transcriptEvents.length).toBeGreaterThan(0);
 
-    const chatTexts = mock2.emittedEvents
+    const chatTexts = mock.emittedEvents
       .filter((e) => e.type === 'chat.message.created')
       .map((e) => JSON.stringify(e.payload))
       .join('\n');
@@ -1741,7 +1799,7 @@ describe('8. RouterBotV1Engine End-to-End Orchestration', () => {
     expect(chatTexts).not.toContain('orderService apps/');
     expect(chatTexts).toContain('已完成接口改造并通过 12 项测试');
 
-    // C) Schedule tick opens thread and disables achieved goal schedule
+    // B) Schedule tick opens thread and disables achieved goal schedule
     const mock3 = createMockKernelContext(createRealWorkspaceFixture());
     const snap3 = mock3.ctx.contextStore.getSnapshot();
     snap3.schedules = [
@@ -1785,7 +1843,7 @@ describe('8. RouterBotV1Engine End-to-End Orchestration', () => {
     ).toBe(true);
   });
 
-  it('emits terminal session.updated, thread.updated, and usage.logged after dispatchSessionTurn (success & fail)', async () => {
+  it('emits terminal session.updated, thread.updated, and usage.logged after dispatchStructuredThread (success & fail)', async () => {
     const engine = createRouterBotV1Engine();
 
     // 1) Success turn with usage payload
@@ -1814,19 +1872,18 @@ describe('8. RouterBotV1Engine End-to-End Orchestration', () => {
       },
     });
 
-    await engine.onEvent(
-      {
-        id: 'evt-term-ok',
-        seq: 10,
-        ts: '2026-12-21T15:35:00.000Z',
-        type: 'chat.message.created',
-        actor: { kind: 'user', id: 'u1', name: '你' },
-        entityType: 'chat',
-        entityId: 'main',
-        payload: { channelId: 'main', k: 'user', text: '给移动商城加一个发票下载接口' },
+    await engine.dispatchStructuredThread(mockOk.ctx, {
+      channelId: 'main',
+      userText: '给移动商城加一个发票下载接口',
+      directive: {
+        title: '新增发票下载接口',
+        category: 'backend',
+        ruleId: 'backend',
+        prompt: '实现发票 PDF 下载接口并验证权限',
+        summary: ['实现接口', '权限校验'],
       },
-      mockOk.ctx,
-    );
+      nowTime: '15:35',
+    });
 
     const sessionDone = mockOk.emittedEvents.find((e) => e.type === 'session.updated');
     expect(sessionDone).toBeDefined();
@@ -1860,19 +1917,18 @@ describe('8. RouterBotV1Engine End-to-End Orchestration', () => {
       data: { chunks: [] },
     });
 
-    await engine.onEvent(
-      {
-        id: 'evt-term-fail',
-        seq: 11,
-        ts: '2026-12-21T15:36:00.000Z',
-        type: 'chat.message.created',
-        actor: { kind: 'user', id: 'u1', name: '你' },
-        entityType: 'chat',
-        entityId: 'main',
-        payload: { channelId: 'main', k: 'user', text: '给移动商城加一个积分兑换接口' },
+    await engine.dispatchStructuredThread(mockFail.ctx, {
+      channelId: 'main',
+      userText: '给移动商城加一个积分兑换接口',
+      directive: {
+        title: '新增积分兑换接口',
+        category: 'backend',
+        ruleId: 'backend',
+        prompt: '实现积分兑换接口',
+        summary: ['实现兑换逻辑'],
       },
-      mockFail.ctx,
-    );
+      nowTime: '15:36',
+    });
 
     const sessionFail = mockFail.emittedEvents.find((e) => e.type === 'session.updated');
     expect(sessionFail).toBeDefined();
@@ -1891,20 +1947,20 @@ describe('8. RouterBotV1Engine End-to-End Orchestration', () => {
     snap.routingRules.backend.effort = 'xhigh'; // opus supports ['low','medium','high','max'] -> clamps to 'high'
 
     const mock = createMockKernelContext(snap);
-    await engine.onEvent(
-      {
-        id: 'evt-effort-1',
-        seq: 20,
-        ts: '2026-12-21T17:40:00.000Z',
-        type: 'chat.message.created',
-        actor: { kind: 'user', id: 'u1', name: '你' },
-        entityType: 'chat',
-        entityId: 'main',
-        payload: { channelId: 'main', k: 'user', text: '给移动商城新增一个退款回调接口' },
+    const res = await engine.dispatchStructuredThread(mock.ctx, {
+      channelId: 'main',
+      userText: '给移动商城新增一个退款回调接口',
+      directive: {
+        title: '新增退款回调接口',
+        category: 'backend',
+        ruleId: 'backend',
+        prompt: '实现支付渠道退款回调接口与验签',
+        summary: ['实现回调验签', '更新订单状态'],
       },
-      mock.ctx,
-    );
+      nowTime: '17:40',
+    });
 
+    expect(res.effort).toBe('high');
     expect(mock.dispatchedJobs.length).toBe(1);
     expect(mock.dispatchedJobs[0].job.payload.effort).toBe('high');
 
