@@ -1,10 +1,11 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Icon } from './Icons';
-import { ModalShell } from './Primitives';
+import { ModalShell, StatusBadge } from './Primitives';
 import { CommandPalette } from './CommandPalette';
 import { ShortcutModal } from './ShortcutModal';
 import { useApp } from '../store/AppContext';
 import { getRegisteredModal } from '../views/registry';
+import { getHubBaseUrl, isTauriRuntime, setHubBaseUrl } from '../api/client';
 
 export const GlobalModals: React.FC = () => {
   const ctx = useApp();
@@ -14,6 +15,13 @@ export const GlobalModals: React.FC = () => {
   const [termLines, setTermLines] = useState<Array<{ cmd?: string; out?: string }>>([]);
   const [termInput, setTermInput] = useState('');
   const [ciRunNum, setCiRunNum] = useState<number | null>(null);
+  const [hubUrlInput, setHubUrlInput] = useState('');
+
+  useEffect(() => {
+    if (modal?.type === 'hubConfig') {
+      setHubUrlInput(getHubBaseUrl());
+    }
+  }, [modal?.type]);
 
   if (!modal) return null;
 
@@ -327,7 +335,7 @@ export const GlobalModals: React.FC = () => {
           }
         >
           <p style={{ margin: '0 0 12px', color: 'var(--text-200)' }}>
-            在新设备上运行这条命令。它会加入你的 Tailscale 网络，并作为 Worker 注册到 Hub。
+            在新设备上运行这条命令。它会加入你的 Tailscale 网络，并作为 Worker 注册到 Dynamicode Hub。
           </p>
           <div className="code">{installCmd}</div>
         </ModalShell>
@@ -378,6 +386,88 @@ export const GlobalModals: React.FC = () => {
                     : '';
                   setTermLines((prev) => [...prev, { cmd: termInput, out }]);
                   setTermInput('');
+                }
+              }}
+            />
+          </div>
+        </ModalShell>
+      );
+    }
+
+    case 'hubConfig': {
+      const statusKind =
+        ctx.connectionStatus === 'connected'
+          ? 'online'
+          : ctx.connectionStatus === 'offline'
+            ? 'offline'
+            : 'run';
+      const statusLabel =
+        ctx.connectionStatus === 'connected'
+          ? '已连接'
+          : ctx.connectionStatus === 'offline'
+            ? '离线（本地空白）'
+            : '连接中…';
+      return (
+        <ModalShell
+          open
+          title="配置 Hub 地址"
+          onClose={closeModal}
+          footer={
+            <>
+              <button
+                type="button"
+                className="btn ghost"
+                onClick={() => {
+                  const next = setHubBaseUrl('');
+                  setHubUrlInput(next);
+                  showToast('已恢复默认 Hub 地址');
+                  closeModal();
+                }}
+              >
+                恢复默认
+              </button>
+              <div className="grow" />
+              <button type="button" className="btn" onClick={closeModal}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => {
+                  const next = setHubBaseUrl(hubUrlInput);
+                  showToast(next ? `正在连接 ${next}` : '已切回同源 Hub');
+                  closeModal();
+                }}
+              >
+                保存并连接
+              </button>
+            </>
+          }
+        >
+          <div className="rows" style={{ marginBottom: 14 }}>
+            <div className="r">
+              <span className="lbl">当前状态</span>
+              <StatusBadge status={statusKind} label={statusLabel} />
+            </div>
+            <div className="r">
+              <span className="lbl">运行环境</span>
+              <span className="muted">{isTauriRuntime() ? '桌面客户端 (Tauri v2)' : 'Web / PWA'}</span>
+            </div>
+          </div>
+          <div className="field">
+            <label htmlFor="hub-url-input">Hub 服务地址</label>
+            <input
+              id="hub-url-input"
+              className="input mono"
+              autoFocus
+              value={hubUrlInput}
+              onChange={(e) => setHubUrlInput(e.target.value)}
+              placeholder="http://127.0.0.1:5173 或 http://mac-mini:5173"
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  const next = setHubBaseUrl(hubUrlInput);
+                  showToast(next ? `正在连接 ${next}` : '已切回同源 Hub');
+                  closeModal();
                 }
               }}
             />

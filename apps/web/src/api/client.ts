@@ -8,16 +8,148 @@ import type { CommandResult, ConnectionStatus } from '../types/view-context';
 
 export type WsEnvelope = WsServerMessage | { type: string; [key: string]: unknown };
 
+const HUB_URL_STORAGE_KEY = 'dade-hub-url';
+const DEFAULT_TAURI_HUB_URL = 'http://127.0.0.1:5173';
+
+interface TauriRuntimeConfig {
+  hubUrl?: string;
+  port?: number;
+  homeDir?: string;
+  channel?: string;
+  version?: string;
+}
+
+interface TauriInternals {
+  invoke?: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+}
+
+let resolvedApiBase: string = '';
+let initialized = false;
+let initPromise: Promise<string> | null = null;
+const hubUrlListeners = new Set<(url: string) => void>();
+
+function normalizeBaseUrl(raw: string | null | undefined): string {
+  if (!raw) return '';
+  return raw.trim().replace(/\/+$/, '');
+}
+
+export function isTauriRuntime(): boolean {
+  if (typeof window === 'undefined') return false;
+  return (
+    '__TAURI_INTERNALS__' in window ||
+    window.location.protocol === 'tauri:' ||
+    window.location.hostname === 'tauri.localhost'
+  );
+}
+
+function readStoredHubUrl(): string {
+  try {
+    return normalizeBaseUrl(window.localStorage.getItem(HUB_URL_STORAGE_KEY));
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Resolves the Hub base URL once on startup:
+ *   1. User override in `localStorage.getItem('dade-hub-url')`
+ *   2. Build-time `import.meta.env.VITE_HUB_URL`
+ *   3. In Tauri v2 desktop runtime: `get_runtime_config` IPC (fallback `http://127.0.0.1:5173`)
+ *   4. In browser/PWA: `''` (same-origin `/api/*` & `/ws`)
+ */
+export async function initApiBase(): Promise<string> {
+  if (initialized) return resolvedApiBase;
+  if (initPromise) return initPromise;
+
+  initPromise = (async () => {
+    const stored = readStoredHubUrl();
+    if (stored) {
+      resolvedApiBase = stored;
+      initialized = true;
+      return resolvedApiBase;
+    }
+
+    const fromEnv = normalizeBaseUrl(import.meta.env.VITE_HUB_URL);
+    if (fromEnv) {
+      resolvedApiBase = fromEnv;
+      initialized = true;
+      return resolvedApiBase;
+    }
+
+    if (isTauriRuntime()) {
+      try {
+        const internals = (window as unknown as { __TAURI_INTERNALS__?: TauriInternals })
+          .__TAURI_INTERNALS__;
+        const cfg = await internals?.invoke?.<TauriRuntimeConfig>('get_runtime_config');
+        const fromTauri = normalizeBaseUrl(cfg?.hubUrl);
+        resolvedApiBase = fromTauri || DEFAULT_TAURI_HUB_URL;
+      } catch {
+        resolvedApiBase = DEFAULT_TAURI_HUB_URL;
+      }
+      initialized = true;
+      return resolvedApiBase;
+    }
+
+    resolvedApiBase = '';
+    initialized = true;
+    return resolvedApiBase;
+  })();
+
+  return initPromise;
+}
+
+export function getHubBaseUrl(): string {
+  if (initialized) return resolvedApiBase;
+  const stored = readStoredHubUrl();
+  if (stored) return stored;
+  const fromEnv = normalizeBaseUrl(import.meta.env.VITE_HUB_URL);
+  if (fromEnv) return fromEnv;
+  if (isTauriRuntime()) return DEFAULT_TAURI_HUB_URL;
+  return '';
+}
+
+export function setHubBaseUrl(url: string): string {
+  const normalized = normalizeBaseUrl(url);
+  try {
+    if (normalized) {
+      window.localStorage.setItem(HUB_URL_STORAGE_KEY, normalized);
+    } else {
+      window.localStorage.removeItem(HUB_URL_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+
+  if (normalized) {
+    resolvedApiBase = normalized;
+    initialized = true;
+  } else {
+    const fromEnv = normalizeBaseUrl(import.meta.env.VITE_HUB_URL);
+    resolvedApiBase = fromEnv || (isTauriRuntime() ? DEFAULT_TAURI_HUB_URL : '');
+    initialized = true;
+  }
+
+  for (const fn of hubUrlListeners) {
+    fn(resolvedApiBase);
+  }
+  return resolvedApiBase;
+}
+
+export function subscribeHubUrlChange(listener: (url: string) => void): () => void {
+  hubUrlListeners.add(listener);
+  return () => {
+    hubUrlListeners.delete(listener);
+  };
+}
+
 function getApiBase(): string {
-  const configured = import.meta.env.VITE_HUB_URL;
-  if (!configured) return '';
-  return configured.replace(/\/+$/, '');
+  return getHubBaseUrl();
 }
 
 function getWsUrl(): string {
-  const configured = import.meta.env.VITE_HUB_URL;
-  if (configured) {
-    return `${configured.replace(/\/+$/, '').replace(/^http/, 'ws')}/ws`;
+  const base = getHubBaseUrl();
+  if (base) {
+    return `${base.replace(/^http/, 'ws')}/ws`;
   }
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   return `${proto}//${window.location.host}/ws`;
@@ -197,6 +329,19 @@ export class HubRealtimeClient {
     socket.onerror = () => {
       // onclose fires immediately after onerror
     };
+  }
+
+  reconnectNow(): void {
+    if (this.closed) return;
+    this.attempt = 0;
+    this.clearTimer();
+    if (this.ws) {
+      const prev = this.ws;
+      this.ws = null;
+      prev.onclose = null;
+      prev.close();
+    }
+    this.connect();
   }
 
   send(envelope: WsClientMessage): boolean {

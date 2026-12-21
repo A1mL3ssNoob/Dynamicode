@@ -503,19 +503,23 @@ const WorkerTerminalModalBody: React.FC<{ modal: ModalState; ctx: AppContextValu
   const isWin = device?.os === 'windows';
   const prompt = isWin ? `PS C:\\Users\\dev>` : `${deviceLabel} ~ %`;
 
-  const [lines, setLines] = useState<Array<{ cmd: string; out: string; ok?: boolean }>>([
-    {
-      cmd: 'git worktree list',
-      out: isWin
-        ? 'D:/Dynamic                a41c9e2 [main]\nD:/wt/t-140               3f19d0a [agent/t-140-paging]'
-        : '/Users/dev/app            a41c9e2 [main]\n/Users/dev/wt/t-139       8c2d1f0 [agent/t-139-login]',
-    },
-    {
-      cmd: 'claude --version',
-      out: '2.1.0 (Claude Code)',
-      ok: true,
-    },
-  ]);
+  const [lines, setLines] = useState<Array<{ cmd: string; out: string; ok?: boolean }>>(() =>
+    ctx.snapshot?.mode === 'prototype'
+      ? [
+          {
+            cmd: 'git worktree list',
+            out: isWin
+              ? 'D:/Dynamic                a41c9e2 [main]\nD:/wt/t-140               3f19d0a [agent/t-140-paging]'
+              : '/Users/dev/app            a41c9e2 [main]\n/Users/dev/wt/t-139       8c2d1f0 [agent/t-139-login]',
+          },
+          {
+            cmd: 'claude --version',
+            out: '2.1.0 (Claude Code)',
+            ok: true,
+          },
+        ]
+      : [],
+  );
   const [input, setInput] = useState('');
   const [running, setRunning] = useState(false);
 

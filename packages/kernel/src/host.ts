@@ -108,7 +108,7 @@ function buildSeedState(mode: SeedMode): WorkspaceSnapshot {
 const DEFAULT_SYSTEM_ACTOR: EventActor = {
   kind: 'system',
   id: 'kernel',
-  name: 'Dynamic Kernel',
+  name: 'Dynamicode Kernel',
 };
 
 /**

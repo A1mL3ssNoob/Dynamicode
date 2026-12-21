@@ -29,6 +29,7 @@ export const ReviewMainView: React.FC<ReviewMainViewProps> = ({ review: rv, snap
   const {
     rightPanel,
     toggleRightPanel,
+    navigate,
     openModal,
     dispatchAction,
     showToast,
@@ -47,9 +48,27 @@ export const ReviewMainView: React.FC<ReviewMainViewProps> = ({ review: rv, snap
           left={<span className="head-title">审查</span>}
         />
         <div className="main-body scroll">
-          <div className="empty">
+          <div className="empty" style={{ paddingTop: '14vh' }}>
             <div className="serif">暂无代码审查</div>
-            <p>当线程提交 PR 后，独立审查 Agent 会自动只读 diff 并输出审查意见。</p>
+            <p>当线程提交 PR 后，独立审查 Agent 会自动只读 diff 并输出风险评估与审查意见。</p>
+            <div className="row" style={{ justifyContent: 'center', gap: 8 }}>
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => navigate('#/chat')}
+              >
+                <Icon name="chat" size="sm" />
+                去对话发起任务
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => navigate('#/settings/approval')}
+              >
+                <Icon name="settings" size="sm" />
+                配置审查规则
+              </button>
+            </div>
           </div>
         </div>
       </>

@@ -71,7 +71,7 @@ const DEFAULT_USER_ACTOR: EventActor = {
 const SYSTEM_ACTOR: EventActor = {
   kind: 'system',
   id: 'hub-command',
-  name: 'Dynamic Hub',
+  name: 'Dynamicode Hub',
 };
 
 function shortNow(): string {

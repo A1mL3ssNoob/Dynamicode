@@ -34,6 +34,7 @@ interface ParetoChartProps {
 }
 
 const ParetoChart: React.FC<ParetoChartProps> = ({ rule, rank }) => {
+  if (rank.rows.length === 0) return null;
   const W = 660;
   const H = 270;
   const L = 40;

@@ -27,7 +27,7 @@ export const NewIssueModal: React.FC<{
     (typeof modal.data?.project === 'string' ? modal.data.project : undefined) ||
     ((route.b === 'proj' || route.b === 'project') && route.c ? route.c : undefined) ||
     projects[0]?.id ||
-    'shop';
+    'default';
   const defaultStatus: IssueStatus =
     typeof modal.data?.status === 'string' &&
     ISSUE_STATUSES.some(([k]) => k === modal.data?.status)
@@ -278,7 +278,7 @@ export const NewScheduleModal: React.FC<{
         ? route.b
         : 'main';
     const defaultDevice =
-      snapshot?.devices.find((d) => d.status === 'online')?.id || 'mac-mini';
+      snapshot?.devices.find((d) => d.status === 'online')?.id || 'local';
 
     const payload = {
       name: deriveScheduleName(trimmed),

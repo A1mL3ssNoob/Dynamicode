@@ -88,16 +88,22 @@ export const NewDsModal: React.FC<{
       <div className="field">
         <label>从哪里开始</label>
         <div className="seg wrap">
-          {DS_FROM_OPTIONS.map(([k, label]) => (
-            <button
-              key={k}
-              type="button"
-              className={from === k ? 'on' : ''}
-              onClick={() => setFrom(k)}
-            >
-              {label}
-            </button>
-          ))}
+          {DS_FROM_OPTIONS.map(([k, label]) => {
+            const disabled =
+              (k === 'copy' && designSystems.length === 0) ||
+              (k === 'code' && projects.length === 0);
+            return (
+              <button
+                key={k}
+                type="button"
+                disabled={disabled}
+                className={from === k ? 'on' : ''}
+                onClick={() => setFrom(k)}
+              >
+                {label}
+              </button>
+            );
+          })}
         </div>
       </div>
 

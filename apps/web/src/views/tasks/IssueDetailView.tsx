@@ -44,6 +44,7 @@ export const IssueDetailView: React.FC<IssueDetailViewProps> = ({ issue, snapsho
     navigate,
     goBack,
     openMenu,
+    openModal,
     dispatchAction,
     showToast,
     drafts,
@@ -80,7 +81,7 @@ export const IssueDetailView: React.FC<IssueDetailViewProps> = ({ issue, snapsho
 
   const project = snapshot.projects.find((p) => p.id === issue.project) ?? {
     id: issue.project,
-    name: issue.project,
+    name: issue.project === 'default' ? '默认项目' : issue.project,
   };
   const thread = issue.thread ? snapshot.threads.find((t) => t.id === issue.thread) : undefined;
   const linkedSession = thread?.sessions?.length
@@ -294,17 +295,28 @@ export const IssueDetailView: React.FC<IssueDetailViewProps> = ({ issue, snapsho
   const openProjMenu = (anchor: HTMLElement) => {
     openMenu('issueProj', anchor, { id: issue.id }, (close) => (
       <>
-        {snapshot.projects.map((p) => (
+        {snapshot.projects.length > 0 ? (
+          snapshot.projects.map((p) => (
+            <PopoverMenuItem
+              key={p.id}
+              label={p.name}
+              checked={issue.project === p.id}
+              onClick={() => {
+                close();
+                void dispatchAction('issue.update', { id: issue.id, project: p.id });
+              }}
+            />
+          ))
+        ) : (
           <PopoverMenuItem
-            key={p.id}
-            label={p.name}
-            checked={issue.project === p.id}
+            icon="plus"
+            label="新建项目"
             onClick={() => {
               close();
-              void dispatchAction('issue.update', { id: issue.id, project: p.id });
+              openModal('newProject', { from: 'tasks' });
             }}
           />
-        ))}
+        )}
       </>
     ));
   };

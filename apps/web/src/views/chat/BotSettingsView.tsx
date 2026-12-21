@@ -263,7 +263,9 @@ export const BotSettingsView: React.FC<BotSettingsViewProps> = ({ channelId, sna
                 <div className="r">
                   <span className="lbl">负责</span>
                   <span className="muted">
-                    全部 {snapshot.projects.length} 个项目，按需分派给各频道和线程
+                    {snapshot.projects.length > 0
+                      ? `全部 ${snapshot.projects.length} 个项目，按需分派给各频道和线程`
+                      : '当前工作区还没有项目，可随时新建项目或直接对话'}
                   </span>
                 </div>
               ) : (

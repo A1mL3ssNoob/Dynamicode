@@ -156,9 +156,17 @@ export const ScheduleListView: React.FC<ScheduleListViewProps> = ({ snapshot }) 
           )}
 
           {snapshot.schedules.length === 0 && (
-            <div className="empty">
+            <div className="empty" style={{ paddingTop: '14vh' }}>
               <div className="serif">还没有定时任务</div>
-              <p>对主 Bot 说「每天早上 9 点…」也能建</p>
+              <p>设定按时间自动运行的任务，或直接对主 Bot 说「每天早上 9 点…」也能建。</p>
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => openModal('newSchedule')}
+              >
+                <Icon name="plus" size="sm" />
+                新建定时任务
+              </button>
             </div>
           )}
         </div>
@@ -354,11 +362,11 @@ export const ScheduleDetailView: React.FC<ScheduleDetailViewProps> = ({
   };
 
   const openDeviceMenu = (el: HTMLElement) => {
+    const availableDevices = snapshot.devices.filter((d) => d.status !== 'offline');
     openMenu('scDev', el, { id: sc.id }, (close) => (
       <>
-        {snapshot.devices
-          .filter((d) => d.status !== 'offline')
-          .map((d) => (
+        {availableDevices.length > 0 ? (
+          availableDevices.map((d) => (
             <PopoverMenuItem
               key={d.id}
               label={d.name}
@@ -369,7 +377,28 @@ export const ScheduleDetailView: React.FC<ScheduleDetailViewProps> = ({
                 updateField({ device: d.id });
               }}
             />
-          ))}
+          ))
+        ) : (
+          <>
+            <PopoverMenuItem
+              label="本机 (local)"
+              checked={sc.device === 'local' || !sc.device}
+              onClick={() => {
+                close();
+                updateField({ device: 'local' });
+              }}
+            />
+            <div className="menu-sep" />
+            <PopoverMenuItem
+              icon="monitor"
+              label="管理设备"
+              onClick={() => {
+                close();
+                navigate('#/settings/devices');
+              }}
+            />
+          </>
+        )}
       </>
     ));
   };

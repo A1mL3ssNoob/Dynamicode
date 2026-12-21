@@ -60,11 +60,11 @@ pub fn run() {
                 if let Some(url) = env_var("DYNAMIC_HUB_URL").and_then(|raw| Url::parse(&raw).ok()) {
                     let _ = win.navigate(url);
                 }
-                if config.channel == "dev" { let _ = win.set_title("Dynamic ADE (Dev)"); }
+                if config.channel == "dev" { let _ = win.set_title("Dynamicode (Dev)"); }
             }
             #[cfg(desktop)]
             if env_var("DYNAMIC_NO_TRAY").as_deref() != Some("1") {
-                let open = MenuItem::with_id(app, "open", "Open Dynamic ADE", true, None::<&str>)?;
+                let open = MenuItem::with_id(app, "open", "Open Dynamicode", true, None::<&str>)?;
                 let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
                 let menu = Menu::with_items(app, &[&open, &quit])?;
                 let mut tray = TrayIconBuilder::new()
@@ -86,5 +86,5 @@ pub fn run() {
             Ok(())
         })
         .run(tauri::generate_context!())
-        .expect("error while running Dynamic ADE desktop shell");
+        .expect("error while running Dynamicode desktop shell");
 }

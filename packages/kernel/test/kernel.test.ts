@@ -55,14 +55,14 @@ describe('Kernel Config & Side-by-Side Stable/Dev Isolation', () => {
     expect(stable.serviceName).toBe('dynamic');
     expect(stable.homeDir).toBe(path.join(fakeHome, '.dynamic'));
     expect(stable.dbPath).toBe(path.join(fakeHome, '.dynamic', 'dynamic.db'));
-    expect(stable.seedMode).toBe('prototype');
+    expect(stable.seedMode).toBe('empty');
 
     expect(dev.channel).toBe('dev');
     expect(dev.port).toBe(5174);
     expect(dev.serviceName).toBe('dynamic-dev');
     expect(dev.homeDir).toBe(path.join(fakeHome, '.dynamic-dev'));
     expect(dev.dbPath).toBe(path.join(fakeHome, '.dynamic-dev', 'dynamic.db'));
-    expect(dev.seedMode).toBe('prototype');
+    expect(dev.seedMode).toBe('empty');
 
     expect(stable.homeDir).not.toBe(dev.homeDir);
     expect(stable.port).not.toBe(dev.port);
@@ -78,7 +78,7 @@ describe('Kernel Config & Side-by-Side Stable/Dev Isolation', () => {
         DYNAMIC_HOME: '~/custom-dynamic-dev',
         DYNAMIC_PORT: '6180',
         DYNAMIC_SERVICE_NAME: 'my-ade-dev',
-        DYNAMIC_SEED_MODE: 'empty',
+        DYNAMIC_SEED_MODE: 'prototype',
       },
       fakeHome,
     );
@@ -87,7 +87,7 @@ describe('Kernel Config & Side-by-Side Stable/Dev Isolation', () => {
     expect(cfg.dbPath).toBe(path.join(fakeHome, 'custom-dynamic-dev', 'dynamic.db'));
     expect(cfg.port).toBe(6180);
     expect(cfg.serviceName).toBe('my-ade-dev');
-    expect(cfg.seedMode).toBe('empty');
+    expect(cfg.seedMode).toBe('prototype');
   });
 
   it('creates directories and performs pre-migration SQLite backups on disk', () => {
@@ -582,6 +582,30 @@ describe('Projection Determinism & Full Domain Coverage', () => {
 });
 
 describe('Workspace Seed & Reset', () => {
+  it('boots cleanly in empty mode by default when seedMode is omitted', () => {
+    const host = new KernelHost({
+      config: { dbPath: ':memory:' },
+    });
+
+    try {
+      const snap = host.getSnapshot();
+      expect(host.config.seedMode).toBe('empty');
+      expect(snap.mode).toBe('empty');
+      expect(snap.projects).toHaveLength(0);
+      expect(snap.threads).toHaveLength(0);
+      expect(snap.issues).toHaveLength(0);
+      expect(snap.triage).toHaveLength(0);
+      expect(snap.schedules).toHaveLength(0);
+      expect(snap.protoPages).toHaveLength(0);
+      expect(snap.designSystems).toHaveLength(0);
+      expect(snap.devices).toHaveLength(0);
+      expect(Object.keys(snap.reviews)).toHaveLength(0);
+      expect(() => WorkspaceSnapshotSchema.parse(snap)).not.toThrow();
+    } finally {
+      host.close();
+    }
+  });
+
   it('supports prototype seed, reset to empty, further mutations, and deterministic replay across resets', async () => {
     const host = new KernelHost({
       config: { dbPath: ':memory:', seedMode: 'prototype' },

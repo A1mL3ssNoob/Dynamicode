@@ -248,6 +248,36 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({ activeChannelId, snaps
           </>
         )}
 
+        {projectGroups.length === 0 &&
+          looseChannels.length === 0 &&
+          archivedChannels.length === 0 && (
+            <div style={{ padding: '20px 10px 8px' }}>
+              <div className="muted" style={{ fontSize: 13, lineHeight: 1.55, marginBottom: 10 }}>
+                还没有项目或频道。直接和主 Bot 对话，或按项目新建频道隔离上下文。
+              </div>
+              <div className="row" style={{ gap: 6 }}>
+                <button
+                  type="button"
+                  className="btn grow"
+                  style={{ height: 30, fontSize: 13 }}
+                  onClick={() => openModal('newProject', { from: 'chat' })}
+                >
+                  <Icon name="folder" size="xs" />
+                  新建项目
+                </button>
+                <button
+                  type="button"
+                  className="btn grow"
+                  style={{ height: 30, fontSize: 13 }}
+                  onClick={() => openModal('newChannel')}
+                >
+                  <Icon name="hash" size="xs" />
+                  新建频道
+                </button>
+              </div>
+            </div>
+          )}
+
         {archivedChannels.length > 0 && (
           <>
             <button

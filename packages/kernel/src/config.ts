@@ -76,7 +76,7 @@ function parseChannel(raw: string | undefined): KernelChannel {
 }
 
 function parseSeedMode(raw: string | undefined): SeedMode {
-  if (!raw) return 'prototype';
+  if (!raw || raw.trim() === '') return 'empty';
   const normalized = raw.trim().toLowerCase();
   if (normalized === 'prototype' || normalized === 'empty') {
     return normalized;

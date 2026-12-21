@@ -1,14 +1,15 @@
 import React from 'react';
 import { AppProvider, useApp } from './store/AppContext';
 import { AppShell } from './components/AppShell';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { MainHeader } from './components/Primitives';
 import { Icon } from './components/Icons';
 import {
   getRegisteredView,
-  loadFeatureViews,
   ROUTE_RAIL_MAP,
   ROUTE_TITLES,
 } from './views/registry';
+import { loadFeatureViews } from './views/loadViews';
 
 // Auto-discover any feature views under `apps/web/src/views/*/index.tsx`
 loadFeatureViews();
@@ -28,7 +29,7 @@ const ActiveWorkspace: React.FC = () => {
   } = useApp();
 
   const activeRail = ROUTE_RAIL_MAP[route.a] ?? 'chat';
-  const viewTitle = ROUTE_TITLES[route.a] ?? 'Dynamic ADE';
+  const viewTitle = ROUTE_TITLES[route.a] ?? 'Dynamicode';
 
   if (loading && !snapshot) {
     return (
@@ -41,7 +42,7 @@ const ActiveWorkspace: React.FC = () => {
               <div className="empty">
                 <div className="row" style={{ justifyContent: 'center', marginBottom: 10 }}>
                   <span className="spinner" />
-                  <span>正在连接 Dynamic Hub…</span>
+                  <span>正在连接 Dynamicode Hub…</span>
                 </div>
               </div>
             </div>
@@ -137,9 +138,11 @@ const ActiveWorkspace: React.FC = () => {
 };
 
 export const App: React.FC = () => (
-  <AppProvider>
-    <ActiveWorkspace />
-  </AppProvider>
+  <ErrorBoundary>
+    <AppProvider>
+      <ActiveWorkspace />
+    </AppProvider>
+  </ErrorBoundary>
 );
 
 export default App;

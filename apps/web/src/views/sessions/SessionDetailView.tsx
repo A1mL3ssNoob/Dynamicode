@@ -221,10 +221,13 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
               onClick={() => navigate(`#/devices/${session.device}`)}
             >
               <Icon
-                name={session.device === 'win-desk' ? 'monitor' : 'server'}
+                name={
+                  snapshot.devices.find((d) => d.id === session.device)?.icon ??
+                  (session.device === 'local' ? 'laptop' : 'server')
+                }
                 size="xs"
               />
-              {session.device}
+              {session.device === 'local' ? '本机' : session.device}
             </button>
           </>
         }
@@ -339,7 +342,7 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
               />
               <SelectButton
                 boxed
-                label={session.device}
+                label={session.device === 'local' ? '本机' : session.device}
                 onClick={(e) => openMenu('sessDevice', e.currentTarget, { id: session.id })}
               />
             </>

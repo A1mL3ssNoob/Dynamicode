@@ -189,7 +189,7 @@ export function resolveChannelContext(input: ResolveChannelContextInput): Resolv
 
   // Build isolated system prompt (strictly bounded to current project & channel)
   const promptLines: string[] = [
-    `你是 Dynamic ADE 的执行助手（身份：${bot?.name ?? '主 Bot'}，频道：${channel?.name ?? channelId}）。`,
+    `你是 Dynamicode 的执行助手（身份：${bot?.name ?? '主 Bot'}，频道：${channel?.name ?? channelId}）。`,
   ];
 
   if (project) {

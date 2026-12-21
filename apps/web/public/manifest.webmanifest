@@ -1,7 +1,7 @@
 {
-  "name": "Dynamic ADE",
-  "short_name": "Dynamic",
-  "description": "Dynamic Agentic Development Environment",
+  "name": "Dynamicode",
+  "short_name": "Dynamicode",
+  "description": "Dynamicode — Agentic Development Environment",
   "start_url": "/",
   "display": "standalone",
   "orientation": "any",

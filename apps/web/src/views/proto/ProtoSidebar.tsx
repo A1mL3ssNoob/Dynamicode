@@ -34,24 +34,30 @@ export const ProtoSidebar: React.FC<ProtoSidebarProps> = ({ active, snapshot }) 
     openMenu('projSwitch', el, undefined, (close) => (
       <>
         <div className="menu-label">项目</div>
-        {snapshot.projects.map((p) => {
-          const ds = getDesignSystem(snapshot, p.ds);
-          return (
-            <PopoverMenuItem
-              key={p.id}
-              label={p.name}
-              sub={ds?.name ?? '未设置规范'}
-              checked={p.id === projId}
-              onClick={() => {
-                close();
-                setSelectedProtoProject(p.id);
-                if (route.b === 'p' || route.b === 'page') {
-                  navigate('#/proto');
-                }
-              }}
-            />
-          );
-        })}
+        {snapshot.projects.length > 0 ? (
+          snapshot.projects.map((p) => {
+            const ds = getDesignSystem(snapshot, p.ds);
+            return (
+              <PopoverMenuItem
+                key={p.id}
+                label={p.name}
+                sub={ds?.name ?? '未设置规范'}
+                checked={p.id === projId}
+                onClick={() => {
+                  close();
+                  setSelectedProtoProject(p.id);
+                  if (route.b === 'p' || route.b === 'page') {
+                    navigate('#/proto');
+                  }
+                }}
+              />
+            );
+          })
+        ) : (
+          <div className="muted" style={{ padding: '6px 10px', fontSize: 13 }}>
+            还没有项目
+          </div>
+        )}
         <div className="menu-sep" />
         <PopoverMenuItem
           icon="plus"

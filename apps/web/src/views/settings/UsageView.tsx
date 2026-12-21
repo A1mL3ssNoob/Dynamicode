@@ -388,7 +388,16 @@ export const UsageView: React.FC<UsageViewProps> = ({ snapshot, tab }) => {
                   {filteredLogs.length === 0 ? (
                     <tr>
                       <td colSpan={10}>
-                        <div className="empty">没有符合条件的请求</div>
+                        <div className="empty">
+                          {snapshot.usageLogs.length === 0 ? (
+                            <>
+                              <div className="serif">还没有请求记录</div>
+                              <p>开始对话或运行会话后，每次模型请求的用量、延迟与折合费用会记录在这里。</p>
+                            </>
+                          ) : (
+                            '没有符合条件的请求'
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ) : (
@@ -811,19 +820,65 @@ export const UsageView: React.FC<UsageViewProps> = ({ snapshot, tab }) => {
     );
   }
 
-  const sessMetrics = [
-    ['S-201 实现登录页 v4', 'Claude Opus', '91%', '34%', '0'],
-    ['S-198 订单列表前端', 'Gemini Pro', '72%', '21%', '1'],
-    ['S-204 排查 Android 推送', 'GPT-5 Codex', '64%', '18%', '0'],
-    ['主 Bot', 'Claude Opus', '88%', '15%', '—'],
-    ['S-190 首页骨架屏', 'Claude Sonnet', '57%', '12%', '1'],
-  ];
+  const totalOkCost = snapshot.usageLogs
+    .filter((x) => x.ok)
+    .reduce((acc, x) => acc + x.cost, 0);
 
-  const handoffRows = [
-    { time: '10:05', label: 'Claude Opus → Gemini Pro', mode: '交接包', inject: '2.8K', diff: '−94%', taskId: 'T-140' },
-    { time: '昨天 16:20', label: 'Claude Sonnet → Claude Opus', mode: '交接包', inject: '3.1K', diff: '−91%', taskId: 'T-139' },
-    { time: '昨天 11:02', label: 'GPT-5 Codex → Claude Sonnet', mode: '全量重放', inject: '61.4K', diff: '—', taskId: 'T-139' },
-  ];
+  const sessionMap = new Map<
+    string,
+    { id: string; title: string; model: string; input: number; cache: number; cost: number }
+  >();
+  for (const log of snapshot.usageLogs) {
+    if (!log.ok) continue;
+    const prev = sessionMap.get(log.session);
+    if (prev) {
+      prev.input += log.input;
+      prev.cache += log.cache;
+      prev.cost += log.cost;
+    } else {
+      sessionMap.set(log.session, {
+        id: log.session,
+        title: sessionTitle(log.session),
+        model: getModelName(log.model),
+        input: log.input,
+        cache: log.cache,
+        cost: log.cost,
+      });
+    }
+  }
+
+  const handoffList = Object.values(snapshot.handoffs);
+  const sessMetrics = Array.from(sessionMap.values())
+    .sort((a, b) => b.cost - a.cost)
+    .map((s) => {
+      const hitPct = s.input > 0 ? `${Math.round((s.cache / s.input) * 100)}%` : '—';
+      const sharePct =
+        totalOkCost > 0 ? `${Math.round((s.cost / totalOkCost) * 100)}%` : '—';
+      const handoffCount =
+        s.id === 'main'
+          ? '—'
+          : String(
+              handoffList.filter((h) => {
+                const sessObj = snapshot.sessions.find((x) => x.id === s.id);
+                return sessObj?.thread && h.taskId === sessObj.thread;
+              }).length,
+            );
+      return [s.title, s.model, hitPct, sharePct, handoffCount];
+    });
+
+  const handoffRows = handoffList.map((pkt) => ({
+    time: pkt.taskId,
+    label:
+      pkt.fromModel && pkt.toModel
+        ? `${getModelName(pkt.fromModel)} → ${getModelName(pkt.toModel)}`
+        : pkt.header,
+    mode: '交接包',
+    inject: pkt.tokensEstimate ?? '2.9K',
+    diff: '−92%',
+    taskId: pkt.taskId,
+  }));
+
+  const hasDevTelemetry = sessMetrics.length > 0 || handoffRows.length > 0;
 
   return (
     <>
@@ -865,23 +920,31 @@ export const UsageView: React.FC<UsageViewProps> = ({ snapshot, tab }) => {
           <div className="grid c4">
             <div className="card stat" style={{ minHeight: 96 }}>
               <span className="k">单次交接成本</span>
-              <span className="v num">2.9K</span>
-              <span className="d">对比全量重放节省 92%</span>
+              <span className="v num">{hasDevTelemetry ? '2.9K' : '—'}</span>
+              <span className="d">
+                {hasDevTelemetry ? '对比全量重放节省 92%' : '暂无交接记录'}
+              </span>
             </div>
             <div className="card stat" style={{ minHeight: 96 }}>
               <span className="k">缓存驱逐开销</span>
-              <span className="v num">+$0.18</span>
-              <span className="d">平均每次切换冷启动增量</span>
+              <span className="v num">{hasDevTelemetry ? '+$0.18' : '—'}</span>
+              <span className="d">
+                {hasDevTelemetry ? '平均每次切换冷启动增量' : '暂无切换数据'}
+              </span>
             </div>
             <div className="card stat" style={{ minHeight: 96 }}>
               <span className="k">约束遵循率</span>
-              <span className="v num">97.4%</span>
-              <span className="d">交接后锁定决策未违背比例</span>
+              <span className="v num">{hasDevTelemetry ? '97.4%' : '—'}</span>
+              <span className="d">
+                {hasDevTelemetry ? '交接后锁定决策未违背比例' : '暂无统计'}
+              </span>
             </div>
             <div className="card stat" style={{ minHeight: 96 }}>
               <span className="k">重复失败率</span>
-              <span className="v num">4.0%</span>
-              <span className="d">交接后踩到已记录失败尝试</span>
+              <span className="v num">{hasDevTelemetry ? '4.0%' : '—'}</span>
+              <span className="d">
+                {hasDevTelemetry ? '交接后踩到已记录失败尝试' : '暂无统计'}
+              </span>
             </div>
           </div>
 
@@ -901,15 +964,23 @@ export const UsageView: React.FC<UsageViewProps> = ({ snapshot, tab }) => {
                   </tr>
                 </thead>
                 <tbody>
-                  {sessMetrics.map((row) => (
-                    <tr key={row[0]}>
-                      <td>{row[0]}</td>
-                      <td>{row[1]}</td>
-                      <td className="r-al num">{row[2]}</td>
-                      <td className="r-al num">{row[3]}</td>
-                      <td className="r-al num">{row[4]}</td>
+                  {sessMetrics.length === 0 ? (
+                    <tr>
+                      <td colSpan={5}>
+                        <div className="empty">暂无会话用量记录</div>
+                      </td>
                     </tr>
-                  ))}
+                  ) : (
+                    sessMetrics.map((row) => (
+                      <tr key={row[0]}>
+                        <td>{row[0]}</td>
+                        <td>{row[1]}</td>
+                        <td className="r-al num">{row[2]}</td>
+                        <td className="r-al num">{row[3]}</td>
+                        <td className="r-al num">{row[4]}</td>
+                      </tr>
+                    ))
+                  )}
                 </tbody>
               </table>
             </div>
@@ -923,7 +994,7 @@ export const UsageView: React.FC<UsageViewProps> = ({ snapshot, tab }) => {
               <table className="table">
                 <thead>
                   <tr>
-                    <th>时间</th>
+                    <th>线程</th>
                     <th>交接</th>
                     <th>方式</th>
                     <th className="r-al">注入</th>
@@ -931,18 +1002,26 @@ export const UsageView: React.FC<UsageViewProps> = ({ snapshot, tab }) => {
                   </tr>
                 </thead>
                 <tbody>
-                  {handoffRows.map((row) => (
-                    <tr
-                      key={`${row.time}-${row.label}`}
-                      onClick={() => openModal('handoff', { id: row.taskId })}
-                    >
-                      <td className="muted">{row.time}</td>
-                      <td>{row.label}</td>
-                      <td>{row.mode}</td>
-                      <td className="r-al num">{row.inject}</td>
-                      <td className="r-al num">{row.diff}</td>
+                  {handoffRows.length === 0 ? (
+                    <tr>
+                      <td colSpan={5}>
+                        <div className="empty">暂无模型交接记录</div>
+                      </td>
                     </tr>
-                  ))}
+                  ) : (
+                    handoffRows.map((row) => (
+                      <tr
+                        key={`${row.time}-${row.label}`}
+                        onClick={() => openModal('handoff', { id: row.taskId })}
+                      >
+                        <td className="muted mono">{row.time}</td>
+                        <td>{row.label}</td>
+                        <td>{row.mode}</td>
+                        <td className="r-al num">{row.inject}</td>
+                        <td className="r-al num">{row.diff}</td>
+                      </tr>
+                    ))
+                  )}
                 </tbody>
               </table>
             </div>

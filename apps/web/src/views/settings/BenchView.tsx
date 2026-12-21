@@ -214,7 +214,10 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
 
   // Render Benchmark Scores table for standard domains
   const renderDomainTable = () => {
-    const benchIds = activeDom?.benchmarks ?? [];
+    if (!activeDom) {
+      return <div className="empty">暂无评测数据</div>;
+    }
+    const benchIds = activeDom.benchmarks ?? [];
     const benches = benchIds
       .map((id) => snapshot.benchmarks[id])
       .filter((b): b is NonNullable<typeof b> => Boolean(b));

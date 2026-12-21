@@ -136,6 +136,7 @@ describe('@dynamic/hub integration', () => {
     const server = await createHubServer({
       port: 0,
       inMemory: true,
+      config: { seedMode: 'prototype' },
       scheduleTickIntervalMs: 0,
       autoDispatchJobs: false,
       detectedClisOverride: MOCK_CLIS,
@@ -154,6 +155,33 @@ describe('@dynamic/hub integration', () => {
       const dir = tempDirs.pop()!;
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('boots cleanly with default empty workspace mode (no demo data) unless prototype seed is requested', async () => {
+    const hub = await createHubServer({
+      port: 0,
+      inMemory: true,
+      scheduleTickIntervalMs: 0,
+      autoDispatchJobs: false,
+      detectedClisOverride: MOCK_CLIS,
+    });
+    servers.push(hub);
+
+    const health = await getJson<{ ok: boolean; mode: string }>(hub.url, '/api/health');
+    expect(health.status).toBe(200);
+    expect(health.data.ok).toBe(true);
+    expect(health.data.mode).toBe('empty');
+
+    const snapRes = await getJson<{ snapshot: WorkspaceSnapshot }>(hub.url, '/api/snapshot');
+    expect(snapRes.status).toBe(200);
+    const snap = snapRes.data.snapshot;
+    expect(snap.mode).toBe('empty');
+    expect(snap.projects).toHaveLength(0);
+    expect(snap.issues).toHaveLength(0);
+    expect(snap.threads).toHaveLength(0);
+    expect(Object.keys(snap.reviews)).toHaveLength(0);
+    expect(snap.protoPages).toHaveLength(0);
+    expect(snap.channels.some((c) => c.id === 'main')).toBe(true);
   });
 
   it('serves /api/health, /api/snapshot, /api/events, /api/clis, and static SPA fallback', async () => {
@@ -207,6 +235,52 @@ describe('@dynamic/hub integration', () => {
     const spaRes = await fetch(`${hub.url}/settings/route`);
     expect(spaRes.status).toBe(200);
     expect(await spaRes.text()).toContain('Dynamic SPA');
+  });
+
+  it('serves CORS headers for Tauri v2 desktop and local dev origins on OPTIONS and /api/* requests', async () => {
+    const hub = await startTestHub();
+
+    const preflight = await fetch(`${hub.url}/api/snapshot`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'http://tauri.localhost',
+        'Access-Control-Request-Method': 'GET',
+        'Access-Control-Request-Headers': 'Content-Type',
+        'Access-Control-Request-Private-Network': 'true',
+      },
+    });
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get('access-control-allow-origin')).toBe('http://tauri.localhost');
+    expect(preflight.headers.get('access-control-allow-methods')).toContain('POST');
+    expect(preflight.headers.get('access-control-allow-headers')).toContain('Content-Type');
+    expect(preflight.headers.get('access-control-allow-private-network')).toBe('true');
+    expect(preflight.headers.get('vary')).toContain('Origin');
+
+    for (const origin of [
+      'http://tauri.localhost',
+      'https://tauri.localhost',
+      'tauri://localhost',
+      'http://localhost:5175',
+      'http://127.0.0.1:5175',
+    ]) {
+      const getRes = await fetch(`${hub.url}/api/snapshot`, {
+        headers: { Origin: origin },
+      });
+      expect(getRes.status).toBe(200);
+      expect(getRes.headers.get('access-control-allow-origin')).toBe(origin);
+      expect(getRes.headers.get('vary')).toContain('Origin');
+    }
+
+    const postRes = await fetch(`${hub.url}/api/commands`, {
+      method: 'POST',
+      headers: {
+        Origin: 'http://tauri.localhost',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ type: 'settings.update', payload: { font: 'sans' } }),
+    });
+    expect(postRes.status).toBe(200);
+    expect(postRes.headers.get('access-control-allow-origin')).toBe('http://tauri.localhost');
   });
 
   it('orchestrates chat.send via Main Bot (small talk vs new work thread dispatch) and stores secrets in encrypted vault', async () => {

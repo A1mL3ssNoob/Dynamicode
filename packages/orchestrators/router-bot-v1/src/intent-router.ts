@@ -394,7 +394,7 @@ const PROJECT_HINT_RULES: Array<{ projectId: string; re: RegExp }> = [
   },
   {
     projectId: 'ade',
-    re: /dynamic\s*ade|\bade\b|设计规范里的按钮|工作台|编排指南|主\s*bot/i,
+    re: /dynamicode|\bade\b|设计规范里的按钮|工作台|编排指南|主\s*bot/i,
   },
   {
     projectId: 'infra',

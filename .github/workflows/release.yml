@@ -83,7 +83,7 @@ jobs:
       - name: Stage Hub, Worker, and Web static bundle
         shell: bash
         run: |
-          STAGE="release-staging/dynamic-ade-${{ matrix.target }}"
+          STAGE="release-staging/dynamicode-${{ matrix.target }}"
           mkdir -p "$STAGE"
           for dir in apps/hub/dist apps/worker/dist apps/web/dist; do
             if [ -d "$dir" ]; then
@@ -97,11 +97,11 @@ jobs:
         shell: bash
         run: |
           mkdir -p release-artifacts
-          ARCHIVE_NAME="dynamic-ade-${{ matrix.target }}.${{ matrix.archive }}"
+          ARCHIVE_NAME="dynamicode-${{ matrix.target }}.${{ matrix.archive }}"
           if [ "${{ matrix.archive }}" = "zip" ]; then
-            (cd release-staging && 7z a "../release-artifacts/$ARCHIVE_NAME" "dynamic-ade-${{ matrix.target }}")
+            (cd release-staging && 7z a "../release-artifacts/$ARCHIVE_NAME" "dynamicode-${{ matrix.target }}")
           else
-            tar -czf "release-artifacts/$ARCHIVE_NAME" -C release-staging "dynamic-ade-${{ matrix.target }}"
+            tar -czf "release-artifacts/$ARCHIVE_NAME" -C release-staging "dynamicode-${{ matrix.target }}"
           fi
           (cd release-artifacts && sha256sum "$ARCHIVE_NAME" > "${ARCHIVE_NAME}.sha256")
 
@@ -184,7 +184,7 @@ jobs:
         with:
           projectPath: apps/desktop
           tagName: ${{ inputs.tag || github.ref_name }}
-          releaseName: "Dynamic ADE ${{ inputs.tag || github.ref_name }}"
+          releaseName: "Dynamicode ${{ inputs.tag || github.ref_name }}"
           releaseBody: "See attached release notes, SHA-256 checksums, and Tauri updater manifest (`latest.json`)."
           releaseDraft: true
           prerelease: ${{ inputs.channel == 'beta' }}
