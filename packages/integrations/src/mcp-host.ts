@@ -8,6 +8,7 @@ export const McpServerConfigSchema = z.object({
   args: z.array(z.string()).default([]),
   cwd: z.string().optional(),
   env: z.record(z.string(), z.string()).optional(),
+  connectTimeoutMs: z.number().int().positive().optional(),
   requestTimeoutMs: z.number().int().positive().optional(),
   shutdownTimeoutMs: z.number().int().positive().optional(),
 });
@@ -88,10 +89,15 @@ export interface McpServerStatus {
   lastError?: string;
 }
 
+export interface McpRequestOptions {
+  timeoutMs?: number;
+}
+
 export interface McpClientHostOptions {
   clientName?: string;
   clientVersion?: string;
   protocolVersion?: string;
+  defaultConnectTimeoutMs?: number;
   defaultRequestTimeoutMs?: number;
   defaultShutdownTimeoutMs?: number;
 }
@@ -151,6 +157,7 @@ export class McpClientHost {
   private readonly clientName: string;
   private readonly clientVersion: string;
   private readonly protocolVersion: string;
+  private readonly defaultConnectTimeoutMs: number;
   private readonly defaultRequestTimeoutMs: number;
   private readonly defaultShutdownTimeoutMs: number;
   private readonly servers = new Map<string, ServerRecord>();
@@ -160,6 +167,8 @@ export class McpClientHost {
     this.clientVersion = options.clientVersion ?? '0.1.0';
     this.protocolVersion = options.protocolVersion ?? DEFAULT_PROTOCOL_VERSION;
     this.defaultRequestTimeoutMs = options.defaultRequestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    this.defaultConnectTimeoutMs =
+      options.defaultConnectTimeoutMs ?? Math.max(this.defaultRequestTimeoutMs, DEFAULT_REQUEST_TIMEOUT_MS);
     this.defaultShutdownTimeoutMs =
       options.defaultShutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS;
   }
@@ -235,12 +244,18 @@ export class McpClientHost {
   /**
    * Register (if needed) and connect a stdio MCP server, completing the JSON-RPC `initialize` handshake.
    */
-  async connectServer(config: McpServerConfig): Promise<McpInitializeResult> {
+  async connectServer(
+    config: McpServerConfig,
+    options?: McpRequestOptions,
+  ): Promise<McpInitializeResult> {
     this.registerServer(config);
-    return this.connect(config.id);
+    return this.connect(config.id, options);
   }
 
-  async connect(serverId: string): Promise<McpInitializeResult> {
+  async connect(
+    serverId: string,
+    options?: McpRequestOptions,
+  ): Promise<McpInitializeResult> {
     const record = this.requireRecord(serverId);
     if (record.state === 'connected' && record.process) {
       return {
@@ -295,14 +310,21 @@ export class McpClientHost {
     });
 
     try {
-      const rawInit = await this.sendRequest(record, 'initialize', {
-        protocolVersion: this.protocolVersion,
-        capabilities: {},
-        clientInfo: {
-          name: this.clientName,
-          version: this.clientVersion,
+      const connectTimeoutMs =
+        options?.timeoutMs ?? record.config.connectTimeoutMs ?? this.defaultConnectTimeoutMs;
+      const rawInit = await this.sendRequest(
+        record,
+        'initialize',
+        {
+          protocolVersion: this.protocolVersion,
+          capabilities: {},
+          clientInfo: {
+            name: this.clientName,
+            version: this.clientVersion,
+          },
         },
-      });
+        connectTimeoutMs,
+      );
       const initResult = McpInitializeResultSchema.parse(rawInit);
 
       record.protocolVersion = initResult.protocolVersion;
@@ -320,9 +342,9 @@ export class McpClientHost {
     }
   }
 
-  async listTools(serverId: string): Promise<McpTool[]> {
+  async listTools(serverId: string, options?: McpRequestOptions): Promise<McpTool[]> {
     const record = this.requireConnected(serverId);
-    const raw = await this.sendRequest(record, 'tools/list', {});
+    const raw = await this.sendRequest(record, 'tools/list', {}, options?.timeoutMs);
     const parsed = z.object({ tools: z.array(McpToolSchema).default([]) }).parse(raw);
     record.tools = parsed.tools;
     return parsed.tools;
@@ -332,18 +354,24 @@ export class McpClientHost {
     serverId: string,
     name: string,
     args: Record<string, unknown> = {},
+    options?: McpRequestOptions,
   ): Promise<McpToolCallResult> {
     const record = this.requireConnected(serverId);
-    const raw = await this.sendRequest(record, 'tools/call', {
-      name,
-      arguments: args,
-    });
+    const raw = await this.sendRequest(
+      record,
+      'tools/call',
+      {
+        name,
+        arguments: args,
+      },
+      options?.timeoutMs,
+    );
     return McpToolCallResultSchema.parse(raw);
   }
 
-  async listResources(serverId: string): Promise<McpResource[]> {
+  async listResources(serverId: string, options?: McpRequestOptions): Promise<McpResource[]> {
     const record = this.requireConnected(serverId);
-    const raw = await this.sendRequest(record, 'resources/list', {});
+    const raw = await this.sendRequest(record, 'resources/list', {}, options?.timeoutMs);
     const parsed = z.object({ resources: z.array(McpResourceSchema).default([]) }).parse(raw);
     return parsed.resources;
   }
@@ -437,6 +465,7 @@ export class McpClientHost {
     record: ServerRecord,
     method: string,
     params?: Record<string, unknown>,
+    timeoutMsOverride?: number,
   ): Promise<unknown> {
     const child = record.process;
     if (!child || !child.stdin.writable) {
@@ -444,7 +473,8 @@ export class McpClientHost {
     }
 
     const id = record.nextRpcId++;
-    const timeoutMs = record.config.requestTimeoutMs ?? this.defaultRequestTimeoutMs;
+    const timeoutMs =
+      timeoutMsOverride ?? record.config.requestTimeoutMs ?? this.defaultRequestTimeoutMs;
 
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {

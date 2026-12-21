@@ -694,11 +694,15 @@ describe('McpClientHost (L2 JSON-RPC 2.0 stdio MCP client)', () => {
             result: { protocolVersion: '2024-11-05', capabilities: {} }
           }) + '\\n');
         }
-        // Intentionally ignore tools/list to trigger request timeout
+        // Intentionally ignore tools/list & tools/call to trigger per-request timeout
       });
     `;
 
-    const host = new McpClientHost({ defaultRequestTimeoutMs: 150, defaultShutdownTimeoutMs: 200 });
+    const host = new McpClientHost({
+      defaultConnectTimeoutMs: 5_000,
+      defaultRequestTimeoutMs: 5_000,
+      defaultShutdownTimeoutMs: 500,
+    });
     try {
       await host.connectServer({
         id: 'slow-mcp',
@@ -707,7 +711,10 @@ describe('McpClientHost (L2 JSON-RPC 2.0 stdio MCP client)', () => {
         args: ['-e', HANGING_SCRIPT],
       });
 
-      await expect(host.listTools('slow-mcp')).rejects.toThrow(/timed out/i);
+      await expect(host.listTools('slow-mcp', { timeoutMs: 200 })).rejects.toThrow(/timed out/i);
+      await expect(
+        host.callTool('slow-mcp', 'slow_op', {}, { timeoutMs: 200 }),
+      ).rejects.toThrow(/timed out/i);
     } finally {
       await host.disconnectAll();
     }
