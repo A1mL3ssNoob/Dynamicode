@@ -1126,12 +1126,12 @@ describe('@dynamic/hub integration', () => {
 
     await hub.syncLiveCatalog(true);
 
-    // Health reports bumped version 0.1.6 + runtime identity
+    // Health reports bumped version 0.1.7 + runtime identity
     const health = await getJson<{ version: string; pid: number; channel: string }>(
       hub.url,
       '/api/health',
     );
-    expect(health.data.version).toBe('0.1.6');
+    expect(health.data.version).toBe('0.1.7');
     expect(health.data.pid).toBe(process.pid);
     expect(health.data.channel).toBeTruthy();
 
@@ -1412,6 +1412,10 @@ describe('@dynamic/hub integration', () => {
 
     const installerBytes = Buffer.from('DYNAMICODE-REAL-INSTALLER-PAYLOAD-0.2.0', 'utf8');
     const expectedSha = crypto.createHash('sha256').update(installerBytes).digest('hex');
+    const directAssetUrl = `https://github.com/A1mL3ssNoob/Dynamicode/releases/download/v0.2.0/${assetName}`;
+    const directSumsUrl =
+      'https://github.com/A1mL3ssNoob/Dynamicode/releases/download/v0.2.0/SHA256SUMS.txt';
+    const fetchedDownloadUrls: string[] = [];
 
     const releaseFetch = (async (input: string | URL) => {
       const url = String(input);
@@ -1433,12 +1437,12 @@ describe('@dynamic/hub integration', () => {
                 {
                   name: assetName,
                   size: installerBytes.length,
-                  browser_download_url: `https://downloads.example.com/${assetName}`,
+                  browser_download_url: directAssetUrl,
                 },
                 {
                   name: 'SHA256SUMS.txt',
                   size: 128,
-                  browser_download_url: 'https://downloads.example.com/SHA256SUMS.txt',
+                  browser_download_url: directSumsUrl,
                 },
               ],
             },
@@ -1455,6 +1459,16 @@ describe('@dynamic/hub integration', () => {
         } as unknown as Response;
       }
       if (url.endsWith(`/${assetName}`)) {
+        fetchedDownloadUrls.push(url);
+        // Simulate first mirror returning 502 so Hub/ReleaseManager automatically falls back to next mirror!
+        if (url.startsWith('https://gh-proxy.org/')) {
+          return {
+            ok: false,
+            status: 502,
+            statusText: 'Bad Gateway',
+            json: async () => ({}),
+          } as unknown as Response;
+        }
         return {
           ok: true,
           status: 200,
@@ -1532,11 +1546,17 @@ describe('@dynamic/hub integration', () => {
     expect(gatedRes.data.error).toContain('当前有会话正在运行');
     expect(gatedRes.data.data?.waiting).toBe(true);
 
-    // 3. Force update downloads to <homeDir>/updates/v0.2.0/<assetName>, verifies SHA-256, sets phase='ready'
+    // 3. Force update uses default `downloadMirror: 'auto'`, falls back past 502 mirror to second mirror, verifies SHA-256, sets phase='ready'
     const dlRes = await postJson<{
       ok: boolean;
       snapshot: WorkspaceSnapshot;
-      data?: { downloadedPath: string; sha256: string; verified: boolean };
+      data?: {
+        downloadedPath: string;
+        sha256: string;
+        verified: boolean;
+        usedMirror?: boolean;
+        usedUrl?: string;
+      };
     }>(hub.url, '/api/commands', {
       type: 'release.update',
       payload: { force: true },
@@ -1545,6 +1565,12 @@ describe('@dynamic/hub integration', () => {
     expect(dlRes.data.ok).toBe(true);
     expect(dlRes.data.data?.verified).toBe(true);
     expect(dlRes.data.data?.sha256).toBe(expectedSha);
+    expect(dlRes.data.data?.usedMirror).toBe(true);
+    expect(dlRes.data.data?.usedUrl).toBe(`https://gh-proxy.com/${directAssetUrl}`);
+    expect(fetchedDownloadUrls).toEqual([
+      `https://gh-proxy.org/${directAssetUrl}`,
+      `https://gh-proxy.com/${directAssetUrl}`,
+    ]);
     expect(dlRes.data.snapshot.release.phase).toBe('ready');
     expect(dlRes.data.snapshot.release.downloadProgress).toBe(1);
     const downloadedPath = dlRes.data.snapshot.release.downloadedPath!;
@@ -1581,7 +1607,7 @@ describe('@dynamic/hub integration', () => {
     });
 
     const reconciledSnap = hub.kernel.getSnapshot();
-    expect(reconciledSnap.release.currentVersion).toBe('0.1.6');
+    expect(reconciledSnap.release.currentVersion).toBe('0.1.7');
     expect(reconciledSnap.release.availableVersion).toBeNull();
     expect(reconciledSnap.release.phase).toBeNull();
     expect(reconciledSnap.release.downloadedPath).toBeUndefined();

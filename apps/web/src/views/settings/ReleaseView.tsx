@@ -21,6 +21,80 @@ const CHANNEL_LABELS: Record<'stable' | 'beta', string> = {
   beta: '每次合并都更新（含预发布）',
 };
 
+const MIRROR_PRESETS: Array<{ value: string; label: string; sub?: string }> = [
+  { value: 'auto', label: '自动镜像加速（省梯子流量）', sub: '依次尝试高速镜像，失败自动回退 GitHub' },
+  { value: 'https://gh-proxy.org/', label: 'gh-proxy.org' },
+  { value: 'https://gh-proxy.com/', label: 'gh-proxy.com' },
+  { value: 'https://hk.gh-proxy.com/', label: 'hk.gh-proxy.com' },
+  { value: 'direct', label: 'GitHub 官方直连' },
+];
+
+export function resolveBrowserDownloadUrl(
+  originalUrl: string,
+  mirror?: string,
+): string {
+  if (
+    !originalUrl.startsWith('https://github.com/') &&
+    !originalUrl.startsWith('https://objects.githubusercontent.com/')
+  ) {
+    return originalUrl;
+  }
+  const trimmed = (mirror ?? '').trim();
+  const lower = trimmed.toLowerCase();
+  if (lower === 'direct' || lower === 'none' || lower === 'off') {
+    return originalUrl;
+  }
+  if (!trimmed || lower === 'auto') {
+    return `https://gh-proxy.org/${originalUrl}`;
+  }
+  if (!trimmed.startsWith('https://')) {
+    return originalUrl;
+  }
+  if (trimmed.includes('{url}')) {
+    return trimmed.replace('{url}', originalUrl);
+  }
+  const prefix = trimmed.endsWith('/') ? trimmed : `${trimmed}/`;
+  return `${prefix}${originalUrl}`;
+}
+
+function isMirrorActive(mirror?: string): boolean {
+  const trimmed = (mirror ?? '').trim();
+  const lower = trimmed.toLowerCase();
+  if (lower === 'direct' || lower === 'none' || lower === 'off') return false;
+  if (!trimmed || lower === 'auto') return true;
+  return trimmed.startsWith('https://');
+}
+
+function isValidHttpsMirror(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('https://')) return false;
+  try {
+    const sample = trimmed.includes('{url}')
+      ? trimmed.replace('{url}', 'https://github.com/example/repo')
+      : trimmed;
+    const u = new URL(sample);
+    return u.protocol === 'https:' && Boolean(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function getMirrorLabel(mirror?: string): string {
+  const normalized = (mirror ?? '').trim() || 'auto';
+  const preset = MIRROR_PRESETS.find((p) => p.value === normalized);
+  if (preset) return preset.label;
+  try {
+    const host = new URL(
+      normalized.includes('{url}')
+        ? normalized.replace('{url}', 'https://github.com/example')
+        : normalized,
+    ).host;
+    return host ? `自定义 (${host})` : normalized;
+  } catch {
+    return normalized;
+  }
+}
+
 function formatBytes(bytes?: number): string {
   if (!bytes || bytes <= 0) return '';
   if (bytes >= 1024 * 1024) {
@@ -63,8 +137,14 @@ export const ReleaseView: React.FC<ReleaseViewProps> = ({ snapshot }) => {
   const [localDownloading, setLocalDownloading] = useState(false);
   const [launchingInstaller, setLaunchingInstaller] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [editingCustomMirror, setEditingCustomMirror] = useState(false);
+  const [customMirrorDraft, setCustomMirrorDraft] = useState('');
+  const [savingMirror, setSavingMirror] = useState(false);
 
   const rel = snapshot.release;
+  const currentMirror = (snapshot.settings.release.downloadMirror ?? '').trim() || 'auto';
+  const mirrorActive = isMirrorActive(currentMirror);
+  const isCustomMirror = !MIRROR_PRESETS.some((p) => p.value === currentMirror);
   const repo = rel.repo || 'A1mL3ssNoob/Dynamicode';
   const repoReleasesUrl = `https://github.com/${repo}/releases`;
   const buildTag = desktopConfig?.buildTag || null;
@@ -181,6 +261,64 @@ export const ReleaseView: React.FC<ReleaseViewProps> = ({ snapshot }) => {
             }}
           />
         ))}
+      </>
+    ));
+  };
+
+  const applyMirrorSetting = async (nextMirror: string, label?: string) => {
+    setSavingMirror(true);
+    const res = await dispatchAction('settings.update', {
+      release: { downloadMirror: nextMirror },
+    });
+    setSavingMirror(false);
+    if (res.ok) {
+      setEditingCustomMirror(false);
+      if (!res.toast) {
+        showToast(`下载加速镜像已设为：${label ?? getMirrorLabel(nextMirror)}`);
+      }
+    } else {
+      showToast(res.error || '保存镜像设置失败');
+    }
+  };
+
+  const handleSaveCustomMirror = async () => {
+    const trimmed = customMirrorDraft.trim();
+    if (!isValidHttpsMirror(trimmed)) {
+      showToast('请输入有效的 https:// 镜像地址（支持 {url} 占位符）');
+      return;
+    }
+    const normalized =
+      trimmed.includes('{url}') || trimmed.endsWith('/') ? trimmed : `${trimmed}/`;
+    await applyMirrorSetting(normalized);
+  };
+
+  const openMirrorMenu = (el: HTMLElement) => {
+    openMenu('relMirror', el, undefined, (close) => (
+      <>
+        {MIRROR_PRESETS.map((preset) => (
+          <PopoverMenuItem
+            key={preset.value}
+            label={preset.label}
+            sub={preset.sub}
+            checked={currentMirror === preset.value}
+            onClick={() => {
+              close();
+              void applyMirrorSetting(preset.value, preset.label);
+            }}
+          />
+        ))}
+        <div className="menu-sep" />
+        <PopoverMenuItem
+          icon="edit"
+          label="自定义镜像地址…"
+          sub={isCustomMirror ? currentMirror : '支持自建 Cloudflare Worker / https:// 前缀'}
+          checked={isCustomMirror}
+          onClick={() => {
+            close();
+            setCustomMirrorDraft(isCustomMirror ? currentMirror : '');
+            setEditingCustomMirror(true);
+          }}
+        />
       </>
     ));
   };
@@ -332,11 +470,17 @@ export const ReleaseView: React.FC<ReleaseViewProps> = ({ snapshot }) => {
                       <a
                         className="text-btn"
                         style={{ fontSize: 13, alignSelf: 'flex-start' }}
-                        href={rel.availableDownloadUrl || rel.availableUrl}
+                        href={
+                          rel.availableDownloadUrl
+                            ? resolveBrowserDownloadUrl(rel.availableDownloadUrl, currentMirror)
+                            : rel.availableUrl
+                        }
                         target="_blank"
                         rel="noreferrer"
                       >
-                        直接从 GitHub Releases 下载安装包
+                        {rel.availableDownloadUrl && mirrorActive
+                          ? '通过加速镜像浏览器下载安装包'
+                          : '直接从 GitHub Releases 下载安装包'}
                         <Icon name="external" size="xs" />
                       </a>
                     )}
@@ -479,12 +623,12 @@ export const ReleaseView: React.FC<ReleaseViewProps> = ({ snapshot }) => {
                     {rel.availableDownloadUrl && (
                       <a
                         className="btn ghost"
-                        href={rel.availableDownloadUrl}
+                        href={resolveBrowserDownloadUrl(rel.availableDownloadUrl, currentMirror)}
                         target="_blank"
                         rel="noreferrer"
                       >
                         <Icon name="download" size="sm" />
-                        浏览器下载
+                        {mirrorActive ? '镜像下载' : '浏览器下载'}
                       </a>
                     )}
                   </div>
@@ -579,6 +723,56 @@ export const ReleaseView: React.FC<ReleaseViewProps> = ({ snapshot }) => {
                   onClick={(e) => openChannelMenu(e.currentTarget)}
                 />
               </div>
+              <div className="r" style={{ alignItems: 'center', gap: 12 }}>
+                <div className="col grow" style={{ gap: 2, minWidth: 0 }}>
+                  <span className="lbl">下载加速镜像</span>
+                  <span className="muted" style={{ fontSize: 12.5 }}>
+                    安装前始终用官方 SHA-256 校验，镜像异常自动回退 GitHub 直连
+                  </span>
+                </div>
+                <SelectButton
+                  boxed
+                  label={getMirrorLabel(currentMirror)}
+                  onClick={(e) => openMirrorMenu(e.currentTarget)}
+                />
+              </div>
+              {editingCustomMirror && (
+                <div className="r" style={{ gap: 8, alignItems: 'center' }}>
+                  <input
+                    className="input mono grow"
+                    autoFocus
+                    disabled={savingMirror}
+                    value={customMirrorDraft}
+                    onChange={(e) => setCustomMirrorDraft(e.target.value)}
+                    placeholder="https://my-gh.example.com/（支持 {url} 占位符）"
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                        e.preventDefault();
+                        void handleSaveCustomMirror();
+                      } else if (e.key === 'Escape') {
+                        e.preventDefault();
+                        setEditingCustomMirror(false);
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="btn primary"
+                    disabled={savingMirror}
+                    onClick={() => void handleSaveCustomMirror()}
+                  >
+                    保存
+                  </button>
+                  <button
+                    type="button"
+                    className="btn ghost"
+                    disabled={savingMirror}
+                    onClick={() => setEditingCustomMirror(false)}
+                  >
+                    取消
+                  </button>
+                </div>
+              )}
             </div>
           </div>
 

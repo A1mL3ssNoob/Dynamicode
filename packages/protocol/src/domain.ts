@@ -1161,6 +1161,7 @@ export const AppSettingsSchema = z.object({
     channel: z.enum(['stable', 'beta']),
     autoRelease: z.boolean(),
     ask: z.boolean(),
+    downloadMirror: z.string().optional(),
   }),
   network: z.object({
     tailscaleDomain: z.string(),

@@ -4556,6 +4556,8 @@ export class CommandHandler {
             expectedSha256: snapshot.release.availableSha256,
             expectedSize: snapshot.release.availableAssetSize,
             token: asString(payload.token),
+            downloadMirror:
+              asString(payload.downloadMirror) ?? snapshot.settings.release.downloadMirror,
             onProgress: (progress) => {
               const nowMs = Date.now();
               if (

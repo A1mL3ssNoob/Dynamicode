@@ -367,6 +367,10 @@ export class DefaultIntegrationsGateway implements IntegrationsGateway {
             assetName: typeof args.assetName === 'string' ? args.assetName : undefined,
             expectedSha256:
               typeof args.expectedSha256 === 'string' ? args.expectedSha256 : undefined,
+            downloadMirror:
+              typeof args.downloadMirror === 'string'
+                ? args.downloadMirror
+                : settings.release.downloadMirror,
             token: typeof args.token === 'string' ? args.token : undefined,
           });
           return { ok: true, data: res };

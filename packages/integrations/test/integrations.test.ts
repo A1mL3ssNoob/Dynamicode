@@ -13,11 +13,13 @@ import {
 } from '@dynamic/protocol';
 import {
   ApprovalPolicy,
+  DEFAULT_GITHUB_DOWNLOAD_MIRRORS,
   DEFAULT_RELEASE_REPO,
   DefaultIntegrationsGateway,
   GitHubCliAdapter,
   McpClientHost,
   ReleaseManager,
+  buildMirrorDownloadUrls,
   canUpdateNow,
   checkForAppUpdate,
   compareSemver,
@@ -940,6 +942,253 @@ describe('ReleaseManager (idle gating, rollback, GitHub check, SHA-256)', () => 
       expect(fetchCount).toBe(2);
       expect(r3.verified).toBe(true);
       expect(r3.sha256).toBe(validSha256);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('builds mirror download candidate URLs safely with strict HTTPS & GitHub host checks', () => {
+    const ghUrl =
+      'https://github.com/A1mL3ssNoob/Dynamicode/releases/download/v0.1.7/Dynamicode_0.1.7_x64-setup.exe';
+    const objUrl =
+      'https://objects.githubusercontent.com/github-production-release-asset/Dynamicode.exe';
+
+    expect(buildMirrorDownloadUrls(ghUrl, 'auto')).toEqual([
+      ...DEFAULT_GITHUB_DOWNLOAD_MIRRORS.map((m) => `${m}${ghUrl}`),
+      ghUrl,
+    ]);
+    expect(buildMirrorDownloadUrls(ghUrl, undefined)).toEqual(
+      buildMirrorDownloadUrls(ghUrl, 'auto'),
+    );
+    expect(buildMirrorDownloadUrls(objUrl, '')).toEqual([
+      ...DEFAULT_GITHUB_DOWNLOAD_MIRRORS.map((m) => `${m}${objUrl}`),
+      objUrl,
+    ]);
+
+    expect(buildMirrorDownloadUrls(ghUrl, 'direct')).toEqual([ghUrl]);
+    expect(buildMirrorDownloadUrls(ghUrl, 'none')).toEqual([ghUrl]);
+    expect(buildMirrorDownloadUrls(ghUrl, 'off')).toEqual([ghUrl]);
+
+    // Custom HTTPS mirror (with and without trailing slash)
+    expect(buildMirrorDownloadUrls(ghUrl, 'https://my-gh.example.com')).toEqual([
+      `https://my-gh.example.com/${ghUrl}`,
+      ghUrl,
+    ]);
+    expect(buildMirrorDownloadUrls(ghUrl, 'https://my-gh.example.com/prefix/')).toEqual([
+      `https://my-gh.example.com/prefix/${ghUrl}`,
+      ghUrl,
+    ]);
+
+    // Custom {url} placeholder
+    expect(buildMirrorDownloadUrls(ghUrl, 'https://proxy.example.com/get?target={url}')).toEqual([
+      `https://proxy.example.com/get?target=${ghUrl}`,
+      ghUrl,
+    ]);
+
+    // Reject insecure http:// or invalid strings -> fall back to official direct
+    expect(buildMirrorDownloadUrls(ghUrl, 'http://insecure.example.com/')).toEqual([ghUrl]);
+    expect(buildMirrorDownloadUrls(ghUrl, 'not-a-valid-url')).toEqual([ghUrl]);
+
+    // Non-GitHub URLs are never wrapped
+    const otherUrl = 'https://cdn.example.com/Dynamicode.exe';
+    expect(buildMirrorDownloadUrls(otherUrl, 'auto')).toEqual([otherUrl]);
+    expect(buildMirrorDownloadUrls(otherUrl, 'https://my-gh.example.com/')).toEqual([otherUrl]);
+  });
+
+  it('downloads via mirror without leaking Authorization token, and falls back on 502 or SHA-256 tamper', async () => {
+    const ghUrl =
+      'https://github.com/A1mL3ssNoob/Dynamicode/releases/download/v0.1.7/Dynamicode_0.1.7_x64-setup.exe';
+    const goodBytes = Buffer.from('authentic-dynamicode-v0.1.7-installer');
+    const goodSha256 = computeSha256(goodBytes);
+    const tamperedBytes = Buffer.from('tampered-malicious-bytes');
+
+    const dir = mkdtempSync(join(tmpdir(), 'dynamic-mirror-upd-'));
+    try {
+      // 1) Mirror succeeds with valid SHA-256, and NEVER receives Authorization header
+      const mirrorCalls: Array<{ url: string; auth?: string }> = [];
+      const mirrorOkFetch: FetchLike = async (input, init) => {
+        const url = String(input);
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        mirrorCalls.push({ url, auth: headers.Authorization });
+        return {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          headers: {
+            get: (n: string) =>
+              n.toLowerCase() === 'content-length' ? String(goodBytes.byteLength) : null,
+          },
+          arrayBuffer: async () =>
+            goodBytes.buffer.slice(goodBytes.byteOffset, goodBytes.byteOffset + goodBytes.byteLength),
+          json: async () => ({}),
+        };
+      };
+
+      const mgr1 = new ReleaseManager({
+        initialState: makeReleaseState(),
+        fetchImpl: mirrorOkFetch,
+      });
+
+      const res1 = await mgr1.downloadUpdate({
+        downloadUrl: ghUrl,
+        updatesDir: join(dir, 'ok'),
+        tag: 'v0.1.7',
+        assetName: 'Dynamicode_0.1.7_x64-setup.exe',
+        expectedSha256: goodSha256,
+        downloadMirror: 'auto',
+        token: 'ghp_secret_token_must_not_leak',
+      });
+
+      expect(res1.verified).toBe(true);
+      expect(res1.usedMirror).toBe(true);
+      expect(res1.usedUrl).toBe(`${DEFAULT_GITHUB_DOWNLOAD_MIRRORS[0]}${ghUrl}`);
+      expect(mirrorCalls).toHaveLength(1);
+      expect(mirrorCalls[0].auth).toBeUndefined();
+
+      // 2) Mirror #1 returns HTTP 502, Mirror #2 returns tampered bytes (SHA-256 mismatch),
+      //    Mirror #3 throws network error -> falls back cleanly to official GitHub direct (with token)
+      const fallbackCalls: Array<{ url: string; auth?: string }> = [];
+      const fallbackFetch: FetchLike = async (input, init) => {
+        const url = String(input);
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        fallbackCalls.push({ url, auth: headers.Authorization });
+
+        if (url === `${DEFAULT_GITHUB_DOWNLOAD_MIRRORS[0]}${ghUrl}`) {
+          return { ok: false, status: 502, statusText: 'Bad Gateway', json: async () => ({}) };
+        }
+        if (url === `${DEFAULT_GITHUB_DOWNLOAD_MIRRORS[1]}${ghUrl}`) {
+          return {
+            ok: true,
+            status: 200,
+            statusText: 'OK',
+            arrayBuffer: async () =>
+              tamperedBytes.buffer.slice(
+                tamperedBytes.byteOffset,
+                tamperedBytes.byteOffset + tamperedBytes.byteLength,
+              ),
+            json: async () => ({}),
+          };
+        }
+        if (url === `${DEFAULT_GITHUB_DOWNLOAD_MIRRORS[2]}${ghUrl}`) {
+          throw new Error('ECONNRESET');
+        }
+        // Official GitHub direct
+        return {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          headers: {
+            get: (n: string) =>
+              n.toLowerCase() === 'content-length' ? String(goodBytes.byteLength) : null,
+          },
+          arrayBuffer: async () =>
+            goodBytes.buffer.slice(goodBytes.byteOffset, goodBytes.byteOffset + goodBytes.byteLength),
+          json: async () => ({}),
+        };
+      };
+
+      const mgr2 = new ReleaseManager({
+        initialState: makeReleaseState(),
+        fetchImpl: fallbackFetch,
+      });
+
+      const res2 = await mgr2.downloadUpdate({
+        downloadUrl: ghUrl,
+        updatesDir: join(dir, 'fallback'),
+        tag: 'v0.1.7',
+        assetName: 'Dynamicode_0.1.7_x64-setup.exe',
+        expectedSha256: goodSha256,
+        downloadMirror: 'auto',
+        token: 'ghp_secret_direct_only',
+      });
+
+      expect(res2.verified).toBe(true);
+      expect(res2.usedMirror).toBe(false);
+      expect(res2.usedUrl).toBe(ghUrl);
+      expect(res2.sha256).toBe(goodSha256);
+      expect(readFileSync(res2.downloadedPath).equals(goodBytes)).toBe(true);
+
+      // Verify all 3 mirrors had NO Authorization header, while official direct DID receive it
+      expect(fallbackCalls).toHaveLength(4);
+      expect(fallbackCalls[0].auth).toBeUndefined();
+      expect(fallbackCalls[1].auth).toBeUndefined();
+      expect(fallbackCalls[2].auth).toBeUndefined();
+      expect(fallbackCalls[3].url).toBe(ghUrl);
+      expect(fallbackCalls[3].auth).toBe('Bearer ghp_secret_direct_only');
+
+      // 3) SHA256SUMS.txt mirror fallback when direct fetch fails and asset.digest is absent
+      const sumsUrl =
+        'https://github.com/A1mL3ssNoob/Dynamicode/releases/download/v0.1.7/SHA256SUMS.txt';
+      const sumsCalls: Array<{ url: string; auth?: string }> = [];
+      const sumsFallbackFetch: FetchLike = async (input, init) => {
+        const url = String(input);
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        sumsCalls.push({ url, auth: headers.Authorization });
+
+        if (url.includes('/releases?per_page=15')) {
+          return {
+            ok: true,
+            status: 200,
+            statusText: 'OK',
+            json: async () => [
+              {
+                tag_name: 'v0.1.7',
+                draft: false,
+                prerelease: false,
+                published_at: '2026-12-22T02:00:00Z',
+                body: '- Mirror support',
+                assets: [
+                  {
+                    name: 'Dynamicode_0.1.7_x64-setup.exe',
+                    size: goodBytes.byteLength,
+                    browser_download_url: ghUrl,
+                  },
+                  {
+                    name: 'SHA256SUMS.txt',
+                    size: 120,
+                    browser_download_url: sumsUrl,
+                  },
+                ],
+              },
+            ],
+          };
+        }
+        if (url === sumsUrl) {
+          throw new Error('ETIMEDOUT');
+        }
+        if (url === `${DEFAULT_GITHUB_DOWNLOAD_MIRRORS[0]}${sumsUrl}`) {
+          return {
+            ok: true,
+            status: 200,
+            statusText: 'OK',
+            json: async () => ({}),
+            text: async () => `${goodSha256}  Dynamicode_0.1.7_x64-setup.exe\n`,
+          };
+        }
+        return { ok: false, status: 404, statusText: 'Not Found', json: async () => ({}) };
+      };
+
+      const mgr3 = new ReleaseManager({
+        initialState: {
+          ...makeReleaseState(),
+          currentVersion: '0.1.6',
+          availableVersion: null,
+        },
+        platform: 'win32',
+        arch: 'x64',
+        fetchImpl: sumsFallbackFetch,
+      });
+
+      const settings = cloneSeedSettings();
+      settings.release.channel = 'stable';
+      const checkRes = await mgr3.checkForUpdates(settings, { token: 'ghp_no_leak' });
+      expect(checkRes.online).toBe(true);
+      expect(checkRes.availableSha256).toBe(goodSha256);
+      const mirrorSumsCall = sumsCalls.find(
+        (c) => c.url === `${DEFAULT_GITHUB_DOWNLOAD_MIRRORS[0]}${sumsUrl}`,
+      );
+      expect(mirrorSumsCall).toBeDefined();
+      expect(mirrorSumsCall?.auth).toBeUndefined();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

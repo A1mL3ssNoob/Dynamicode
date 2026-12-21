@@ -7,6 +7,91 @@ import type { AppSettings, ReleaseEntry, ReleaseState } from '@dynamic/protocol'
 
 export const DEFAULT_RELEASE_REPO = 'A1mL3ssNoob/Dynamicode';
 
+export const DEFAULT_GITHUB_DOWNLOAD_MIRRORS = [
+  'https://gh-proxy.org/',
+  'https://gh-proxy.com/',
+  'https://hk.gh-proxy.com/',
+] as const;
+
+const MIRRORABLE_GITHUB_HOSTS = new Set(['github.com', 'objects.githubusercontent.com']);
+
+/**
+ * Build an ordered list of download candidate URLs with mirror acceleration and
+ * automatic fallback to the official GitHub URL.
+ *
+ * - Only applies mirrors to `https://github.com/` or `https://objects.githubusercontent.com/`.
+ * - `'direct'` / `'none'` / `'off'`: returns `[originalUrl]`.
+ * - `undefined` / `''` / `'auto'`: tries `DEFAULT_GITHUB_DOWNLOAD_MIRRORS` then `originalUrl`.
+ * - Custom HTTPS mirror: supports `{url}` placeholder or prepends with trailing `/`,
+ *   always falling back to `originalUrl`. Rejects non-HTTPS or invalid URLs.
+ */
+export function buildMirrorDownloadUrls(
+  originalUrl: string,
+  mirrorSetting?: string,
+): string[] {
+  const trimmedOrig = originalUrl.trim();
+  if (!trimmedOrig) return [originalUrl];
+
+  let parsedOrig: URL;
+  try {
+    parsedOrig = new URL(trimmedOrig);
+  } catch {
+    return [trimmedOrig];
+  }
+
+  if (
+    parsedOrig.protocol !== 'https:' ||
+    !MIRRORABLE_GITHUB_HOSTS.has(parsedOrig.hostname.toLowerCase())
+  ) {
+    return [trimmedOrig];
+  }
+
+  const rawSetting = mirrorSetting?.trim() ?? '';
+  const lowerSetting = rawSetting.toLowerCase();
+
+  if (lowerSetting === 'direct' || lowerSetting === 'none' || lowerSetting === 'off') {
+    return [trimmedOrig];
+  }
+
+  if (!rawSetting || lowerSetting === 'auto') {
+    const out: string[] = [];
+    for (const prefix of DEFAULT_GITHUB_DOWNLOAD_MIRRORS) {
+      const candidate = `${prefix}${trimmedOrig}`;
+      if (!out.includes(candidate)) out.push(candidate);
+    }
+    if (!out.includes(trimmedOrig)) out.push(trimmedOrig);
+    return out;
+  }
+
+  // Custom mirror URL — strictly require HTTPS.
+  let wrappedCustom: string;
+  if (rawSetting.includes('{url}')) {
+    wrappedCustom = rawSetting.replace('{url}', trimmedOrig);
+  } else {
+    try {
+      const parsedMirror = new URL(rawSetting);
+      if (parsedMirror.protocol !== 'https:') {
+        return [trimmedOrig];
+      }
+    } catch {
+      return [trimmedOrig];
+    }
+    const normalized = rawSetting.endsWith('/') ? rawSetting : `${rawSetting}/`;
+    wrappedCustom = `${normalized}${trimmedOrig}`;
+  }
+
+  try {
+    const parsedWrapped = new URL(wrappedCustom);
+    if (parsedWrapped.protocol !== 'https:') {
+      return [trimmedOrig];
+    }
+  } catch {
+    return [trimmedOrig];
+  }
+
+  return wrappedCustom === trimmedOrig ? [trimmedOrig] : [wrappedCustom, trimmedOrig];
+}
+
 export interface UpdateGateDecision {
   allowed: boolean;
   shouldPauseActiveSessions: boolean;
@@ -50,6 +135,7 @@ export interface DownloadUpdateOptions {
   assetName?: string;
   expectedSha256?: string;
   expectedSize?: number;
+  downloadMirror?: string;
   token?: string;
   timeoutMs?: number;
   onProgress?: (progress: number, receivedBytes: number, totalBytes: number | null) => void;
@@ -60,6 +146,8 @@ export interface DownloadUpdateResult {
   sha256: string;
   bytes: number;
   verified: boolean;
+  usedUrl?: string;
+  usedMirror?: boolean;
 }
 
 export interface ApplyUpdateResult {
@@ -863,7 +951,7 @@ export class ReleaseManager {
           if (found) return found;
         }
       } catch {
-        // Fall through to asset digest if SHA256SUMS.txt fetch fails.
+        // Fall through to asset digest / mirror fallback if direct SHA256SUMS.txt fetch fails.
       }
     }
 
@@ -871,6 +959,33 @@ export class ReleaseManager {
       const normalized = normalizeSha256Hex(matchedAsset.digest);
       if (/^[a-f0-9]{64}$/.test(normalized)) {
         return normalized;
+      }
+    }
+
+    if (sumsAsset?.browser_download_url && this.fetchImpl) {
+      const mirrorCandidates = buildMirrorDownloadUrls(sumsAsset.browser_download_url, 'auto');
+      const mirrorUrl =
+        mirrorCandidates.length > 1 ? mirrorCandidates[0] : undefined;
+      if (mirrorUrl && mirrorUrl !== sumsAsset.browser_download_url) {
+        try {
+          const mirrorHeaders: Record<string, string> = {
+            Accept: 'application/octet-stream, text/plain, */*',
+            'User-Agent': headers['User-Agent'] ?? 'Dynamicode-Updater',
+          };
+          const res = await this.fetchImpl(mirrorUrl, {
+            headers: mirrorHeaders,
+            signal,
+          });
+          if (res.ok && typeof res.text === 'function') {
+            const text = await res.text();
+            const sums = parseSha256Sums(text);
+            const found =
+              sums.get(matchedAsset.name) ?? sums.get(matchedAsset.name.toLowerCase());
+            if (found) return found;
+          }
+        } catch {
+          // Ignore mirror fallback errors and return undefined.
+        }
       }
     }
 
@@ -1163,121 +1278,142 @@ export class ReleaseManager {
     this.state.downloadedPath = undefined;
     this.state.error = null;
 
-    const controller = new AbortController();
+    const candidates = buildMirrorDownloadUrls(downloadUrl, options.downloadMirror);
     const timeoutMs = options.timeoutMs ?? this.downloadTimeoutMs;
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
 
-    let writeStream: ReturnType<typeof createWriteStream> | null = null;
+    let lastError: Error | null = null;
+    let directSha256Error: Error | null = null;
 
-    try {
-      const headers: Record<string, string> = {
-        Accept: 'application/octet-stream, */*',
-        'User-Agent': 'Dynamicode-Updater',
-      };
-      if (options.token) {
-        headers.Authorization = `Bearer ${options.token}`;
-      }
+    for (const candidateUrl of candidates) {
+      const isOfficialDirect = candidateUrl === downloadUrl;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      let writeStream: ReturnType<typeof createWriteStream> | null = null;
 
-      const response = await this.fetchImpl(downloadUrl, {
-        headers,
-        signal: controller.signal,
-      });
+      try {
+        await rm(partPath, { force: true }).catch(() => undefined);
+        this.state.downloadProgress = 0;
 
-      if (!response.ok) {
-        throw new Error(`下载更新包失败: HTTP ${response.status} ${response.statusText}`);
-      }
-
-      const headerLenRaw = response.headers?.get('content-length');
-      const headerLen = headerLenRaw ? Number.parseInt(headerLenRaw, 10) : Number.NaN;
-      const fallbackSize = options.expectedSize ?? this.state.availableAssetSize;
-      const totalBytes =
-        Number.isFinite(headerLen) && headerLen > 0
-          ? headerLen
-          : typeof fallbackSize === 'number' && fallbackSize > 0
-            ? fallbackSize
-            : null;
-
-      writeStream = createWriteStream(partPath);
-      let receivedBytes = 0;
-
-      if (response.body && typeof response.body.getReader === 'function') {
-        const reader = response.body.getReader();
-        try {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (!value || value.byteLength === 0) continue;
-
-            await writeChunkToStream(writeStream, value);
-            receivedBytes += value.byteLength;
-
-            const progress =
-              totalBytes !== null && totalBytes > 0
-                ? Math.min(1, receivedBytes / totalBytes)
-                : 0;
-            this.state.downloadProgress = progress;
-            options.onProgress?.(progress, receivedBytes, totalBytes);
-          }
-        } finally {
-          reader.releaseLock();
+        const headers: Record<string, string> = {
+          Accept: 'application/octet-stream, */*',
+          'User-Agent': 'Dynamicode-Updater',
+        };
+        // SECURITY: never send GitHub Authorization tokens to third-party mirrors.
+        if (options.token && isOfficialDirect) {
+          headers.Authorization = `Bearer ${options.token}`;
         }
-      } else if (typeof response.arrayBuffer === 'function') {
-        const buf = Buffer.from(await response.arrayBuffer());
-        await writeChunkToStream(writeStream, buf);
-        receivedBytes = buf.byteLength;
-        this.state.downloadProgress = 1;
-        options.onProgress?.(1, receivedBytes, totalBytes ?? receivedBytes);
-      } else {
-        throw new Error('下载响应缺少可读字节流 (body / arrayBuffer)');
-      }
 
-      await closeWriteStream(writeStream);
-      writeStream = null;
+        const response = await this.fetchImpl(candidateUrl, {
+          headers,
+          signal: controller.signal,
+        });
 
-      const sha256 = await computeFileSha256(partPath);
-      let verified = false;
-
-      if (expectedSha256) {
-        const check = verifySha256Digest(sha256, expectedSha256);
-        if (!check.valid) {
-          await rm(partPath, { force: true });
+        if (!response.ok) {
           throw new Error(
-            `更新包 SHA-256 校验失败 (${safeAssetName}): 期望 ${check.expected}，实际 ${check.actual}`,
+            `下载更新包失败 (${candidateUrl}): HTTP ${response.status} ${response.statusText}`,
           );
         }
-        verified = true;
-      }
 
-      await rm(targetPath, { force: true });
-      await rename(partPath, targetPath);
+        const headerLenRaw = response.headers?.get('content-length');
+        const headerLen = headerLenRaw ? Number.parseInt(headerLenRaw, 10) : Number.NaN;
+        const fallbackSize = options.expectedSize ?? this.state.availableAssetSize;
+        const totalBytes =
+          Number.isFinite(headerLen) && headerLen > 0
+            ? headerLen
+            : typeof fallbackSize === 'number' && fallbackSize > 0
+              ? fallbackSize
+              : null;
 
-      this.state.downloadedPath = targetPath;
-      this.state.downloadProgress = 1;
-      this.state.phase = 'ready';
-      this.state.error = null;
-      options.onProgress?.(1, receivedBytes, totalBytes ?? receivedBytes);
+        writeStream = createWriteStream(partPath);
+        let receivedBytes = 0;
 
-      return {
-        downloadedPath: targetPath,
-        sha256,
-        bytes: receivedBytes,
-        verified,
-      };
-    } catch (err) {
-      if (writeStream) {
-        writeStream.destroy();
+        if (response.body && typeof response.body.getReader === 'function') {
+          const reader = response.body.getReader();
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (!value || value.byteLength === 0) continue;
+
+              await writeChunkToStream(writeStream, value);
+              receivedBytes += value.byteLength;
+
+              const progress =
+                totalBytes !== null && totalBytes > 0
+                  ? Math.min(1, receivedBytes / totalBytes)
+                  : 0;
+              this.state.downloadProgress = progress;
+              options.onProgress?.(progress, receivedBytes, totalBytes);
+            }
+          } finally {
+            reader.releaseLock();
+          }
+        } else if (typeof response.arrayBuffer === 'function') {
+          const buf = Buffer.from(await response.arrayBuffer());
+          await writeChunkToStream(writeStream, buf);
+          receivedBytes = buf.byteLength;
+          this.state.downloadProgress = 1;
+          options.onProgress?.(1, receivedBytes, totalBytes ?? receivedBytes);
+        } else {
+          throw new Error('下载响应缺少可读字节流 (body / arrayBuffer)');
+        }
+
+        await closeWriteStream(writeStream);
         writeStream = null;
+
+        const sha256 = await computeFileSha256(partPath);
+        let verified = false;
+
+        if (expectedSha256) {
+          const check = verifySha256Digest(sha256, expectedSha256);
+          if (!check.valid) {
+            await rm(partPath, { force: true });
+            const integrityErr = new Error(
+              `更新包 SHA-256 校验失败 (${safeAssetName}): 期望 ${check.expected}，实际 ${check.actual}`,
+            );
+            if (isOfficialDirect) {
+              directSha256Error = integrityErr;
+            }
+            throw integrityErr;
+          }
+          verified = true;
+        }
+
+        await rm(targetPath, { force: true });
+        await rename(partPath, targetPath);
+
+        this.state.downloadedPath = targetPath;
+        this.state.downloadProgress = 1;
+        this.state.phase = 'ready';
+        this.state.error = null;
+        options.onProgress?.(1, receivedBytes, totalBytes ?? receivedBytes);
+
+        return {
+          downloadedPath: targetPath,
+          sha256,
+          bytes: receivedBytes,
+          verified,
+          usedUrl: candidateUrl,
+          usedMirror: !isOfficialDirect,
+        };
+      } catch (err) {
+        if (writeStream) {
+          writeStream.destroy();
+          writeStream = null;
+        }
+        await rm(partPath, { force: true }).catch(() => undefined);
+        lastError = err instanceof Error ? err : new Error(String(err));
+      } finally {
+        clearTimeout(timer);
       }
-      await rm(partPath, { force: true }).catch(() => undefined);
-      const message = err instanceof Error ? err.message : String(err);
-      this.state.phase = 'error';
-      this.state.error = message;
-      this.state.downloadedPath = undefined;
-      this.state.downloadProgress = undefined;
-      throw err instanceof Error ? err : new Error(message);
-    } finally {
-      clearTimeout(timer);
     }
+
+    const finalError = directSha256Error ?? lastError ?? new Error('下载更新包失败');
+    this.state.phase = 'error';
+    this.state.error = finalError.message;
+    this.state.downloadedPath = undefined;
+    this.state.downloadProgress = undefined;
+    throw finalError;
   }
 
   /**
