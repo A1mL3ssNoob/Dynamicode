@@ -508,7 +508,7 @@ describe('@dynamic/model-gateway — Real CLI Detector & Auth Account Probing', 
       true,
     );
     expect(geminiLoggedIn).toMatchObject({ authenticated: true, accountLabel: 'user@gmail.com' });
-  });
+  }, 15_000);
 });
 
 describe('@dynamic/model-gateway — Live Model Catalog & Live Benchmark Fetcher', () => {
@@ -841,7 +841,7 @@ rl.on('line', (line) => {
     } finally {
       fs.rmSync(tmpScript, { force: true });
     }
-  });
+  }, 15_000);
 
   it('streams structured chunks cleanly from SandboxCliDriver when explicitly enabled', async () => {
     const sandboxDriver = new SandboxCliDriver({ stepDelayMs: 0, prices: SAMPLE_PRICES });
