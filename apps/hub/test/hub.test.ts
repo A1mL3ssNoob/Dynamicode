@@ -1126,12 +1126,12 @@ describe('@dynamic/hub integration', () => {
 
     await hub.syncLiveCatalog(true);
 
-    // Health reports bumped version 0.1.7 + runtime identity
+    // Health reports bumped version 0.1.8 + runtime identity
     const health = await getJson<{ version: string; pid: number; channel: string }>(
       hub.url,
       '/api/health',
     );
-    expect(health.data.version).toBe('0.1.7');
+    expect(health.data.version).toBe('0.1.8');
     expect(health.data.pid).toBe(process.pid);
     expect(health.data.channel).toBeTruthy();
 
@@ -1607,7 +1607,7 @@ describe('@dynamic/hub integration', () => {
     });
 
     const reconciledSnap = hub.kernel.getSnapshot();
-    expect(reconciledSnap.release.currentVersion).toBe('0.1.7');
+    expect(reconciledSnap.release.currentVersion).toBe('0.1.8');
     expect(reconciledSnap.release.availableVersion).toBeNull();
     expect(reconciledSnap.release.phase).toBeNull();
     expect(reconciledSnap.release.downloadedPath).toBeUndefined();

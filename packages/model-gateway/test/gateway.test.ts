@@ -62,6 +62,7 @@ import {
   formatAttachmentFallbackNotes,
   inferSupportedEfforts,
   invalidateCliCache,
+  isAcpAuthError,
   isForwardedSubagentToolCall,
   mapAcpSessionUpdate,
   mapModelAliasToCliModel,
@@ -2062,7 +2063,6 @@ rl.on('line', (line) => {
         expect(eventsAfterTwoTurns).toEqual([
           'SPAWN',
           'INITIALIZE',
-          'AUTHENTICATE',
           'SESSION_NEW',
           'PROMPT_1',
           'PROMPT_2',
@@ -2117,8 +2117,16 @@ rl.on('line', (line) => {
   );
 
   it(
-    'multiplexes discovery + multiple sessions on ONE SharedAntigravityAcpServer (protocolVersion 2, eager authenticate, config_option_update, non-killing cancel)',
+    'multiplexes discovery + multiple sessions on ONE SharedAntigravityAcpServer (protocolVersion 1, NO eager authenticate, config_option_update, non-killing cancel) and never misclassifies timeout errors mentioning "authenticate" as AUTH_REQUIRED',
     async () => {
+      // Regression guard for isAcpAuthError(): timeout or generic "authenticate" text MUST NOT be auth error
+      expect(isAcpAuthError(new Error('agy acp authenticate 超时 (10000ms)'))).toBe(false);
+      expect(isAcpAuthError(new Error('authenticate timed out after 10000ms'))).toBe(false);
+      expect(isAcpAuthError(new Error('author field missing in response'))).toBe(false);
+      expect(isAcpAuthError(new Error('Authentication required'))).toBe(true);
+      expect(isAcpAuthError(new Error('JSON-RPC -32000: not signed in'))).toBe(true);
+      expect(isAcpAuthError(new Error('User is unauthenticated'))).toBe(true);
+
       const idSuffix = `${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
       const mockScript = path.join(os.tmpdir(), `dynamic-shared-agy-${idSuffix}.mjs`);
       const logFile = path.join(os.tmpdir(), `dynamic-shared-agy-log-${idSuffix}.txt`);
@@ -2140,7 +2148,7 @@ rl.on('line', (line) => {
     process.stdout.write(JSON.stringify({
       jsonrpc: '2.0',
       id: msg.id,
-      result: { protocolVersion: 2, authMethods: [{ id: 'oauth-personal' }] },
+      result: { protocolVersion: 1, authMethods: [{ id: 'oauth-personal' }] },
     }) + '\\n');
   } else if (msg.method === 'authenticate') {
     append('AUTH_' + msg.params?.methodId);
@@ -2187,6 +2195,14 @@ rl.on('line', (line) => {
     const blocks = msg.params?.prompt || [];
     const textBlock = blocks.find((b) => b.type === 'text')?.text || '';
     const imgCount = blocks.filter((b) => b.type === 'image').length;
+    if (textBlock.includes('TRIGGER_AUTH_TIMEOUT_MSG')) {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0',
+        id: msg.id,
+        error: { code: -32603, message: 'agy acp authenticate 超时 (10000ms)' },
+      }) + '\\n');
+      return;
+    }
     if (textBlock.includes('WAIT_ABORT')) {
       process.stdout.write(JSON.stringify({
         jsonrpc: '2.0',
@@ -2293,10 +2309,30 @@ rl.on('line', (line) => {
         expect(rC.ok).toBe(true);
         expect(rC.text).toBe('shared-sess-4:imgs=0:Hello C');
 
+        // 5. Timeout error mentioning "authenticate" MUST NOT be misclassified as AUTH_REQUIRED / "Antigravity 尚未登录"
+        const errChunks: CliStreamChunk[] = [];
+        const rErr = await driver.runTurn(
+          {
+            ...sampleReq,
+            sessionId: 'S-shared-D',
+            provider: 'antigravity',
+            model: 'gemini-4-neon',
+            prompt: 'TRIGGER_AUTH_TIMEOUT_MSG',
+          },
+          (chunk) => errChunks.push(chunk),
+        );
+        expect(rErr.ok).toBe(false);
+        expect(rErr.error).not.toContain('Antigravity 尚未登录');
+        expect(rErr.error).toContain('agy acp authenticate 超时 (10000ms)');
+        const errorChunk = errChunks.find((c) => c.kind === 'error');
+        expect(errorChunk && errorChunk.kind === 'error' ? errorChunk.code : undefined).toBe(
+          'ANTIGRAVITY_ACP_ERROR',
+        );
+
         const events = fs.readFileSync(logFile, 'utf8').trim().split(/\r?\n/);
         expect(events.filter((e) => e === 'SPAWN')).toHaveLength(1);
-        expect(events.filter((e) => e === 'INIT_V2')).toHaveLength(1);
-        expect(events.filter((e) => e === 'AUTH_oauth-personal')).toHaveLength(1);
+        expect(events.filter((e) => e === 'INIT_V1')).toHaveLength(1);
+        expect(events.filter((e) => e.startsWith('AUTH_'))).toHaveLength(0);
         expect(events).toContain('CANCEL_shared-sess-3');
       } finally {
         driver.dispose();

@@ -852,37 +852,19 @@ export function buildAntigravityAcpArgs(
   return [...baseArgs];
 }
 
-function isAcpAuthError(err: unknown): boolean {
+export function isAcpAuthError(err: unknown): boolean {
   if (err instanceof JsonRpcError && err.code === -32000) return true;
   const msg = err instanceof Error ? err.message : String(err);
-  return /auth|not signed in|sign.?in|login required|unauthenticated|-32000/i.test(msg);
-}
-
-function isMethodNotSupportedError(err: unknown): boolean {
-  if (err instanceof JsonRpcError && err.code === -32601) return true;
-  const msg = err instanceof Error ? err.message : String(err);
-  return /method not found|not supported|-32601/i.test(msg);
+  if (/超时|timed?\s*out/i.test(msg)) return false;
+  return /authentication required|not signed in|not logged in|login required|unauthenticated|\b-32000\b/i.test(
+    msg,
+  );
 }
 
 function isEnoentError(err: unknown): boolean {
   return Boolean(
     err && typeof err === 'object' && 'code' in err && (err as { code?: unknown }).code === 'ENOENT',
   );
-}
-
-function shouldAttemptEagerOauthPersonal(initResult: Record<string, unknown>): boolean {
-  const authMethods = initResult.authMethods;
-  if (authMethods === undefined || authMethods === null) return true;
-  if (!Array.isArray(authMethods)) return true;
-  if (authMethods.length === 0) return false;
-  return authMethods.some((entry) => {
-    if (typeof entry === 'string') return entry === 'oauth-personal';
-    if (entry && typeof entry === 'object') {
-      const obj = entry as Record<string, unknown>;
-      return obj.id === 'oauth-personal' || obj.methodId === 'oauth-personal';
-    }
-    return false;
-  });
 }
 
 interface ActiveTurnHooks {
@@ -903,7 +885,7 @@ interface MultiplexedAcpSession {
 /**
  * Long-lived shared `agy acp --stdio --disable-telemetry` server multiplexing multiple
  * ACP sessions on ONE warm process (30-minute idle eviction), avoiding repeated 1GB unpacks,
- * Go LS boots, `initialize`, and `authenticate` handshakes!
+ * Go LS boots, and `initialize` handshakes!
  */
 export class SharedAntigravityAcpServer implements PoolableRuntime {
   private readonly spawned: SpawnedCliHandle;
@@ -919,7 +901,6 @@ export class SharedAntigravityAcpServer implements PoolableRuntime {
   private disposed = false;
   private readyPromise?: Promise<void>;
   initialized = false;
-  authenticated = false;
 
   constructor(
     binaryPath: string,
@@ -1003,48 +984,26 @@ export class SharedAntigravityAcpServer implements PoolableRuntime {
   }
 
   /**
-   * Perform `initialize` (`protocolVersion: 2`) + eager `authenticate({ methodId: 'oauth-personal' })`
-   * ONCE per shared server (deduplicated across concurrent callers).
+   * Perform `initialize` (`protocolVersion: 1`, matching `agy` 1.6.1) ONCE per shared server
+   * (deduplicated across concurrent callers). Does NOT call `authenticate` eagerly so signed-in
+   * `agy login` machines never trigger an interactive OAuth browser flow; unsigned-in machines
+   * fail fast on `session/new` with JSON-RPC `-32000 Authentication required`.
    */
   async ensureReady(timeoutMs = 30_000): Promise<void> {
-    if (this.initialized && this.authenticated) return;
+    if (this.initialized) return;
     if (this.readyPromise) return this.readyPromise;
 
     const run = (async () => {
-      const initRes = await this.sendRequest(
+      await this.sendRequest(
         'initialize',
         {
-          protocolVersion: 2,
+          protocolVersion: 1,
           clientCapabilities: {},
           clientInfo: { name: 'dynamicode', version: DYNAMICODE_VERSION },
         },
         timeoutMs,
       );
       this.initialized = true;
-
-      if (shouldAttemptEagerOauthPersonal(initRes)) {
-        try {
-          await this.sendRequest(
-            'authenticate',
-            { methodId: 'oauth-personal' },
-            Math.min(timeoutMs, 10_000),
-          );
-          this.authenticated = true;
-        } catch (authErr) {
-          if (isMethodNotSupportedError(authErr)) {
-            // Mock / older ACP servers without `authenticate` RPC — continue to `session/new`
-            this.authenticated = true;
-          } else if (isAcpAuthError(authErr)) {
-            this.authenticated = false;
-            throw authErr;
-          } else {
-            // Non-auth error on eager authenticate — let `session/new` be the source of truth
-            this.authenticated = true;
-          }
-        }
-      } else {
-        this.authenticated = true;
-      }
     })();
 
     this.readyPromise = run;
@@ -1437,7 +1396,7 @@ export class AntigravityCliDriver implements CliProviderAdapter {
   }
 
   /**
-   * Pre-warm the shared `agy acp --stdio --disable-telemetry` server (`initialize` + eager `authenticate`)
+   * Pre-warm the shared `agy acp --stdio --disable-telemetry` server (`initialize`)
    * so the user's first turn has zero cold-start latency.
    */
   async prewarm(cwd = process.cwd()): Promise<boolean> {
