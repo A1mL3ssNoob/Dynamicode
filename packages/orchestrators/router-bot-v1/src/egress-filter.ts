@@ -66,13 +66,27 @@ export function chunkToTranscriptItem(
   activeTools?: Map<string, { verb: string; arg: string; out: string }>,
 ): TranscriptItem | null {
   switch (chunk.kind) {
-    case 'thinking':
+    case 'thinking': {
+      const trimmed = chunk.text.trim();
+      if (chunk.redacted === true) {
+        return {
+          id: nextId('tr-think'),
+          k: 'think',
+          secs: chunk.secs ?? 1,
+          text: trimmed,
+          redacted: true,
+        };
+      }
+      if (!trimmed) {
+        return null;
+      }
       return {
         id: nextId('tr-think'),
         k: 'think',
         secs: chunk.secs ?? 1,
         text: chunk.text,
       };
+    }
     case 'plan':
       return {
         id: nextId('tr-plan'),

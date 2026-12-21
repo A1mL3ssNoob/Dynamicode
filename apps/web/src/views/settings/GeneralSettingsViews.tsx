@@ -1,7 +1,6 @@
 import React, { useState } from 'react';
 import type {
   ApprovalLevel,
-  CliAccountProvider,
   CliAccountStatus,
   WorkspaceSnapshot,
 } from '@dynamic/protocol';
@@ -1128,7 +1127,7 @@ export const AppearanceView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
                 <div className="col grow">
                   <span className="lbl">清空工作区数据</span>
                   <span className="muted" style={{ fontSize: 12.5 }}>
-                    清除当前项目、频道、会话与历史记录，保留已连接的设备与原生 CLI 账号检测
+                    清除当前项目、频道、会话与历史记录，保留已连接的设备与 Coding Agent 账号检测
                   </span>
                 </div>
                 {confirmReset ? (
@@ -1191,65 +1190,63 @@ export const AppearanceView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
 };
 
 /* ==========================================================================
- * 12. 账号与原生 CLI (#/settings/account)
+ * 12. Coding Agent (#/settings/account)
  * ========================================================================== */
-interface NativeCliRowSpec {
-  accountKey: keyof WorkspaceSnapshot['settings']['accounts'];
-  provider: CliAccountProvider;
-  vendorId?: string;
+type CodingAgentProvider = 'claude' | 'antigravity' | 'codex';
+
+interface CodingAgentRowSpec {
+  accountKey: 'claude' | 'antigravity' | 'codex';
+  provider: CodingAgentProvider;
+  vendorIds: string[];
   name: string;
   cliName: string;
-  deviceProvider?: 'claude' | 'codex' | 'gemini';
-  tool?: string;
   loginCmd: string;
   installHint: string;
 }
 
-const NATIVE_CLI_SPECS: NativeCliRowSpec[] = [
+const CODING_AGENT_SPECS: CodingAgentRowSpec[] = [
   {
     accountKey: 'claude',
     provider: 'claude',
-    vendorId: 'anthropic',
+    vendorIds: ['anthropic'],
     name: 'Claude Code',
     cliName: 'claude',
-    deviceProvider: 'claude',
     loginCmd: 'claude auth login',
     installHint: 'npm install -g @anthropic-ai/claude-code',
   },
   {
-    accountKey: 'chatgpt',
+    accountKey: 'antigravity',
+    provider: 'antigravity',
+    vendorIds: ['antigravity', 'google'],
+    name: 'Antigravity（反重力）',
+    cliName: 'agy / antigravity',
+    loginCmd: 'agy login',
+    installHint: '安装 Antigravity 桌面客户端或 agy 命令行工具',
+  },
+  {
+    accountKey: 'codex',
     provider: 'codex',
-    vendorId: 'openai',
-    name: 'OpenAI Codex',
+    vendorIds: ['openai'],
+    name: 'Codex',
     cliName: 'codex',
-    deviceProvider: 'codex',
     loginCmd: 'codex login',
     installHint: 'npm install -g @openai/codex',
   },
-  {
-    accountKey: 'gemini',
-    provider: 'gemini',
-    vendorId: 'google',
-    name: 'Google Gemini',
-    cliName: 'gemini',
-    deviceProvider: 'gemini',
-    loginCmd: 'gemini auth login',
-    installHint: 'npm install -g @google/gemini-cli',
-  },
-  {
-    accountKey: 'github',
-    provider: 'github',
-    name: 'GitHub',
-    cliName: 'gh',
-    tool: 'gh',
-    loginCmd: 'gh auth login',
-    installHint: 'winget install GitHub.cli / brew install gh',
-  },
 ];
 
-function resolveCliAccountStatus(
+interface AgentUpdateResult {
+  ok: boolean;
+  previousVersion?: string;
+  newVersion?: string;
+  stdout?: string;
+  stderr?: string;
+  message?: string;
+  error?: string;
+}
+
+function resolveCodingAgentStatus(
   snapshot: WorkspaceSnapshot,
-  spec: NativeCliRowSpec,
+  spec: CodingAgentRowSpec,
 ): {
   installed: boolean;
   authenticated: boolean;
@@ -1281,18 +1278,11 @@ function resolveCliAccountStatus(
         .filter((x) => x.status.installed && x.host)
         .map((x) => x.host as string),
       ...onlineDevices
-        .filter((d) =>
-          spec.deviceProvider
-            ? d.cliProviders.includes(spec.deviceProvider)
-            : spec.tool
-              ? d.tools.includes(spec.tool)
-              : false,
-        )
+        .filter((d) => d.cliProviders.includes(spec.provider))
         .map((d) => d.name),
     ]),
   );
 
-  // Prefer an authenticated record, otherwise an installed record, otherwise first record
   const best =
     allStatuses.find((x) => x.status.authenticated)?.status ??
     allStatuses.find((x) => x.status.installed)?.status ??
@@ -1326,7 +1316,21 @@ export const AccountView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
   } = useApp();
 
   const [rescanning, setRescanning] = useState(false);
+  const [updatingAgent, setUpdatingAgent] = useState<string | null>(null);
+  const [updateLogs, setUpdateLogs] = useState<Record<string, AgentUpdateResult>>({});
+  const [expandedModels, setExpandedModels] = useState<Record<string, boolean>>({});
+  const [hiddenOpen, setHiddenOpen] = useState(false);
+
   const acc = snapshot.settings.accounts;
+  const hiddenAgents = new Set(snapshot.settings.hiddenAgents ?? []);
+  const hiddenModels = new Set(snapshot.settings.hiddenModels ?? []);
+
+  const visibleSpecs = CODING_AGENT_SPECS.filter(
+    (spec) => !hiddenAgents.has(spec.provider),
+  );
+  const hiddenSpecs = CODING_AGENT_SPECS.filter((spec) =>
+    hiddenAgents.has(spec.provider),
+  );
 
   const handleRescan = async () => {
     if (rescanning) return;
@@ -1336,21 +1340,59 @@ export const AccountView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
     const res = await dispatchAction('device.rescan', { id: targetDevice });
     setRescanning(false);
     if (res.ok && !res.toast) {
-      showToast('已重新检测本机原生 CLI 账号与可用模型');
+      showToast('已重新检测本机 Coding Agent 账号与可用模型');
     }
   };
 
+  const handleUpdateAgent = async (provider: CodingAgentProvider) => {
+    if (updatingAgent) return;
+    setUpdatingAgent(provider);
+    const res = await dispatchAction<AgentUpdateResult>('agent.update', {
+      provider,
+    });
+    setUpdatingAgent(null);
+    const log: AgentUpdateResult = {
+      ok: res.ok,
+      previousVersion: res.data?.previousVersion,
+      newVersion: res.data?.newVersion,
+      stdout: res.data?.stdout,
+      stderr: res.data?.stderr,
+      message: res.data?.message ?? res.toast,
+      error: res.data?.error ?? res.error,
+    };
+    setUpdateLogs((prev) => ({ ...prev, [provider]: log }));
+  };
+
+  const handleAgentVisibility = async (
+    provider: CodingAgentProvider,
+    hidden: boolean,
+  ) => {
+    const res = await dispatchAction('agent.visibility', { provider, hidden });
+    if (res.ok && !res.toast) {
+      const name =
+        CODING_AGENT_SPECS.find((s) => s.provider === provider)?.name ?? provider;
+      showToast(hidden ? `已隐藏 ${name} 及其模型` : `已恢复显示 ${name}`);
+    }
+  };
+
+  const handleModelVisibility = async (modelId: string, hidden: boolean) => {
+    await dispatchAction('model.visibility', { modelId, hidden });
+  };
+
   const toggleAccount = async (
-    key: keyof WorkspaceSnapshot['settings']['accounts'],
+    key: CodingAgentRowSpec['accountKey'],
     next: boolean,
   ) => {
     const res = await dispatchAction('settings.update', {
       accounts: { [key]: next },
     });
     if (res.ok && !res.toast) {
-      showToast(next ? '已启用该原生 CLI 账号' : '已停用该原生 CLI 账号');
+      showToast(next ? '已启用该 Coding Agent' : '已停用该 Coding Agent');
     }
   };
+
+  const modelsForAgent = (spec: CodingAgentRowSpec) =>
+    snapshot.models.filter((m) => spec.vendorIds.includes(m.vendor));
 
   return (
     <>
@@ -1359,7 +1401,7 @@ export const AccountView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
         onBack={() => goBack()}
         showMobileListToggle
         onMobileListToggle={() => setMobileListOpen(!mobileListOpen)}
-        left={<span className="head-title">账号与原生 CLI</span>}
+        left={<span className="head-title">Coding Agent</span>}
         right={
           <>
             <button
@@ -1394,162 +1436,322 @@ export const AccountView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
 
       <div className="main-body scroll">
         <div className="page narrow" style={{ paddingTop: 0 }}>
-          {/* BYOS Native CLI Principle Banner */}
+          {/* BYOS Coding Agent Principle Banner */}
           <div className="section">
             <div className="card pad">
               <div className="row" style={{ gap: 10, marginBottom: 6 }}>
                 <span className="tag add" style={{ fontWeight: 600 }}>
-                  BYOS 原生订阅
+                  本机直连
                 </span>
                 <span style={{ fontWeight: 600 }}>
-                  使用本机官方 CLI 登录，绝不反代
+                  使用你本机已登录的官方 Coding Agent，绝不反代
                 </span>
               </div>
               <p className="muted" style={{ margin: 0, fontSize: 13.5, lineHeight: 1.6 }}>
-                Dynamicode 直接调用你本机已安装并登录的官方命令行工具（<span className="mono">claude</span>、<span className="mono">codex</span>、<span className="mono">gemini</span>、<span className="mono">gh</span>），不经第三方中转、不抓包、不读取或转发你的登录凭证。只有检测到「已登录」的 CLI 才会同步对应厂商的真实模型。
+                Dynamicode 直接调用本机已安装并登录的 Coding Agent（Claude Code、Antigravity、Codex），不经第三方中转、不读取或转发你的凭证。你可以随时更新版本、隐藏不用的 Agent 或单独控制单个模型的显示。
               </p>
             </div>
           </div>
 
-          {/* Native CLI Subscription & Auth Rows */}
+          {/* Visible Coding Agent Cards */}
           <div className="section">
             <div className="section-head">
-              <span className="section-title">本机官方 CLI 与实测登录状态</span>
+              <span className="section-title">已配置的 Coding Agent</span>
             </div>
-            <div className="rows">
-              {NATIVE_CLI_SPECS.map((spec) => {
-                const status = resolveCliAccountStatus(snapshot, spec);
-                const enabled = acc[spec.accountKey];
-                const syncedModelsCount = spec.vendorId
-                  ? snapshot.models.filter((m) => m.vendor === spec.vendorId).length
-                  : 0;
 
-                return (
-                  <div
-                    key={spec.accountKey}
-                    className="r"
-                    style={{ paddingTop: 12, paddingBottom: 12 }}
-                  >
-                    <div className="col grow" style={{ gap: 6 }}>
-                      <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
-                        <span className="lbl" style={{ flex: 'none', fontWeight: 600 }}>
-                          {spec.name}
-                        </span>
-                        <span className="mono muted" style={{ fontSize: 12.5 }}>
-                          {spec.cliName}
-                        </span>
-                        {status.version && (
-                          <span className="tag mono" style={{ fontSize: 12 }}>
-                            {status.version}
-                          </span>
-                        )}
-                        {status.authenticated && status.planTier && (
-                          <span className="tag blue mono" style={{ fontSize: 12 }}>
-                            {status.planTier}
-                          </span>
-                        )}
-                      </div>
+            {visibleSpecs.length === 0 ? (
+              <div className="card pad">
+                <div className="empty" style={{ padding: '20px 12px' }}>
+                  <div className="serif">所有 Coding Agent 均已隐藏</div>
+                  <p>在下方「已隐藏的 Coding Agent」中恢复任意一个即可使用。</p>
+                </div>
+              </div>
+            ) : (
+              <div className="col" style={{ gap: 12 }}>
+                {visibleSpecs.map((spec) => {
+                  const status = resolveCodingAgentStatus(snapshot, spec);
+                  const enabled = acc[spec.accountKey];
+                  const agentModels = modelsForAgent(spec);
+                  const visibleModelCount = agentModels.filter(
+                    (m) => !hiddenModels.has(m.id),
+                  ).length;
+                  const isUpdating = updatingAgent === spec.provider;
+                  const updateLog = updateLogs[spec.provider];
+                  const modelsOpen = Boolean(expandedModels[spec.provider]);
 
-                      {status.authenticated ? (
-                        <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
-                          {status.accountLabel && (
-                            <span style={{ fontSize: 13.5, fontWeight: 500 }}>
-                              {status.accountLabel}
+                  return (
+                    <div key={spec.provider} className="card pad">
+                      <div className="row" style={{ alignItems: 'flex-start', gap: 12 }}>
+                        <div className="col grow" style={{ gap: 6 }}>
+                          <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                            <span style={{ fontSize: 15.5, fontWeight: 600 }}>
+                              {spec.name}
                             </span>
-                          )}
-                          {status.hosts.length > 0 && (
-                            <span className="muted" style={{ fontSize: 12.5 }}>
-                              · {status.hosts.join(', ')}
-                            </span>
-                          )}
-                          {spec.vendorId && (
-                            <span className="tag add" style={{ fontSize: 12 }}>
-                              已同步 {syncedModelsCount} 个真实模型
-                            </span>
+                            {status.version && (
+                              <span className="tag mono" style={{ fontSize: 12 }}>
+                                {status.version}
+                              </span>
+                            )}
+                            {status.authenticated && status.planTier && (
+                              <span className="tag blue mono" style={{ fontSize: 12 }}>
+                                {status.planTier}
+                              </span>
+                            )}
+                            {status.authenticated ? (
+                              <StatusBadge status="done" label="已登录" />
+                            ) : status.installed ? (
+                              <StatusBadge status="wait" label="已安装 · 未登录" />
+                            ) : (
+                              <StatusBadge status="idle" label="未安装" />
+                            )}
+                          </div>
+
+                          {status.authenticated ? (
+                            <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                              {status.accountLabel && (
+                                <span style={{ fontSize: 13.5, fontWeight: 500 }}>
+                                  {status.accountLabel}
+                                </span>
+                              )}
+                              {status.hosts.length > 0 && (
+                                <span className="muted" style={{ fontSize: 12.5 }}>
+                                  · {status.hosts.join(', ')}
+                                </span>
+                              )}
+                              <span className="tag add" style={{ fontSize: 12 }}>
+                                可用模型 {visibleModelCount} / {agentModels.length}
+                              </span>
+                            </div>
+                          ) : status.installed ? (
+                            <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                              <span className="muted" style={{ fontSize: 12.5 }}>
+                                {status.hosts.length > 0
+                                  ? `已在 ${status.hosts.join(', ')} 检测到，请先完成官方登录：`
+                                  : '已安装，请先在终端完成官方登录：'}
+                              </span>
+                              <button
+                                type="button"
+                                className="text-btn mono"
+                                style={{ fontSize: 12 }}
+                                data-tip="复制登录命令"
+                                onClick={() => {
+                                  navigator.clipboard?.writeText(spec.loginCmd).catch(() => {});
+                                  showToast(`已复制登录命令：${spec.loginCmd}`);
+                                }}
+                              >
+                                $ {spec.loginCmd}
+                                <Icon name="copy" size="xs" />
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                              <span className="muted" style={{ fontSize: 12.5 }}>
+                                安装方式：
+                              </span>
+                              <button
+                                type="button"
+                                className="text-btn mono"
+                                style={{ fontSize: 12 }}
+                                data-tip="复制安装命令"
+                                onClick={() => {
+                                  navigator.clipboard?.writeText(spec.installHint).catch(() => {});
+                                  showToast(`已复制：${spec.installHint}`);
+                                }}
+                              >
+                                {spec.installHint}
+                                <Icon name="copy" size="xs" />
+                              </button>
+                            </div>
                           )}
                         </div>
-                      ) : status.installed ? (
+
                         <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
-                          <span className="muted" style={{ fontSize: 12.5 }}>
-                            {status.hosts.length > 0
-                              ? `已在 ${status.hosts.join(', ')} 检测到，请先在终端完成官方登录：`
-                              : '已安装，请先在终端完成官方登录：'}
-                          </span>
                           <button
                             type="button"
-                            className="text-btn mono"
-                            style={{ fontSize: 12 }}
-                            data-tip="复制官方登录命令"
-                            onClick={() => {
-                              navigator.clipboard?.writeText(spec.loginCmd).catch(() => {});
-                              showToast(`已复制登录命令：${spec.loginCmd}`);
-                            }}
+                            className="btn"
+                            disabled={isUpdating || !status.installed}
+                            onClick={() => void handleUpdateAgent(spec.provider)}
                           >
-                            $ {spec.loginCmd}
-                            <Icon name="copy" size="xs" />
+                            {isUpdating ? (
+                              <>
+                                <span className="spinner" />
+                                更新中…
+                              </>
+                            ) : (
+                              <>
+                                <Icon name="refresh" size="sm" />
+                                更新
+                              </>
+                            )}
                           </button>
-                        </div>
-                      ) : (
-                        <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
-                          <span className="muted" style={{ fontSize: 12.5 }}>
-                            安装提示：
-                          </span>
                           <button
                             type="button"
-                            className="text-btn mono"
-                            style={{ fontSize: 12 }}
-                            data-tip="复制安装命令"
-                            onClick={() => {
-                              navigator.clipboard?.writeText(spec.installHint).catch(() => {});
-                              showToast(`已复制安装命令：${spec.installHint}`);
-                            }}
+                            className="btn ghost"
+                            onClick={() =>
+                              void handleAgentVisibility(spec.provider, true)
+                            }
                           >
-                            {spec.installHint}
-                            <Icon name="copy" size="xs" />
+                            隐藏
                           </button>
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="row" style={{ gap: 10 }}>
-                      {status.authenticated ? (
-                        <>
-                          <StatusBadge status="done" label="已登录" />
                           <ToggleSwitch
-                            checked={enabled}
+                            checked={status.authenticated ? enabled : false}
+                            disabled={!status.authenticated}
                             ariaLabel={`切换 ${spec.name}`}
                             onChange={(next) =>
                               void toggleAccount(spec.accountKey, next)
                             }
                           />
-                        </>
-                      ) : status.installed ? (
-                        <>
-                          <StatusBadge status="wait" label="已安装 · 未登录" />
-                          <ToggleSwitch
-                            checked={false}
-                            disabled
-                            ariaLabel={`${spec.name}（未登录）`}
-                            onChange={() => {}}
-                          />
-                        </>
-                      ) : (
-                        <>
-                          <StatusBadge status="idle" label="未安装" />
-                          <ToggleSwitch
-                            checked={false}
-                            disabled
-                            ariaLabel={`${spec.name}（未安装）`}
-                            onChange={() => {}}
-                          />
-                        </>
+                        </div>
+                      </div>
+
+                      {/* Real upgrade result / command output */}
+                      {updateLog && (
+                        <div className="agent-update-log">
+                          <div className="row" style={{ marginBottom: 4 }}>
+                            <strong
+                              style={{
+                                color: updateLog.ok ? 'var(--ok)' : 'var(--danger)',
+                              }}
+                            >
+                              {updateLog.previousVersion && updateLog.newVersion
+                                ? `版本变更：${updateLog.previousVersion} → ${updateLog.newVersion}`
+                                : updateLog.message ||
+                                  (updateLog.ok ? '更新检查完成' : '更新失败')}
+                            </strong>
+                            <div className="grow" />
+                            <button
+                              type="button"
+                              className="text-btn"
+                              style={{ fontSize: 12 }}
+                              onClick={() =>
+                                setUpdateLogs((prev) => {
+                                  const next = { ...prev };
+                                  delete next[spec.provider];
+                                  return next;
+                                })
+                              }
+                            >
+                              收起
+                            </button>
+                          </div>
+                          {updateLog.stdout && <div>{updateLog.stdout}</div>}
+                          {updateLog.stderr && (
+                            <div style={{ color: 'var(--danger)' }}>
+                              {updateLog.stderr}
+                            </div>
+                          )}
+                          {!updateLog.stdout && !updateLog.stderr && updateLog.error && (
+                            <div style={{ color: 'var(--danger)' }}>
+                              {updateLog.error}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Per-model visibility controls */}
+                      {agentModels.length > 0 && (
+                        <div
+                          style={{
+                            marginTop: 12,
+                            paddingTop: 10,
+                            borderTop: '0.5px solid var(--border)',
+                          }}
+                        >
+                          <button
+                            type="button"
+                            className="text-btn"
+                            style={{ fontSize: 13 }}
+                            onClick={() =>
+                              setExpandedModels((prev) => ({
+                                ...prev,
+                                [spec.provider]: !prev[spec.provider],
+                              }))
+                            }
+                          >
+                            <Icon name={modelsOpen ? 'down' : 'right'} size="xs" />
+                            管理已同步模型显示（显示 {visibleModelCount} / {agentModels.length}）
+                          </button>
+
+                          {modelsOpen && (
+                            <div className="rows" style={{ marginTop: 10 }}>
+                              {agentModels.map((m) => {
+                                const isVisible = !hiddenModels.has(m.id);
+                                return (
+                                  <div key={m.id} className="r" style={{ minHeight: 44 }}>
+                                    <span
+                                      className="lbl ellipsis"
+                                      style={{
+                                        opacity: isVisible ? 1 : 0.55,
+                                      }}
+                                    >
+                                      {m.name}
+                                      {m.cliModelId && (
+                                        <span
+                                          className="muted mono"
+                                          style={{ marginLeft: 8, fontSize: 12 }}
+                                        >
+                                          {m.cliModelId}
+                                        </span>
+                                      )}
+                                    </span>
+                                    <span className="muted" style={{ fontSize: 12.5 }}>
+                                      {isVisible ? '显示' : '已隐藏'}
+                                    </span>
+                                    <ToggleSwitch
+                                      checked={isVisible}
+                                      ariaLabel={`显示或隐藏模型 ${m.name}`}
+                                      onChange={(next) =>
+                                        void handleModelVisibility(m.id, !next)
+                                      }
+                                    />
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
                       )}
                     </div>
-                  </div>
-                );
-              })}
-            </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
+
+          {/* Collapsible Hidden Coding Agents Section */}
+          {hiddenSpecs.length > 0 && (
+            <div className="section">
+              <div className="section-head">
+                <button
+                  type="button"
+                  className="text-btn"
+                  style={{ fontSize: 15, fontWeight: 600 }}
+                  onClick={() => setHiddenOpen((v) => !v)}
+                >
+                  <Icon name={hiddenOpen ? 'down' : 'right'} size="xs" />
+                  已隐藏的 Coding Agent ({hiddenSpecs.length})
+                </button>
+              </div>
+              {hiddenOpen && (
+                <div className="rows">
+                  {hiddenSpecs.map((spec) => (
+                    <div key={spec.provider} className="r">
+                      <span className="lbl muted">{spec.name}</span>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() =>
+                          void handleAgentVisibility(spec.provider, false)
+                        }
+                      >
+                        恢复显示
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Quota Alerts */}
           <div className="section">

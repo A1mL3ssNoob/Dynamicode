@@ -49,13 +49,25 @@ const ISSUE_LABELS: Record<string, IssueLabelDef> = {
 };
 
 const BENCHMARK_DOMAINS: BenchmarkDomain[] = [
-  { id: 'code', name: '写代码', benchmarks: ['swe', 'swe-lite', 'tb', 'lcb'] },
-  { id: 'front', name: '前端与界面', benchmarks: ['webdev'] },
-  { id: 'vision', name: '视觉', benchmarks: ['mmmu', 'screenspot'] },
-  { id: 'reason', name: '推理', benchmarks: ['gpqa', 'hle'] },
-  { id: 'agent', name: 'Agent 与工具', benchmarks: ['tau', 'osworld', 'browse'] },
-  { id: 'long', name: '长上下文', benchmarks: ['mrcr'] },
-  { id: 'fact', name: '事实准确', benchmarks: ['simpleqa'] },
+  {
+    id: 'code',
+    name: '写代码',
+    benchmarks: ['swe', 'swe-bash', 'swe-multilingual', 'swe-lite', 'lcb', 'tb', 'mainbot-code'],
+  },
+  { id: 'front', name: '前端与界面', benchmarks: ['livebench-design', 'webdev', 'mainbot-front'] },
+  { id: 'vision', name: '视觉', benchmarks: ['swe-multimodal', 'mmmu', 'screenspot', 'mainbot-vision'] },
+  {
+    id: 'reason',
+    name: '推理与数学',
+    benchmarks: ['livebench-reasoning', 'livebench-math', 'gpqa', 'hle', 'mainbot-reason', 'mainbot-math'],
+  },
+  { id: 'agent', name: 'Agent 与工具', benchmarks: ['livebench-agent', 'tau', 'osworld', 'browse', 'mainbot-agent'] },
+  { id: 'long', name: '语言与长文', benchmarks: ['livebench-language', 'mrcr', 'mainbot-long', 'mainbot-text'] },
+  {
+    id: 'fact',
+    name: '事实与数据',
+    benchmarks: ['livebench-research', 'livebench-data', 'simpleqa', 'mainbot-fact', 'mainbot-data'],
+  },
   { id: 'speed', name: '速度与价格', benchmarks: [] },
 ];
 
@@ -66,25 +78,41 @@ const BENCHMARK_SOURCES: BenchmarkSource[] = [
     description: 'https://www.swebench.com/ · 官方真实编程评测排行榜',
   },
   {
+    id: 'livebench',
+    name: 'LiveBench',
+    description: 'https://livebench.ai/ · 防污染月度多领域基准评测',
+  },
+  {
     id: 'openrouter',
     name: 'OpenRouter Pricing API',
     description: 'https://openrouter.ai/api/v1/models · 实时官方模型目录、上下文窗口与价格',
   },
+  {
+    id: 'mainbot',
+    name: '主 Bot 官网与公开榜抓取',
+    description: '由主 Bot 实时核验各模型官网与公开排行榜成绩，缺项留空不估',
+  },
 ];
 
 const INTEGRATIONS_CATALOG: IntegrationItem[] = [
-  { id: 'claude-code', cat: 'cli', name: 'Claude Code', icon: 'terminal', where: [], on: false },
-  { id: 'codex', cat: 'cli', name: 'Codex CLI', icon: 'terminal', where: [], on: false },
-  { id: 'gemini', cat: 'cli', name: 'Gemini CLI', icon: 'terminal', where: [], on: false },
-  { id: 'gh', cat: 'cli', name: 'GitHub CLI', icon: 'merge', where: [], on: false },
-  { id: 'adb', cat: 'cli', name: 'adb', icon: 'phone', where: [], on: false },
-  { id: 'github-mcp', cat: 'mcp', name: 'GitHub', icon: 'merge', where: [], on: false },
-  { id: 'sentry', cat: 'mcp', name: 'Sentry', icon: 'alert', where: [], on: false },
-  { id: 'postgres', cat: 'mcp', name: 'Postgres', icon: 'package', where: [], on: false },
-  { id: 'vercel', cat: 'hook', name: 'Vercel', icon: 'zap', where: [], on: false },
-  { id: 'gh-hook', cat: 'hook', name: 'GitHub Webhook', icon: 'link', where: [], on: false },
-  { id: 'gh-actions', cat: 'ci', name: 'GitHub Actions', icon: 'ci', where: [], on: false },
-  { id: 'buildkite', cat: 'ci', name: 'Buildkite', icon: 'ci', where: [], on: false },
+  {
+    id: 'github',
+    cat: 'code',
+    name: 'GitHub',
+    desc: '代码仓库、PR Diff 与合并审批',
+    icon: 'merge',
+    where: [],
+    on: false,
+  },
+  {
+    id: 'gh-actions',
+    cat: 'ci',
+    name: 'GitHub Actions',
+    desc: '自动读取 PR 的 CI 检查状态与失败日志',
+    icon: 'ci',
+    where: [],
+    on: false,
+  },
 ];
 
 const DEFAULT_BOT_CONTEXT = {
@@ -151,6 +179,7 @@ function buildDefaultSettings(): AppSettings {
     sessView: 'auto',
     lang: '简体中文',
     mainModel: '',
+    mainEffort: 'high',
     handoffMode: 'packet',
     packetLimit: '3.5K',
     autoSwitch: true,
@@ -214,15 +243,19 @@ function buildDefaultSettings(): AppSettings {
       updatedAt: '',
       sources: {
         swebench: true,
+        livebench: true,
         openrouter: true,
+        mainbot: true,
       },
     },
     accounts: {
       claude: false,
-      chatgpt: false,
-      gemini: false,
+      codex: false,
+      antigravity: false,
       github: false,
     },
+    hiddenAgents: [],
+    hiddenModels: [],
     showDevMetrics: false,
   };
 }
@@ -315,13 +348,13 @@ export function createEmptySeedState(): WorkspaceSnapshot {
     },
     release: {
       repo: 'A1mL3ssNoob/Dynamicode',
-      currentVersion: '0.1.0',
+      currentVersion: '0.1.1',
       availableVersion: null,
       phase: null,
       keptVersions: [],
-      releases: [{ ver: '0.1.0', date: '今天', prs: [], notes: ['Dynamicode v1 初始版本'] }],
+      releases: [{ ver: '0.1.1', date: '今天', prs: [], notes: ['Dynamicode v0.1.1'] }],
       devBuild: {
-        ver: '0.1.0-dev',
+        ver: '0.1.1-dev',
         branch: 'main',
         device: 'local',
         port: 5174,

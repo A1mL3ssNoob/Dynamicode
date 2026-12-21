@@ -46,7 +46,7 @@ async function main(): Promise<void> {
       ? installedClis
           .map((c) => `${c.name}${c.version ? ` (${c.version})` : ''}`)
           .join(', ')
-      : 'none detected (install & sign in to claude / codex / gemini / gh)';
+      : 'none detected (install & sign in to claude / antigravity (agy) / codex / gh)';
 
   console.log(`
 ┌──────────────────────────────────────────────────────────┐

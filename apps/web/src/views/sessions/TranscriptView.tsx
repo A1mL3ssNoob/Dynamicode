@@ -7,6 +7,7 @@ import type {
   WorkspaceSnapshot,
 } from '@dynamic/protocol';
 import { Icon } from '../../components/Icons';
+import { MarkdownText } from '../../components/MarkdownText';
 import { useApp } from '../../store/AppContext';
 import { AskCardView } from '../chat/AskCardView';
 import { getAskById, useChatUiState } from '../chat/chatHelpers';
@@ -66,7 +67,11 @@ const TranscriptItemNode: React.FC<TranscriptItemNodeProps> = ({
 
   switch (item.k) {
     case 'assistant':
-      return <div className="tr-text">{item.text}</div>;
+      return (
+        <div className="tr-text">
+          <MarkdownText text={item.text} />
+        </div>
+      );
 
     case 'ask': {
       const ask = getAskById(item.askId, snapshot);
@@ -99,8 +104,22 @@ const TranscriptItemNode: React.FC<TranscriptItemNodeProps> = ({
       );
 
     case 'think': {
-      const defaultOpen = mode === 'full';
+      const trimmed = item.text?.trim() ?? '';
+      if (!trimmed && !item.redacted) {
+        return null;
+      }
+      if (item.redacted && !trimmed) {
+        const secs = Math.max(1, Math.round(item.secs || 1));
+        return (
+          <div className="tr-think-redacted">
+            <Icon name="sparkles" size="xs" />
+            <span>已思考 {secs}s（该模型未开放思考原文）</span>
+          </div>
+        );
+      }
+      const defaultOpen = true;
       const isOpen = openKeys[key] ?? defaultOpen;
+      const secs = Math.max(1, Math.round(item.secs || 1));
       return (
         <div className={`tr-think ${isOpen ? 'open' : ''}`}>
           <button
@@ -109,10 +128,17 @@ const TranscriptItemNode: React.FC<TranscriptItemNodeProps> = ({
             onClick={() => toggleOpenKey(key, defaultOpen)}
           >
             <Icon name="sparkles" size="xs" />
-            <span>思考了 {item.secs} 秒</span>
+            <span>思考了 {secs} 秒</span>
             <Icon name={isOpen ? 'up' : 'down'} size="xs" />
           </button>
-          <div className="tr-think-body">{item.text}</div>
+          {isOpen && (
+            <div
+              className="tr-think-body"
+              style={{ display: 'block', WebkitLineClamp: 'unset', overflow: 'visible' }}
+            >
+              {trimmed}
+            </div>
+          )}
         </div>
       );
     }
@@ -463,8 +489,8 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
             </div>
           )}
           {liveStream.text && (
-            <div className="tr-text" style={{ whiteSpace: 'pre-wrap' }}>
-              {liveStream.text}
+            <div className="tr-text">
+              <MarkdownText text={liveStream.text} />
             </div>
           )}
         </>

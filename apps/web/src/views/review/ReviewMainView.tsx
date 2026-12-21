@@ -1,6 +1,7 @@
 import React from 'react';
 import type { ReviewComment, ReviewItem, ReviewSeverity, WorkspaceSnapshot } from '@dynamic/protocol';
 import { Icon } from '../../components/Icons';
+import { MarkdownText } from '../../components/MarkdownText';
 import { MainHeader, PanelToggleBtn } from '../../components/Primitives';
 import { useApp } from '../../store/AppContext';
 import {
@@ -214,7 +215,7 @@ export const ReviewMainView: React.FC<ReviewMainViewProps> = ({ review: rv, snap
           </span>
         </div>
 
-        <div className="rv-sum">{rv.summary}</div>
+        <MarkdownText text={rv.summary} className="rv-sum" />
 
         <div className="rv-gate">
           {renderCiChip()}
@@ -346,7 +347,7 @@ export const ReviewMainView: React.FC<ReviewMainViewProps> = ({ review: rv, snap
                         >
                           {f.file}:{f.line}
                         </button>
-                        <div className="rv-body">{f.body}</div>
+                        <MarkdownText text={f.body} className="rv-body" />
                         {f.code.length > 0 && (
                           <div className="diff">
                             {f.code.map((ln, idx) => (
@@ -365,7 +366,7 @@ export const ReviewMainView: React.FC<ReviewMainViewProps> = ({ review: rv, snap
                         )}
                         <div className="rv-fix">
                           <span className="muted">建议</span>
-                          <span className="grow">{f.fix}</span>
+                          <MarkdownText text={f.fix} className="grow" />
                         </div>
                         <div className="rv-acts">
                           {f.state === 'open' ? (

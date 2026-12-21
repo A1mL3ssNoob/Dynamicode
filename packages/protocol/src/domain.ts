@@ -10,6 +10,9 @@ export const VendorSchema = z.object({
 });
 export type Vendor = z.infer<typeof VendorSchema>;
 
+export const ReasoningEffortSchema = z.enum(['none', 'low', 'medium', 'high', 'xhigh', 'max']);
+export type ReasoningEffort = z.infer<typeof ReasoningEffortSchema>;
+
 export const ModelDefinitionSchema = z.object({
   id: z.string().min(1),
   vendor: z.string().min(1),
@@ -18,6 +21,7 @@ export const ModelDefinitionSchema = z.object({
   cliModelId: z.string().optional(),
   contextWindow: z.number().int().positive().optional(),
   source: z.string().optional(),
+  supportedEfforts: z.array(ReasoningEffortSchema).optional(),
 });
 export type ModelDefinition = z.infer<typeof ModelDefinitionSchema>;
 
@@ -281,7 +285,7 @@ export type SessionStatus = z.infer<typeof SessionStatusSchema>;
 export const SessionViewModeSchema = z.enum(['auto', 'io', 'full']);
 export type SessionViewMode = z.infer<typeof SessionViewModeSchema>;
 
-export const DeviceCliProviderSchema = z.enum(['claude', 'codex', 'gemini', 'acp']);
+export const DeviceCliProviderSchema = z.enum(['claude', 'codex', 'antigravity', 'acp']);
 export type DeviceCliProvider = z.infer<typeof DeviceCliProviderSchema>;
 
 export const SessionSchema = z.object({
@@ -299,6 +303,7 @@ export const SessionSchema = z.object({
   cliProvider: DeviceCliProviderSchema.optional(),
   sandbox: z.enum(['none', 'workspace-write', 'read-only', 'danger-full-access']).optional(),
   viewMode: SessionViewModeSchema.optional(),
+  effort: ReasoningEffortSchema.optional(),
 });
 export type Session = z.infer<typeof SessionSchema>;
 
@@ -340,6 +345,7 @@ export const TranscriptItemSchema = z.discriminatedUnion('k', [
     k: z.literal('think'),
     secs: z.number().nonnegative(),
     text: z.string(),
+    redacted: z.boolean().optional(),
     ts: z.string().optional(),
   }),
   z.object({
@@ -575,6 +581,7 @@ export const ScheduleItemSchema = z.object({
   time: z.string(),
   channel: z.string(),
   model: z.string(),
+  effort: ReasoningEffortSchema.optional(),
   device: z.string(),
   notify: ScheduleNotifySchema,
   until: ScheduleUntilSchema,
@@ -835,7 +842,13 @@ export type DeviceRole = z.infer<typeof DeviceRoleSchema>;
 export const DeviceIconSchema = z.enum(['server', 'monitor', 'laptop']);
 export type DeviceIcon = z.infer<typeof DeviceIconSchema>;
 
-export const CliAccountProviderSchema = z.enum(['claude', 'codex', 'gemini', 'github', 'acp']);
+export const CliAccountProviderSchema = z.enum([
+  'claude',
+  'codex',
+  'antigravity',
+  'github',
+  'acp',
+]);
 export type CliAccountProvider = z.infer<typeof CliAccountProviderSchema>;
 
 export const CliAccountStatusSchema = z.object({
@@ -852,6 +865,14 @@ export const CliAccountStatusSchema = z.object({
 });
 export type CliAccountStatus = z.infer<typeof CliAccountStatusSchema>;
 
+export const DiskVolumeSchema = z.object({
+  mount: z.string(),
+  label: z.string().optional(),
+  usedGb: z.number(),
+  totalGb: z.number(),
+});
+export type DiskVolume = z.infer<typeof DiskVolumeSchema>;
+
 export const DeviceNodeSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
@@ -866,6 +887,7 @@ export const DeviceNodeSchema = z.object({
   cpu: z.number().min(0).max(100),
   mem: z.tuple([z.number().nonnegative(), z.number().positive()]),
   disk: z.tuple([z.number().nonnegative(), z.number().positive()]),
+  diskVolumes: z.array(DiskVolumeSchema).optional(),
   capabilities: z.array(z.string()),
   tools: z.array(z.string()),
   cliProviders: z.array(DeviceCliProviderSchema),
@@ -875,13 +897,14 @@ export const DeviceNodeSchema = z.object({
 });
 export type DeviceNode = z.infer<typeof DeviceNodeSchema>;
 
-export const IntegrationCategorySchema = z.enum(['cli', 'mcp', 'hook', 'ci']);
+export const IntegrationCategorySchema = z.enum(['code', 'ci', 'mcp', 'hook', 'cli']);
 export type IntegrationCategory = z.infer<typeof IntegrationCategorySchema>;
 
 export const IntegrationItemSchema = z.object({
   id: z.string().min(1),
   cat: IntegrationCategorySchema,
   name: z.string().min(1),
+  desc: z.string().optional(),
   icon: z.string(),
   where: z.array(z.string()),
   on: z.boolean(),
@@ -951,6 +974,7 @@ export const RoutingRuleSchema = z.object({
   strategy: RoutingStrategySchema,
   tolerancePct: z.number().min(0).max(100),
   manualModel: z.string().min(1),
+  effort: ReasoningEffortSchema.optional(),
   weights: z.record(z.string(), z.number().nonnegative()),
   typicalTokensK: z.tuple([z.number().positive(), z.number().positive()]),
 });
@@ -1067,6 +1091,7 @@ export const AppSettingsSchema = z.object({
   sessView: SessionViewModeSchema,
   lang: z.enum(['简体中文', 'English']),
   mainModel: z.string(),
+  mainEffort: ReasoningEffortSchema.optional(),
   handoffMode: z.enum(['packet', 'anchor', 'replay']),
   packetLimit: z.enum(['2K', '3.5K', '5K']),
   autoSwitch: z.boolean(),
@@ -1132,10 +1157,12 @@ export const AppSettingsSchema = z.object({
   }),
   accounts: z.object({
     claude: z.boolean(),
-    chatgpt: z.boolean(),
-    gemini: z.boolean(),
+    codex: z.boolean(),
+    antigravity: z.boolean(),
     github: z.boolean(),
   }),
+  hiddenAgents: z.array(z.string()).optional(),
+  hiddenModels: z.array(z.string()).optional(),
   showDevMetrics: z.boolean(),
 });
 export type AppSettings = z.infer<typeof AppSettingsSchema>;

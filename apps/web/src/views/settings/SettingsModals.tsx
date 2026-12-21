@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { DEFAULT_ORCHESTRATION_GUIDE } from '@dynamic/protocol';
-import { Icon, type IconName } from '../../components/Icons';
+import { Icon } from '../../components/Icons';
 import { ModalShell, StatusBadge } from '../../components/Primitives';
 import { registerModal } from '../registry';
 import type { AppContextValue, ModalState } from '../../types/view-context';
@@ -86,6 +86,24 @@ const IntDetailModalBody: React.FC<{ modal: ModalState; ctx: AppContextValue }> 
       onClose={ctx.closeModal}
       footer={
         <>
+          {item.cat === 'mcp' && (
+            <button
+              type="button"
+              className="btn danger ghost"
+              onClick={async () => {
+                const res = await ctx.dispatchAction('integration.remove', {
+                  id: item.id,
+                });
+                if (res.ok && !res.toast) {
+                  ctx.showToast(`已移除 ${item.name}`);
+                }
+                ctx.closeModal();
+              }}
+            >
+              删除
+            </button>
+          )}
+          <div className="grow" />
           <button
             type="button"
             className={`btn ${item.on ? 'danger ghost' : 'primary'}`}
@@ -144,44 +162,12 @@ const IntDetailModalBody: React.FC<{ modal: ModalState; ctx: AppContextValue }> 
   );
 };
 
-/* ----------------------------------------- Connect Integration / MCP Modal */
-interface SuggestedInt {
-  name: string;
-  icon: IconName;
-  desc: string;
-  cat: 'cli' | 'mcp' | 'hook' | 'ci';
-  where: string[];
-}
-
-const SUGGESTED_INTEGRATIONS: SuggestedInt[] = [
-  { name: 'App Store Connect', icon: 'phone', desc: 'TestFlight 与上架', cat: 'mcp', where: ['审核状态', 'TestFlight'] },
-  { name: 'Google Play Console', icon: 'phone', desc: '内测与上架', cat: 'mcp', where: ['内测发布'] },
-  { name: 'Supabase', icon: 'package', desc: '数据库 · 只读', cat: 'mcp', where: ['数据库', '只读'] },
-  { name: 'Cloudflare', icon: 'zap', desc: '部署与 DNS 回调', cat: 'hook', where: ['部署回调'] },
-  { name: 'Datadog', icon: 'alert', desc: '日志与告警监控', cat: 'mcp', where: ['监控', '告警'] },
-];
-
+/* ----------------------------------------- Connect MCP Server Modal */
 const ConnectIntegrationModalBody: React.FC<{ ctx: AppContextValue }> = ({ ctx }) => {
-  const [mode, setMode] = useState<'list' | 'mcp'>('list');
   const [mcpName, setMcpName] = useState('');
   const [mcpEndpoint, setMcpEndpoint] = useState('');
   const [mcpScope, setMcpScope] = useState('只读');
   const [busy, setBusy] = useState(false);
-
-  const connectPreset = async (preset: SuggestedInt) => {
-    setBusy(true);
-    const res = await ctx.dispatchAction('integration.add', {
-      name: preset.name,
-      cat: preset.cat,
-      icon: preset.icon,
-      where: preset.where,
-    });
-    setBusy(false);
-    if (res.ok && !res.toast) {
-      ctx.showToast(`${preset.name} 已连接`);
-    }
-    ctx.closeModal();
-  };
 
   const connectCustomMcp = async () => {
     const trimmed = mcpName.trim();
@@ -197,7 +183,7 @@ const ConnectIntegrationModalBody: React.FC<{ ctx: AppContextValue }> = ({ ctx }
     });
     setBusy(false);
     if (res.ok && !res.toast) {
-      ctx.showToast(`MCP 服务器「${trimmed}」已添加`);
+      ctx.showToast(`MCP 工具服务器「${trimmed}」已添加`);
     }
     ctx.closeModal();
   };
@@ -205,95 +191,58 @@ const ConnectIntegrationModalBody: React.FC<{ ctx: AppContextValue }> = ({ ctx }
   return (
     <ModalShell
       open
-      title={mode === 'mcp' ? '添加自定义 MCP Server' : '添加集成 / MCP Server'}
+      title="添加 MCP Server"
       onClose={ctx.closeModal}
       footer={
-        mode === 'mcp' ? (
-          <>
-            <button type="button" className="btn ghost" onClick={() => setMode('list')}>
-              返回列表
-            </button>
-            <div className="grow" />
-            <button type="button" className="btn" onClick={ctx.closeModal}>
-              取消
-            </button>
-            <button
-              type="button"
-              className="btn primary"
-              disabled={!mcpName.trim() || busy}
-              onClick={() => void connectCustomMcp()}
-            >
-              添加服务器
-            </button>
-          </>
-        ) : undefined
+        <>
+          <button type="button" className="btn" onClick={ctx.closeModal}>
+            取消
+          </button>
+          <button
+            type="button"
+            className="btn primary"
+            disabled={!mcpName.trim() || busy}
+            onClick={() => void connectCustomMcp()}
+          >
+            添加服务器
+          </button>
+        </>
       }
     >
-      {mode === 'list' ? (
-        <div className="rows">
-          {SUGGESTED_INTEGRATIONS.map((item) => (
-            <div key={item.name} className="r">
-              <div className="tile" style={{ width: 34, height: 34 }}>
-                <Icon name={item.icon} size="sm" />
-              </div>
-              <span className="lbl">{item.name}</span>
-              <span className="muted">{item.desc}</span>
-              <button
-                type="button"
-                className="btn"
-                disabled={busy}
-                onClick={() => void connectPreset(item)}
-              >
-                连接
-              </button>
-            </div>
-          ))}
-          <div className="r">
-            <div className="tile" style={{ width: 34, height: 34 }}>
-              <Icon name="component" size="sm" />
-            </div>
-            <span className="lbl">自定义 MCP Server</span>
-            <span className="muted">填写命令或 SSE/HTTP 地址</span>
-            <button type="button" className="btn primary" onClick={() => setMode('mcp')}>
-              配置
-            </button>
-          </div>
-        </div>
-      ) : (
-        <>
-          <div className="field">
-            <label htmlFor="mcp-name">服务器名称</label>
-            <input
-              id="mcp-name"
-              className="input"
-              autoFocus
-              value={mcpName}
-              onChange={(e) => setMcpName(e.target.value)}
-              placeholder="例如：Linear MCP / 内部监控"
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="mcp-endpoint">启动命令或远程地址</label>
-            <input
-              id="mcp-endpoint"
-              className="input mono"
-              value={mcpEndpoint}
-              onChange={(e) => setMcpEndpoint(e.target.value)}
-              placeholder="npx -y @modelcontextprotocol/server-postgres 或 https://..."
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="mcp-scope">权限标记</label>
-            <input
-              id="mcp-scope"
-              className="input"
-              value={mcpScope}
-              onChange={(e) => setMcpScope(e.target.value)}
-              placeholder="例如：只读 / 工单"
-            />
-          </div>
-        </>
-      )}
+      <p className="muted" style={{ margin: '0 0 14px', fontSize: 13.5, lineHeight: 1.55 }}>
+        接入外部工具服务器（如数据库、文档、设计稿、工单等），让 Coding Agent 在对话和任务中安全调用。
+      </p>
+      <div className="field">
+        <label htmlFor="mcp-name">服务器名称</label>
+        <input
+          id="mcp-name"
+          className="input"
+          autoFocus
+          value={mcpName}
+          onChange={(e) => setMcpName(e.target.value)}
+          placeholder="例如：Postgres 数据库 / Figma 设计稿 / Linear"
+        />
+      </div>
+      <div className="field">
+        <label htmlFor="mcp-endpoint">启动命令或远程地址</label>
+        <input
+          id="mcp-endpoint"
+          className="input mono"
+          value={mcpEndpoint}
+          onChange={(e) => setMcpEndpoint(e.target.value)}
+          placeholder="npx -y @modelcontextprotocol/server-postgres 或 https://..."
+        />
+      </div>
+      <div className="field">
+        <label htmlFor="mcp-scope">权限与用途标记</label>
+        <input
+          id="mcp-scope"
+          className="input"
+          value={mcpScope}
+          onChange={(e) => setMcpScope(e.target.value)}
+          placeholder="例如：只读 / 文档 / 工单"
+        />
+      </div>
     </ModalShell>
   );
 };

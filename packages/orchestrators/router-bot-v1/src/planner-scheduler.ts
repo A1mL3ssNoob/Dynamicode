@@ -8,8 +8,10 @@ import type {
   CliProviderKind,
   DeviceNode,
   DispatchBrief,
+  ModelDefinition,
   PlanStep,
   Project,
+  ReasoningEffort,
   RoutingRule,
   RoutingStrategy,
   WorkspaceSnapshot,
@@ -54,6 +56,7 @@ export interface ModelSelectionResult {
   modelId: string;
   modelName: string;
   cliProvider?: CliProviderKind;
+  effort?: ReasoningEffort;
   strategy: RoutingStrategy;
   isManualOverride: boolean;
   filteredByInstalledClis: boolean;
@@ -267,15 +270,82 @@ export function selectWorkerDevice(
 const NO_AUTHENTICATED_CLI_REASON =
   '尚未登录任何原生 CLI，请先前往「设置 → 账号与原生 CLI」登录';
 
+const ALL_MODELS_HIDDEN_REASON =
+  '当前可用模型已被隐藏，请前往「设置 → Coding Agent」恢复显示';
+
 const NO_BENCHMARKS_REASON = '尚未拉取评测数据，先使用已登录 CLI 的可用模型';
+
+const EFFORT_ORDER: readonly ReasoningEffort[] = [
+  'none',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+];
 
 function isModelCliProvider(provider: string): provider is CliProviderKind {
   return (
     provider === 'claude' ||
     provider === 'codex' ||
-    provider === 'gemini' ||
+    provider === 'antigravity' ||
     provider === 'acp'
   );
+}
+
+/**
+ * Filter out models whose `id` is in `settings.hiddenModels` or whose resolved
+ * `cliProvider` is in `settings.hiddenAgents`.
+ */
+export function filterVisibleModels(
+  models: ModelDefinition[],
+  snapshot: WorkspaceSnapshot,
+): ModelDefinition[] {
+  const hiddenAgents = new Set(snapshot.settings.hiddenAgents ?? []);
+  const hiddenModels = new Set(snapshot.settings.hiddenModels ?? []);
+  if (hiddenAgents.size === 0 && hiddenModels.size === 0) {
+    return models;
+  }
+  return models.filter((m) => {
+    if (hiddenModels.has(m.id)) return false;
+    const provider = resolveProviderForModel(m.id, snapshot.models);
+    if (hiddenAgents.has(provider)) return false;
+    return true;
+  });
+}
+
+/**
+ * Resolve reasoning effort from desired preference (`rule.effort ?? settings.mainEffort ?? 'high'`),
+ * clamping cleanly to `supportedEfforts` if the target model specifies supported levels.
+ */
+export function resolveModelEffort(
+  desired: ReasoningEffort | undefined,
+  supportedEfforts?: ReasoningEffort[],
+): ReasoningEffort {
+  const target: ReasoningEffort = desired ?? 'high';
+  if (!supportedEfforts || supportedEfforts.length === 0) {
+    return target;
+  }
+  if (supportedEfforts.includes(target)) {
+    return target;
+  }
+  const targetIdx = EFFORT_ORDER.indexOf(target);
+  const validWithIdx = supportedEfforts
+    .map((eff) => ({ eff, idx: EFFORT_ORDER.indexOf(eff) }))
+    .filter((x) => x.idx >= 0)
+    .sort((a, b) => a.idx - b.idx);
+
+  if (validWithIdx.length === 0) {
+    return supportedEfforts[0];
+  }
+  // Prefer clamping downward to highest supported <= target; otherwise pick lowest supported > target
+  let below: { eff: ReasoningEffort; idx: number } | undefined;
+  for (const item of validWithIdx) {
+    if (item.idx <= targetIdx) {
+      below = item;
+    }
+  }
+  return below ? below.eff : validWithIdx[0].eff;
 }
 
 /**
@@ -360,22 +430,21 @@ export function selectModelForTask(input: ModelSelectionInput): ModelSelectionRe
     throw new Error(`No routing rule found for "${ruleId}"`);
   }
 
-  const effectiveRule: RoutingRule =
+  const rawRule: RoutingRule =
     manualOverrideModelId && manualOverrideModelId !== 'auto'
       ? { ...baseRule, manualModel: manualOverrideModelId }
       : baseRule;
 
-  const isAuto = !effectiveRule.manualModel || effectiveRule.manualModel === 'auto';
-
   // 1. Honest empty-models guard: never crash or invent phantom models when no CLI is logged in
   if (snapshot.models.length === 0) {
     return {
-      ruleId: effectiveRule.id,
-      ruleName: effectiveRule.name,
+      ruleId: rawRule.id,
+      ruleName: rawRule.name,
       modelId: '',
       modelName: '',
       cliProvider: undefined,
-      strategy: effectiveRule.strategy,
+      effort: undefined,
+      strategy: rawRule.strategy,
       isManualOverride: false,
       filteredByInstalledClis: false,
       installedCliProviders: [],
@@ -385,22 +454,56 @@ export function selectModelForTask(input: ModelSelectionInput): ModelSelectionRe
     };
   }
 
-  // 2. Filter candidate models to authenticated native CLIs on online Workers
-  let candidateModels = snapshot.models;
+  // 2. Visibility filtering (`hiddenAgents` & `hiddenModels`)
+  const visibleModels = filterVisibleModels(snapshot.models, snapshot);
+  if (visibleModels.length === 0) {
+    return {
+      ruleId: rawRule.id,
+      ruleName: rawRule.name,
+      modelId: '',
+      modelName: '',
+      cliProvider: undefined,
+      effort: undefined,
+      strategy: rawRule.strategy,
+      isManualOverride: false,
+      filteredByInstalledClis: false,
+      installedCliProviders: [],
+      ranking: null,
+      reason: ALL_MODELS_HIDDEN_REASON,
+      rationale: ALL_MODELS_HIDDEN_REASON,
+    };
+  }
+
+  // If a manual model override points to a hidden model/agent, skip it and fall back to auto
+  const manualIsHidden =
+    rawRule.manualModel !== 'auto' &&
+    !visibleModels.some((m) => m.id === rawRule.manualModel);
+  const effectiveRule: RoutingRule = manualIsHidden
+    ? { ...rawRule, manualModel: 'auto' }
+    : rawRule;
+
+  const isAuto = !effectiveRule.manualModel || effectiveRule.manualModel === 'auto';
+  const desiredEffort: ReasoningEffort =
+    effectiveRule.effort ?? snapshot.settings.mainEffort ?? 'high';
+
+  // 3. Filter candidate models to authenticated native CLIs on online Workers
+  let candidateModels = visibleModels;
   let filteredByInstalledClis = false;
   let installedCliProviders: CliProviderKind[] = [];
 
   if (isAuto) {
     const authInfo = resolveOnlineAuthenticatedCliProviders(snapshot);
-    installedCliProviders = authInfo.providers;
+    const hiddenAgents = new Set(snapshot.settings.hiddenAgents ?? []);
+    installedCliProviders = authInfo.providers.filter((p) => !hiddenAgents.has(p));
 
-    if (authInfo.hasExplicitAuthInfo && installedCliProviders.length === 0) {
+    if (authInfo.hasExplicitAuthInfo && authInfo.providers.length === 0) {
       return {
         ruleId: effectiveRule.id,
         ruleName: effectiveRule.name,
         modelId: '',
         modelName: '',
         cliProvider: undefined,
+        effort: undefined,
         strategy: effectiveRule.strategy,
         isManualOverride: false,
         filteredByInstalledClis: true,
@@ -413,7 +516,7 @@ export function selectModelForTask(input: ModelSelectionInput): ModelSelectionRe
 
     if (installedCliProviders.length > 0) {
       const allowedSet = new Set<CliProviderKind>(installedCliProviders);
-      const matchingModels = snapshot.models.filter((m) =>
+      const matchingModels = visibleModels.filter((m) =>
         allowedSet.has(resolveProviderForModel(m.id, snapshot.models)),
       );
       if (matchingModels.length > 0) {
@@ -423,11 +526,11 @@ export function selectModelForTask(input: ModelSelectionInput): ModelSelectionRe
     }
   }
 
-  // 3. Honest empty-benchmarks fallback: pick mainModel (if valid) or first authenticated model
+  // 4. Honest empty-benchmarks fallback: pick mainModel (if valid & visible) or first available model
   const hasBenchmarks = Object.keys(snapshot.benchmarks).length > 0;
   if (!hasBenchmarks) {
     const manualModelDef = !isAuto
-      ? snapshot.models.find((m) => m.id === effectiveRule.manualModel)
+      ? visibleModels.find((m) => m.id === effectiveRule.manualModel)
       : undefined;
     const preferredMain = snapshot.settings.mainModel
       ? candidateModels.find((m) => m.id === snapshot.settings.mainModel)
@@ -436,6 +539,7 @@ export function selectModelForTask(input: ModelSelectionInput): ModelSelectionRe
     const modelId = picked?.id ?? effectiveRule.manualModel;
     const modelName = picked?.name ?? modelId;
     const cliProvider = modelId ? resolveProviderForModel(modelId, snapshot.models) : undefined;
+    const effort = resolveModelEffort(desiredEffort, picked?.supportedEfforts);
     const rationale = !isAuto
       ? `${effectiveRule.name}：按指定使用 ${modelName}`
       : NO_BENCHMARKS_REASON;
@@ -446,6 +550,7 @@ export function selectModelForTask(input: ModelSelectionInput): ModelSelectionRe
       modelId,
       modelName,
       cliProvider,
+      effort,
       strategy: effectiveRule.strategy,
       isManualOverride: !isAuto,
       filteredByInstalledClis,
@@ -456,7 +561,7 @@ export function selectModelForTask(input: ModelSelectionInput): ModelSelectionRe
     };
   }
 
-  // 4. Deterministic benchmark ranking over eligible authenticated models
+  // 5. Deterministic benchmark ranking over eligible visible + authenticated models
   const ranking = rankModelsForRule({
     rule: effectiveRule,
     models: candidateModels,
@@ -468,6 +573,7 @@ export function selectModelForTask(input: ModelSelectionInput): ModelSelectionRe
   const modelDef = snapshot.models.find((m) => m.id === modelId);
   const modelName = modelDef?.name ?? modelId;
   const cliProvider = resolveProviderForModel(modelId, snapshot.models);
+  const effort = resolveModelEffort(desiredEffort, modelDef?.supportedEfforts);
 
   const strategyLabel = effectiveRule.strategy === 'strongest' ? '要最强' : '兼顾成本';
   const cliNote =
@@ -484,6 +590,7 @@ export function selectModelForTask(input: ModelSelectionInput): ModelSelectionRe
     modelId,
     modelName,
     cliProvider,
+    effort,
     strategy: effectiveRule.strategy,
     isManualOverride: ranking.isManualOverride,
     filteredByInstalledClis,
@@ -516,11 +623,12 @@ export function rewriteRoutingRuleFromGuide(input: GuideRewriteInput): GuideRewr
     throw new Error(`Routing rule "${ruleId}" does not exist`);
   }
 
-  const hasModels = snapshot.models.length > 0;
+  const visibleModels = filterVisibleModels(snapshot.models, snapshot);
+  const hasModels = visibleModels.length > 0;
   const prevRanking = hasModels
     ? rankModelsForRule({
         rule: currentRule,
-        models: snapshot.models,
+        models: visibleModels,
         benchmarks: snapshot.benchmarks,
         prices: snapshot.modelPrices,
       })
@@ -594,7 +702,7 @@ export function rewriteRoutingRuleFromGuide(input: GuideRewriteInput): GuideRewr
   const nextRanking = hasModels
     ? rankModelsForRule({
         rule: nextRule,
-        models: snapshot.models,
+        models: visibleModels,
         benchmarks: snapshot.benchmarks,
         prices: snapshot.modelPrices,
       })

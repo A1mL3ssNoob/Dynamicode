@@ -1,7 +1,8 @@
 import React, { useEffect, useRef } from 'react';
-import type { SessionViewMode, WorkspaceSnapshot } from '@dynamic/protocol';
+import type { ReasoningEffort, SessionViewMode, WorkspaceSnapshot } from '@dynamic/protocol';
 import { Icon } from '../../components/Icons';
 import {
+  EffortPicker,
   MainHeader,
   SelectButton,
   StatusBadge,
@@ -17,6 +18,7 @@ import {
 } from '../chat/chatHelpers';
 import { JumpScrubber } from './JumpScrubber';
 import {
+  clampEffort,
   getDefaultSessionId,
   getSessionUiState,
   patchSessionUiState,
@@ -162,6 +164,11 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
           : '已结束');
 
   const parentThread = session.thread ? getThreadById(session.thread, snapshot) : undefined;
+  const currentModel = snapshot.models.find((m) => m.id === session.model);
+  const currentEffort = clampEffort(
+    session.effort ?? snapshot.settings.mainEffort ?? 'high',
+    currentModel?.supportedEfforts,
+  );
   const viewMode: SessionViewMode =
     sessionViewOverrides[session.id] ??
     session.viewMode ??
@@ -169,6 +176,17 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
     'auto';
   const viewModeLabel =
     SESS_VIEW_MODES.find(([k]) => k === viewMode)?.[1] ?? SESS_VIEW_MODES[0][1];
+
+  const handleEffortChange = async (effort: ReasoningEffort) => {
+    if (effort === currentEffort) return;
+    await dispatchAction('session.switchModel', {
+      id: session.id,
+      sessionId: session.id,
+      model: session.model,
+      modelId: session.model,
+      effort,
+    });
+  };
 
   const handlePauseToggle = async () => {
     const action = isPaused ? 'session.resume' : 'session.pause';
@@ -240,6 +258,14 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
         }
         right={
           <>
+            {session.model && (
+              <EffortPicker
+                value={currentEffort}
+                supported={currentModel?.supportedEfforts}
+                onChange={(effort) => void handleEffortChange(effort)}
+                compact
+              />
+            )}
             <SelectButton
               label={viewModeLabel}
               data-tip="这个会话显示多少过程"

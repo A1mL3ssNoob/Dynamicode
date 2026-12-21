@@ -13,6 +13,7 @@ import {
   type CliStreamChunk,
   type DeviceNode,
   type EventActor,
+  type ReasoningEffort,
   type SandboxMode,
   type WorkerJob,
   type WorkerJobResult,
@@ -643,6 +644,7 @@ export class WorkerHub {
         (readString(payload, 'provider') as CliProviderKind | undefined) ??
         resolveProviderForModel(model, snapshot.models);
 
+      const effort = readString(payload, 'effort') as ReasoningEffort | undefined;
       const chunks: CliStreamChunk[] = [];
       const result = await this.gatewayRegistry.runTurn(
         {
@@ -650,6 +652,7 @@ export class WorkerHub {
           threadId: job.threadId,
           provider,
           model,
+          ...(effort ? { effort } : {}),
           prompt,
           cwd: this.defaultCwd,
           sandbox: job.sandbox ?? 'workspace-write',
@@ -838,6 +841,7 @@ export class WorkerHub {
             cpu: msg.cpu,
             mem: msg.mem,
             disk: msg.disk,
+            ...(msg.diskVolumes ? { diskVolumes: msg.diskVolumes } : {}),
             ...(msg.latency ? { latency: msg.latency } : {}),
           };
         }
@@ -857,6 +861,7 @@ export class WorkerHub {
               cpu: msg.cpu,
               mem: msg.mem,
               disk: msg.disk,
+              ...(msg.diskVolumes ? { diskVolumes: msg.diskVolumes } : {}),
               ...(msg.latency ? { latency: msg.latency } : {}),
             },
           },

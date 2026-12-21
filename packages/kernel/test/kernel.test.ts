@@ -19,6 +19,7 @@ import {
   applyEvent,
   backupDatabase,
   ensureKernelDirectories,
+  migrateLegacySnapshot,
   rebuildProjection,
   resolveKernelConfig,
 } from '../src/index.js';
@@ -599,7 +600,7 @@ describe('Projection Determinism & Full Domain Coverage', () => {
         type: 'integration.toggled',
         actor: USER_ACTOR,
         entityType: 'integration',
-        entityId: 'sentry',
+        entityId: 'github',
         payload: { on: true },
       });
       await host.commitEvent({
@@ -673,7 +674,7 @@ describe('Projection Determinism & Full Domain Coverage', () => {
         actor: USER_ACTOR,
         entityType: 'release',
         entityId: 'release',
-        payload: { targetVersion: '0.1.0' },
+        payload: { targetVersion: '0.1.1' },
       });
       await host.commitEvent({
         type: 'setting.updated',
@@ -724,7 +725,7 @@ describe('Projection Determinism & Full Domain Coverage', () => {
       expect(liveState.settings.benchmarks.updatedAt).toBe('2026-12-21T10:05:00.000Z');
 
       // Release rolled back & auto-update paused; legacy sandbox field stripped
-      expect(liveState.release.currentVersion).toBe('0.1.0');
+      expect(liveState.release.currentVersion).toBe('0.1.1');
       expect(liveState.settings.release.auto).toBe(false);
       expect(liveState.settings.theme).toBe('dark');
       expect(liveState.settings.notify.urgent).toBe(false);
@@ -979,8 +980,8 @@ describe('Projection Determinism & Full Domain Coverage', () => {
       expect(afterSync.models).toHaveLength(1);
       expect(afterSync.settings.accounts).toEqual({
         claude: true,
-        chatgpt: false,
-        gemini: false,
+        codex: false,
+        antigravity: false,
         github: false,
       });
       expect(afterSync.settings.mainModel).toBe('anthropic/claude-sonnet-4.5');
@@ -1024,12 +1025,12 @@ describe('Projection Determinism & Full Domain Coverage', () => {
     try {
       expect(host.getSnapshot().settings.accounts).toEqual({
         claude: false,
-        chatgpt: false,
-        gemini: false,
+        codex: false,
+        antigravity: false,
         github: false,
       });
 
-      // Register worker reporting cliAccounts where claude is authenticated, codex is installed-but-NOT-logged-in
+      // Register worker reporting cliAccounts where claude + antigravity are authenticated, codex is installed-but-NOT-logged-in
       await host.commitEvent({
         type: 'device.registered',
         actor: SYSTEM_ACTOR,
@@ -1050,9 +1051,9 @@ describe('Projection Determinism & Full Domain Coverage', () => {
             cpu: 10,
             mem: [8, 32],
             disk: [100, 512],
-            capabilities: ['Node 24', 'Claude Code', 'Codex CLI', 'GitHub CLI'],
+            capabilities: ['Node 24', 'Claude Code', 'Codex CLI', 'Antigravity', 'GitHub CLI'],
             tools: ['node', 'git', 'gh'],
-            cliProviders: ['claude', 'codex'],
+            cliProviders: ['claude', 'codex', 'antigravity'],
             cliAccounts: [
               {
                 provider: 'claude',
@@ -1071,6 +1072,14 @@ describe('Projection Determinism & Full Domain Coverage', () => {
                 checkedAt: '2026-12-21T10:00:00.000Z',
               },
               {
+                provider: 'antigravity',
+                cliName: 'agy',
+                installed: true,
+                authenticated: true,
+                accountLabel: 'agy-user',
+                checkedAt: '2026-12-21T10:00:00.000Z',
+              },
+              {
                 provider: 'github',
                 cliName: 'gh',
                 installed: true,
@@ -1085,14 +1094,14 @@ describe('Projection Determinism & Full Domain Coverage', () => {
         },
       });
 
-      // codex is installed but authenticated=false -> chatgpt MUST be false!
+      // codex is installed but authenticated=false -> codex MUST be false!
       expect(host.getSnapshot().settings.accounts).toEqual({
         claude: true,
-        chatgpt: false,
-        gemini: false,
+        codex: false,
+        antigravity: true,
         github: true,
       });
-      expect(host.getSnapshot().cliAccounts).toHaveLength(3);
+      expect(host.getSnapshot().cliAccounts).toHaveLength(4);
 
       // Plain CPU heartbeat preserves explicit user toggle
       await host.commitEvent({
@@ -1111,8 +1120,8 @@ describe('Projection Determinism & Full Domain Coverage', () => {
       });
       expect(host.getSnapshot().settings.accounts).toEqual({
         claude: false,
-        chatgpt: false,
-        gemini: false,
+        codex: false,
+        antigravity: true,
         github: true,
       });
 
@@ -1126,8 +1135,8 @@ describe('Projection Determinism & Full Domain Coverage', () => {
       });
       expect(host.getSnapshot().settings.accounts).toEqual({
         claude: false,
-        chatgpt: false,
-        gemini: false,
+        codex: false,
+        antigravity: false,
         github: false,
       });
       expect(host.getSnapshot().cliAccounts).toEqual([]);
@@ -1135,6 +1144,287 @@ describe('Projection Determinism & Full Domain Coverage', () => {
       expect(host.rebuildFromEventLog()).toEqual(host.getSnapshot());
     } finally {
       host.close();
+    }
+  });
+
+  it('projects Wave 2 fields (effort, hiddenAgents/hiddenModels, diskVolumes, redacted thinking, benchmark.score.set) deterministically', async () => {
+    const host = new KernelHost({ config: { dbPath: ':memory:' } });
+    try {
+      // Settings: mainEffort, hiddenAgents, hiddenModels, sanitized accounts
+      await host.commitEvent({
+        type: 'setting.updated',
+        actor: USER_ACTOR,
+        entityType: 'setting',
+        entityId: 'settings',
+        payload: {
+          mainEffort: 'xhigh',
+          hiddenAgents: ['codex'],
+          hiddenModels: ['anthropic/claude-haiku-4.5'],
+          accounts: {
+            claude: true,
+            codex: false,
+            antigravity: true,
+            github: true,
+            chatgpt: true,
+            gemini: true,
+          },
+        },
+      });
+      expect(host.getSnapshot().settings.accounts).toEqual({
+        claude: true,
+        codex: false,
+        antigravity: true,
+        github: true,
+      });
+
+      // Route effort
+      await host.commitEvent({
+        type: 'route.updated',
+        actor: USER_ACTOR,
+        entityType: 'route',
+        entityId: 'backend',
+        payload: { effort: 'max', manualModel: 'anthropic/claude-opus-4.5' },
+      });
+
+      // Session effort + redacted thinking transcript item
+      await host.commitEvent({
+        type: 'session.created',
+        actor: BOT_ACTOR,
+        entityType: 'session',
+        entityId: 'S-10',
+        payload: {
+          title: '深度推理会话',
+          model: 'anthropic/claude-opus-4.5',
+          device: 'win-desk',
+          cliProvider: 'antigravity',
+          effort: 'high',
+        },
+      });
+      await host.commitEvent({
+        type: 'session.updated',
+        actor: USER_ACTOR,
+        entityType: 'session',
+        entityId: 'S-10',
+        payload: { effort: 'max' },
+      });
+      await host.commitEvent({
+        type: 'transcript.entry.appended',
+        actor: BOT_ACTOR,
+        entityType: 'transcript',
+        entityId: 'S-10',
+        payload: {
+          id: 'tr-think-redacted',
+          k: 'think',
+          secs: 4,
+          text: '',
+          redacted: true,
+        },
+      });
+
+      // Schedule effort
+      await host.commitEvent({
+        type: 'schedule.created',
+        actor: USER_ACTOR,
+        entityType: 'schedule',
+        entityId: 'sch-effort',
+        payload: {
+          name: '夜间深度审查',
+          prompt: '检查性能回退',
+          effort: 'medium',
+        },
+      });
+      await host.commitEvent({
+        type: 'schedule.updated',
+        actor: USER_ACTOR,
+        entityType: 'schedule',
+        entityId: 'sch-effort',
+        payload: { effort: 'xhigh' },
+      });
+
+      // Device diskVolumes on register + status update
+      await host.commitEvent({
+        type: 'device.registered',
+        actor: SYSTEM_ACTOR,
+        entityType: 'device',
+        entityId: 'win-desk',
+        payload: {
+          device: {
+            id: 'win-desk',
+            name: 'win-desk',
+            role: 'Worker',
+            icon: 'monitor',
+            os: 'windows',
+            osVersion: 'Windows 11',
+            arch: 'x64',
+            status: 'online',
+            tailscaleIp: '100.64.0.21',
+            latency: '2 ms',
+            cpu: 20,
+            mem: [12, 32],
+            disk: [850, 3000],
+            diskVolumes: [
+              { mount: 'C:', label: 'System', usedGb: 250, totalGb: 1000 },
+              { mount: 'D:', label: 'Data', usedGb: 600, totalGb: 2000 },
+            ],
+            capabilities: ['Node 24', 'Antigravity'],
+            tools: ['node', 'git'],
+            cliProviders: ['antigravity'],
+            repos: [],
+            uptime: '刚刚',
+          },
+        },
+      });
+      await host.commitEvent({
+        type: 'device.status.updated',
+        actor: SYSTEM_ACTOR,
+        entityType: 'device',
+        entityId: 'win-desk',
+        payload: {
+          disk: [860, 3000],
+          diskVolumes: [
+            { mount: 'C:', label: 'System', usedGb: 260, totalGb: 1000 },
+            { mount: 'D:', label: 'Data', usedGb: 600, totalGb: 2000 },
+          ],
+        },
+      });
+
+      // benchmark.score.set: set manual score, then verify, then clear with null
+      await host.commitEvent({
+        type: 'benchmark.score.set',
+        actor: USER_ACTOR,
+        entityType: 'benchmark',
+        entityId: 'code',
+        payload: {
+          domain: 'code',
+          modelId: 'anthropic/claude-opus-4.5',
+          score: 84.5,
+          fetchedAt: '2026-12-21T17:35:00.000Z',
+        },
+      });
+
+      const snapWithScore = host.getSnapshot();
+      expect(() => WorkspaceSnapshotSchema.parse(snapWithScore)).not.toThrow();
+      expect(snapWithScore.settings.mainEffort).toBe('xhigh');
+      expect(snapWithScore.settings.hiddenAgents).toEqual(['codex']);
+      expect(snapWithScore.settings.hiddenModels).toEqual(['anthropic/claude-haiku-4.5']);
+      // win-desk only reported cliProviders: ['antigravity'] & tools: ['node', 'git']
+      expect(snapWithScore.settings.accounts).toEqual({
+        claude: false,
+        codex: false,
+        antigravity: true,
+        github: false,
+      });
+      expect(snapWithScore.routingRules.backend.effort).toBe('max');
+      expect(snapWithScore.sessions.find((s) => s.id === 'S-10')?.effort).toBe('max');
+      expect(snapWithScore.transcripts['S-10'][0]).toMatchObject({
+        k: 'think',
+        redacted: true,
+      });
+      expect(snapWithScore.schedules.find((s) => s.id === 'sch-effort')?.effort).toBe('xhigh');
+      expect(snapWithScore.devices.find((d) => d.id === 'win-desk')?.diskVolumes).toEqual([
+        { mount: 'C:', label: 'System', usedGb: 260, totalGb: 1000 },
+        { mount: 'D:', label: 'Data', usedGb: 600, totalGb: 2000 },
+      ]);
+      expect(snapWithScore.benchmarks.code).toMatchObject({
+        id: 'code',
+        src: '手动录入',
+        fetchedAt: '2026-12-21T17:35:00.000Z',
+        scores: { 'anthropic/claude-opus-4.5': 84.5 },
+      });
+      expect(snapWithScore.settings.benchmarks.updatedAt).toBe('2026-12-21T17:35:00.000Z');
+
+      // Clear the manual score via score: null
+      await host.commitEvent({
+        type: 'benchmark.score.set',
+        actor: USER_ACTOR,
+        entityType: 'benchmark',
+        entityId: 'code',
+        payload: {
+          domain: 'code',
+          modelId: 'anthropic/claude-opus-4.5',
+          score: null,
+          fetchedAt: '2026-12-21T17:36:00.000Z',
+        },
+      });
+      const snapAfterClear = host.getSnapshot();
+      expect(snapAfterClear.benchmarks.code.scores['anthropic/claude-opus-4.5']).toBeUndefined();
+      expect(snapAfterClear.settings.benchmarks.updatedAt).toBe('2026-12-21T17:36:00.000Z');
+      expect(host.rebuildFromEventLog()).toEqual(snapAfterClear);
+    } finally {
+      host.close();
+    }
+  });
+
+  it('hydrates legacy v0.1.0 SQLite snapshots dropping chatgpt/gemini and applying Wave 2 defaults', () => {
+    const tmpDir = makeTempDir('dynamic-kernel-legacy-');
+    const dbPath = path.join(tmpDir, 'legacy.db');
+
+    // Create a host, capture a valid snapshot, then rewrite it as a legacy v0.1.0 JSON blob directly in SQLite
+    const initialHost = new KernelHost({ config: { dbPath } });
+    const legacyRaw = structuredClone(initialHost.getSnapshot()) as unknown as Record<string, unknown>;
+    initialHost.close();
+
+    const legacySettings = legacyRaw.settings as Record<string, unknown>;
+    delete legacySettings.mainEffort;
+    delete legacySettings.hiddenAgents;
+    delete legacySettings.hiddenModels;
+    legacySettings.sandbox = { enabled: true };
+    legacySettings.accounts = {
+      claude: true,
+      chatgpt: true,
+      gemini: true,
+      github: false,
+    };
+    legacyRaw.mode = 'prototype';
+    legacyRaw.cliAccounts = [
+      {
+        provider: 'gemini',
+        cliName: 'gemini',
+        installed: true,
+        authenticated: true,
+        checkedAt: '2026-12-20T00:00:00.000Z',
+      },
+      {
+        provider: 'claude',
+        cliName: 'claude',
+        installed: true,
+        authenticated: true,
+        checkedAt: '2026-12-20T00:00:00.000Z',
+      },
+    ];
+
+    const migrated = WorkspaceSnapshotSchema.parse(migrateLegacySnapshot(legacyRaw));
+    expect(migrated.mode).toBe('empty');
+    expect(migrated.settings.mainEffort).toBe('high');
+    expect(migrated.settings.hiddenAgents).toEqual([]);
+    expect(migrated.settings.hiddenModels).toEqual([]);
+    expect(migrated.settings.accounts).toEqual({
+      claude: true,
+      codex: false,
+      antigravity: false,
+      github: false,
+    });
+    expect('sandbox' in (migrated.settings as unknown as Record<string, unknown>)).toBe(false);
+    expect(migrated.cliAccounts).toHaveLength(1);
+    expect(migrated.cliAccounts?.[0].provider).toBe('claude');
+
+    // Also verify EventStore.loadSnapshot() transparently migrates legacy JSON written to SQLite
+    const store = new EventStore({ dbPath });
+    try {
+      store.saveSnapshot(0, legacyRaw as unknown as typeof migrated);
+      const loaded = store.loadSnapshot();
+      expect(loaded).not.toBeNull();
+      expect(loaded!.state.settings.accounts).toEqual({
+        claude: true,
+        codex: false,
+        antigravity: false,
+        github: false,
+      });
+      expect(loaded!.state.settings.mainEffort).toBe('high');
+      expect(loaded!.state.settings.hiddenAgents).toEqual([]);
+      expect(loaded!.state.settings.hiddenModels).toEqual([]);
+    } finally {
+      store.close();
     }
   });
 });

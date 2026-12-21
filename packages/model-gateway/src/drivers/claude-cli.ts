@@ -52,10 +52,14 @@ export function parseClaudeStreamEvent(raw: unknown): ParsedClaudeEvent {
     const inner = event.event as Record<string, unknown>;
     if (inner.type === 'content_block_delta' && inner.delta && typeof inner.delta === 'object') {
       const delta = inner.delta as Record<string, unknown>;
-      if (delta.type === 'text_delta' && typeof delta.text === 'string') {
+      if (delta.type === 'text_delta' && typeof delta.text === 'string' && delta.text.length > 0) {
         result.chunks.push({ kind: 'text', text: delta.text, delta: true });
         result.assistantText = delta.text;
-      } else if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string') {
+      } else if (
+        delta.type === 'thinking_delta' &&
+        typeof delta.thinking === 'string' &&
+        delta.thinking.trim().length > 0
+      ) {
         result.chunks.push({ kind: 'thinking', text: delta.thinking });
       }
     }
@@ -70,9 +74,13 @@ export function parseClaudeStreamEvent(raw: unknown): ParsedClaudeEvent {
     for (const block of content) {
       if (!block || typeof block !== 'object') continue;
       const b = block as Record<string, unknown>;
-      if (b.type === 'thinking' && typeof b.thinking === 'string') {
-        result.chunks.push({ kind: 'thinking', text: b.thinking });
-      } else if (b.type === 'text' && typeof b.text === 'string') {
+      if (b.type === 'redacted_thinking') {
+        result.chunks.push({ kind: 'thinking', text: '', redacted: true });
+      } else if (b.type === 'thinking' && typeof b.thinking === 'string') {
+        if (b.thinking.trim().length > 0) {
+          result.chunks.push({ kind: 'thinking', text: b.thinking });
+        }
+      } else if (b.type === 'text' && typeof b.text === 'string' && b.text.length > 0) {
         result.chunks.push({ kind: 'text', text: b.text, delta: false });
         textParts.push(b.text);
       } else if (b.type === 'tool_use') {
@@ -175,6 +183,9 @@ export function buildClaudeCliArgs(req: CliTurnRequest): string[] {
   const mappedModel = mapModelAliasToCliModel('claude', req.model);
   if (mappedModel) {
     args.push('--model', mappedModel);
+  }
+  if (req.effort && req.effort !== 'none') {
+    args.push('--effort', req.effort);
   }
   if (req.resumeSessionId) {
     args.push('--resume', req.resumeSessionId);

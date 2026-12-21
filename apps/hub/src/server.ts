@@ -22,6 +22,8 @@ import {
   fetchLiveModelsForProviders,
   ModelGatewayRegistry,
   type CliDetectionResult,
+  type CodingAgentProvider,
+  type CodingAgentUpdateResult,
   type ModelCliProvider,
 } from '@dynamic/model-gateway';
 import {
@@ -38,7 +40,7 @@ import {
 import { CommandHandler, type LiveCatalogSyncSummary } from './command-handler.js';
 import { WorkerHub, type ConnectedWorkerInfo } from './worker-hub.js';
 
-export const HUB_VERSION = '0.1.0';
+export const HUB_VERSION = '0.1.1';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -101,6 +103,8 @@ export interface HubServerOptions {
   fetchImpl?: typeof fetch;
   /** Disable automatic background live catalog fetch on startup / register (for offline unit tests) */
   disableLiveCatalogFetch?: boolean;
+  /** Optional injectable Coding Agent updater override (for unit tests) */
+  updateAgentCli?: (provider: CodingAgentProvider) => Promise<CodingAgentUpdateResult>;
 }
 
 export interface HubServerInstance {
@@ -130,7 +134,7 @@ const CATALOG_ACTOR: EventActor = {
   name: 'Dynamicode Catalog',
 };
 
-const AI_MODEL_PROVIDERS = new Set<string>(['claude', 'codex', 'gemini']);
+const AI_MODEL_PROVIDERS = new Set<string>(['claude', 'codex', 'antigravity']);
 
 const ALLOWED_CORS_ORIGIN_PATTERNS: RegExp[] = [
   /^https?:\/\/tauri\.localhost$/i,
@@ -461,6 +465,7 @@ export async function createHubServer(
     autoDispatchJobs: options.autoDispatchJobs ?? true,
     fetchImpl: options.fetchImpl,
     syncLiveCatalog,
+    updateAgentCli: options.updateAgentCli,
   });
 
   // Subscribe Kernel EventBus -> Web `/ws` realtime broadcast

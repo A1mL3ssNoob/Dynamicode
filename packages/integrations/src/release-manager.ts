@@ -19,14 +19,17 @@ export interface ReleaseAssetInfo {
   size: number;
   downloadUrl: string;
   digest?: string | null;
+  version?: string;
 }
 
 export interface ReleaseCheckResult {
   online: boolean;
   repo: string;
   updateAvailable: boolean;
+  hasUpdate: boolean;
   currentVersion: string;
   availableVersion: string | null;
+  latestVersion: string | null;
   availableTag?: string;
   availableUrl?: string;
   availableAssetName?: string;
@@ -208,15 +211,84 @@ export function compareSemver(a: string, b: string): number {
   return 0;
 }
 
+const NON_PRERELEASE_ASSET_TOKENS = new Set([
+  'setup',
+  'x64',
+  'x86',
+  'x86_64',
+  'amd64',
+  'arm64',
+  'aarch64',
+  'universal',
+  'win',
+  'win32',
+  'windows',
+  'mac',
+  'macos',
+  'darwin',
+  'linux',
+  'en',
+  'us',
+  'installer',
+  'portable',
+  'appimage',
+  'msi',
+  'dmg',
+  'deb',
+  'exe',
+]);
+
 /**
- * Determine whether a candidate GitHub Release tag is newer than the currently installed
- * version and optional build tag (e.g. `v0.1.0-ci.12` > `v0.1.0-ci.11`).
+ * Extract a semantic version from an installer asset filename such as
+ * `Dynamicode_0.1.1_x64-setup.exe` or `Dynamicode_0.1.1-beta.2_aarch64.dmg`.
+ */
+export function extractSemverFromAssetName(filename: string): string | null {
+  const base = basename(filename.trim()).replace(
+    /\.(exe|msi|dmg|appimage|deb|rpm|tar\.gz|zip)$/i,
+    '',
+  );
+  const match = /(?:^|[_\-\s])v?(\d+\.\d+\.\d+)(.*)$/i.exec(base);
+  if (!match) return null;
+
+  const core = match[1];
+  const tail = match[2] ?? '';
+  if (!tail.startsWith('-')) {
+    return core;
+  }
+
+  // Keep prerelease segments before any architecture/platform/installer suffix.
+  const preTokens: string[] = [];
+  const rawSegments = tail.slice(1).split('_')[0].split('-');
+  for (const seg of rawSegments) {
+    if (!seg) break;
+    const lower = seg.toLowerCase();
+    if (NON_PRERELEASE_ASSET_TOKENS.has(lower)) break;
+    if (!/^[0-9A-Za-z.]+$/.test(seg)) break;
+    preTokens.push(seg);
+  }
+
+  return preTokens.length > 0 ? `${core}-${preTokens.join('-')}` : core;
+}
+
+/**
+ * Determine whether a candidate GitHub Release tag (and optional matched installer asset version)
+ * is newer than the currently installed version and optional build tag
+ * (e.g. `v0.1.0-ci.12` > `v0.1.0-ci.11`, or prerelease `pr-3` carrying `0.1.1` > `0.1.0`).
  */
 export function isReleaseNewer(
   candidateTag: string,
   currentVersion: string,
   currentBuildTag?: string,
+  candidateAssetVersion?: string,
 ): boolean {
+  if (
+    candidateAssetVersion &&
+    isSemverLike(candidateAssetVersion) &&
+    compareSemver(candidateAssetVersion, currentVersion) > 0
+  ) {
+    return true;
+  }
+
   const trimmedTag = candidateTag.trim();
   const normalizedCandidate = trimmedTag.replace(/^v/i, '');
   const trimmedBuild = currentBuildTag?.trim();
@@ -234,10 +306,16 @@ export function isReleaseNewer(
     if (isSemverLike(trimmedTag)) {
       return compareSemver(normalizedCandidate, currentVersion) >= 0;
     }
+    if (candidateAssetVersion && isSemverLike(candidateAssetVersion)) {
+      return compareSemver(candidateAssetVersion, currentVersion) > 0;
+    }
     return true;
   }
 
-  return compareSemver(normalizedCandidate, currentVersion) > 0;
+  if (isSemverLike(trimmedTag)) {
+    return compareSemver(normalizedCandidate, currentVersion) > 0;
+  }
+  return false;
 }
 
 /**
@@ -336,14 +414,27 @@ export function selectPlatformReleaseAsset(
       .map((asset) => ({
         asset,
         score: matchesArchTokens(asset.name.toLowerCase(), arch),
+        version: extractSemverFromAssetName(asset.name),
       }))
-      .sort((a, b) => b.score - a.score);
-    const chosen = scored[0].asset;
+      .sort((a, b) => {
+        if (b.score !== a.score) return b.score - a.score;
+        if (a.version && b.version) {
+          const verCmp = compareSemver(b.version, a.version);
+          if (verCmp !== 0) return verCmp;
+        } else if (b.version && !a.version) {
+          return 1;
+        } else if (a.version && !b.version) {
+          return -1;
+        }
+        return b.asset.name.localeCompare(a.asset.name);
+      });
+    const chosen = scored[0];
     return {
-      name: chosen.name,
-      size: chosen.size ?? 0,
-      downloadUrl: chosen.browser_download_url,
-      digest: chosen.digest,
+      name: chosen.asset.name,
+      size: chosen.asset.size ?? 0,
+      downloadUrl: chosen.asset.browser_download_url,
+      digest: chosen.asset.digest,
+      ...(chosen.version ? { version: chosen.version } : {}),
     };
   };
 
@@ -505,8 +596,22 @@ function parseReleasePrs(body: string | null | undefined): number[] {
   return Array.from(prs);
 }
 
-function toReleaseEntry(rel: GitHubReleaseRaw): ReleaseEntry {
-  const ver = rel.tag_name.replace(/^v/i, '');
+function resolveReleaseEffectiveVersion(
+  rel: GitHubReleaseRaw,
+  matchedAsset?: ReleaseAssetInfo,
+): string {
+  const tagVer = isSemverLike(rel.tag_name) ? rel.tag_name.replace(/^v/i, '') : null;
+  const assetVer = matchedAsset?.version ?? null;
+  if (tagVer && assetVer) {
+    return compareSemver(assetVer, tagVer) > 0 ? assetVer : tagVer;
+  }
+  if (assetVer) return assetVer;
+  if (tagVer) return tagVer;
+  return rel.tag_name.replace(/^v/i, '');
+}
+
+function toReleaseEntry(rel: GitHubReleaseRaw, matchedAsset?: ReleaseAssetInfo): ReleaseEntry {
+  const ver = resolveReleaseEffectiveVersion(rel, matchedAsset);
   const notes = parseReleaseNotes(rel.body);
   return {
     ver,
@@ -516,15 +621,18 @@ function toReleaseEntry(rel: GitHubReleaseRaw): ReleaseEntry {
   };
 }
 
-function compareGitHubReleasesDesc(a: GitHubReleaseRaw, b: GitHubReleaseRaw): number {
-  const aSem = isSemverLike(a.tag_name);
-  const bSem = isSemverLike(b.tag_name);
+function compareResolvedReleasesDesc(
+  a: { rel: GitHubReleaseRaw; effectiveVer: string },
+  b: { rel: GitHubReleaseRaw; effectiveVer: string },
+): number {
+  const aSem = isSemverLike(a.effectiveVer);
+  const bSem = isSemverLike(b.effectiveVer);
   if (aSem && bSem) {
-    const cmp = compareSemver(b.tag_name, a.tag_name);
+    const cmp = compareSemver(b.effectiveVer, a.effectiveVer);
     if (cmp !== 0) return cmp;
   }
-  const ta = a.published_at ? Date.parse(a.published_at) : 0;
-  const tb = b.published_at ? Date.parse(b.published_at) : 0;
+  const ta = a.rel.published_at ? Date.parse(a.rel.published_at) : 0;
+  const tb = b.rel.published_at ? Date.parse(b.rel.published_at) : 0;
   return tb - ta;
 }
 
@@ -679,8 +787,10 @@ export class ReleaseManager {
         online: false,
         repo,
         updateAvailable: false,
+        hasUpdate: false,
         currentVersion: this.state.currentVersion,
         availableVersion: this.state.availableVersion,
+        latestVersion: this.state.availableVersion,
         notes: [],
         releases: structuredClone(this.state.releases),
         lastCheckedAt: nowIso,
@@ -719,8 +829,10 @@ export class ReleaseManager {
           online: false,
           repo,
           updateAvailable: false,
+          hasUpdate: false,
           currentVersion: this.state.currentVersion,
           availableVersion: this.state.availableVersion,
+          latestVersion: this.state.availableVersion,
           notes: [],
           releases: structuredClone(this.state.releases),
           lastCheckedAt: nowIso,
@@ -754,24 +866,39 @@ export class ReleaseManager {
           online: true,
           repo,
           updateAvailable: false,
+          hasUpdate: false,
           currentVersion: this.state.currentVersion,
           availableVersion: null,
+          latestVersion: null,
           notes: [],
           releases: [],
           lastCheckedAt: nowIso,
         };
       }
 
-      eligible.sort(compareGitHubReleasesDesc);
-      const releases = eligible.map(toReleaseEntry);
+      const resolvedCandidates = eligible
+        .map((rel) => {
+          const matchedAsset = selectPlatformReleaseAsset(rel.assets ?? [], platform, arch);
+          const effectiveVer = resolveReleaseEffectiveVersion(rel, matchedAsset);
+          return { rel, matchedAsset, effectiveVer };
+        })
+        .sort(compareResolvedReleasesDesc);
+
+      const releases = resolvedCandidates.map((c) => toReleaseEntry(c.rel, c.matchedAsset));
       this.state.releases = releases;
 
-      const latest = eligible[0];
+      const top = resolvedCandidates[0];
+      const latest = top.rel;
       const latestEntry = releases[0];
-      const latestVer = latestEntry.ver;
-      const isNewer = isReleaseNewer(latest.tag_name, this.state.currentVersion, buildTag);
+      const latestVer = top.effectiveVer;
+      const matchedAsset = top.matchedAsset;
+      const isNewer = isReleaseNewer(
+        latest.tag_name,
+        this.state.currentVersion,
+        buildTag,
+        matchedAsset?.version,
+      );
 
-      const matchedAsset = selectPlatformReleaseAsset(latest.assets ?? [], platform, arch);
       const expectedSha256 = await this.fetchExpectedSha256(
         latest.assets ?? [],
         matchedAsset,
@@ -780,8 +907,9 @@ export class ReleaseManager {
       );
 
       if (isNewer) {
-        const sameTagAlreadyDownloaded =
+        const sameTargetAlreadyDownloaded =
           this.state.availableTag === latest.tag_name &&
+          this.state.availableAssetName === matchedAsset?.name &&
           Boolean(this.state.downloadedPath);
 
         this.state.availableVersion = latestVer;
@@ -792,7 +920,7 @@ export class ReleaseManager {
         this.state.availableAssetSize = matchedAsset?.size;
         this.state.availableDownloadUrl = matchedAsset?.downloadUrl;
         this.state.availableSha256 = expectedSha256;
-        if (!sameTagAlreadyDownloaded) {
+        if (!sameTargetAlreadyDownloaded) {
           this.state.downloadedPath = undefined;
           this.state.downloadProgress = undefined;
           this.state.phase = null;
@@ -817,8 +945,10 @@ export class ReleaseManager {
         online: true,
         repo,
         updateAvailable: isNewer,
+        hasUpdate: isNewer,
         currentVersion: this.state.currentVersion,
         availableVersion: isNewer ? latestVer : null,
+        latestVersion: latestVer,
         ...(isNewer ? { availableTag: latest.tag_name } : {}),
         ...(isNewer ? { availableUrl: this.state.availableUrl } : {}),
         ...(isNewer && matchedAsset
@@ -843,8 +973,10 @@ export class ReleaseManager {
         online: false,
         repo,
         updateAvailable: false,
+        hasUpdate: false,
         currentVersion: this.state.currentVersion,
         availableVersion: this.state.availableVersion,
+        latestVersion: this.state.availableVersion,
         notes: [],
         releases: structuredClone(this.state.releases),
         lastCheckedAt: nowIso,
@@ -1137,4 +1269,66 @@ export class ReleaseManager {
       settings: nextSettings,
     };
   }
+}
+
+export interface CheckForAppUpdateOptions {
+  currentVersion: string;
+  channel?: AppSettings['release']['channel'];
+  repo?: string;
+  token?: string;
+  currentBuildTag?: string;
+  platform?: NodeJS.Platform;
+  arch?: string;
+  fetchImpl?: FetchLike;
+  requestTimeoutMs?: number;
+}
+
+/**
+ * Convenience one-shot helper to check GitHub Releases for an application update.
+ */
+export async function checkForAppUpdate(
+  options: CheckForAppUpdateOptions,
+): Promise<ReleaseCheckResult> {
+  const manager = new ReleaseManager({
+    initialState: {
+      currentVersion: options.currentVersion,
+      availableVersion: null,
+      phase: null,
+      keptVersions: [],
+      releases: [],
+      repo: options.repo ?? DEFAULT_RELEASE_REPO,
+      devBuild: {
+        ver: `${options.currentVersion}-dev`,
+        branch: 'main',
+        device: 'local',
+        port: 5174,
+        dataDir: '~/.dynamic-dev',
+        status: 'offline',
+      },
+    },
+    repo: options.repo,
+    currentBuildTag: options.currentBuildTag,
+    platform: options.platform,
+    arch: options.arch,
+    fetchImpl: options.fetchImpl,
+    requestTimeoutMs: options.requestTimeoutMs,
+  });
+
+  const minimalSettings = {
+    release: {
+      auto: true,
+      idle: true,
+      channel: options.channel ?? 'beta',
+      autoRelease: true,
+      ask: false,
+    },
+  } as AppSettings;
+
+  return manager.checkForUpdates(minimalSettings, {
+    repo: options.repo,
+    token: options.token,
+    currentBuildTag: options.currentBuildTag,
+    platform: options.platform,
+    arch: options.arch,
+  });
 }

@@ -10,6 +10,9 @@ import type { RankModelData, RankModelEntry } from '../../types/view-context';
 export const BENCH_SHORT: Record<string, string> = {
   swe: 'SWE-bench',
   'swe-lite': 'SWE-bench Lite',
+  'swe-bash': 'SWE Bash',
+  'swe-multilingual': 'SWE Multi',
+  'swe-multimodal': 'SWE Vision',
   tb: 'Terminal-Bench',
   lcb: 'LiveCodeBench',
   webdev: 'WebDev Arena',
@@ -22,6 +25,23 @@ export const BENCH_SHORT: Record<string, string> = {
   browse: 'BrowseComp',
   mrcr: 'MRCR',
   simpleqa: 'SimpleQA',
+  'livebench-reasoning': 'LiveBench 推理',
+  'livebench-math': 'LiveBench 数学',
+  'livebench-language': 'LiveBench 语言',
+  'livebench-agent': 'LiveBench 工具',
+  'livebench-data': 'LiveBench 数据',
+  'livebench-design': 'LiveBench 设计',
+  'livebench-research': 'LiveBench 调研',
+  'mainbot-code': '主 Bot 编程',
+  'mainbot-front': '主 Bot 前端',
+  'mainbot-vision': '主 Bot 视觉',
+  'mainbot-reason': '主 Bot 推理',
+  'mainbot-math': '主 Bot 数学',
+  'mainbot-agent': '主 Bot 工具',
+  'mainbot-long': '主 Bot 长文',
+  'mainbot-text': '主 Bot 文本',
+  'mainbot-fact': '主 Bot 事实',
+  'mainbot-data': '主 Bot 数据',
 };
 
 export interface ExtendedRankEntry extends RankModelEntry {

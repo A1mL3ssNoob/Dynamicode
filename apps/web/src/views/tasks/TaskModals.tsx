@@ -1,6 +1,12 @@
 import React, { useRef, useState } from 'react';
-import type { IssuePriority, IssueStatus, ScheduleFreq } from '@dynamic/protocol';
-import { ModalShell, PopoverMenuItem, SelectButton } from '../../components/Primitives';
+import type { IssuePriority, IssueStatus, ReasoningEffort, ScheduleFreq } from '@dynamic/protocol';
+import {
+  EffortPicker,
+  ModalShell,
+  PopoverMenuItem,
+  SelectButton,
+  VendorModelPicker,
+} from '../../components/Primitives';
 import type { AppContextValue, ModalState } from '../../types/view-context';
 import {
   deriveScheduleName,
@@ -167,7 +173,18 @@ export const NewScheduleModal: React.FC<{
   modal: ModalState;
   ctx: AppContextValue;
 }> = ({ modal, ctx }) => {
-  const { snapshot, route, closeModal, openMenu, dispatchAction, navigate, showToast } = ctx;
+  const {
+    snapshot,
+    route,
+    closeModal,
+    openMenu,
+    dispatchAction,
+    navigate,
+    showToast,
+    vendors,
+    models,
+    getModelName,
+  } = ctx;
   const initialText = typeof modal.data?.text === 'string' ? modal.data.text : '';
   const initialParsed = parseScheduleText(initialText);
 
@@ -176,8 +193,12 @@ export const NewScheduleModal: React.FC<{
   const [every, setEvery] = useState<string>(initialParsed.every || '1h');
   const [day, setDay] = useState<string>(initialParsed.day || '一');
   const [time, setTime] = useState<string>(initialParsed.time || '09:00');
+  const [model, setModel] = useState<string>('auto');
+  const [effort, setEffort] = useState<ReasoningEffort>('medium');
   const [touched, setTouched] = useState(false);
   const textRef = useRef<HTMLTextAreaElement>(null);
+
+  const selectedModelDef = model !== 'auto' ? models.find((m) => m.id === model) : undefined;
 
   const handleTextChange = (next: string) => {
     setText(next);
@@ -266,6 +287,36 @@ export const NewScheduleModal: React.FC<{
     ));
   };
 
+  const openModelMenu = (el: HTMLElement) => {
+    openMenu('scNewModel', el, undefined, (close) => (
+      <>
+        <PopoverMenuItem
+          label="自动（跟随路由规则）"
+          checked={model === 'auto'}
+          onClick={() => {
+            close();
+            setModel('auto');
+          }}
+        />
+        <div className="menu-sep" />
+        <VendorModelPicker
+          value={model === 'auto' ? '' : model}
+          vendors={vendors}
+          models={models}
+          onSelect={(modelId) => {
+            close();
+            setModel(modelId);
+            const nextDef = models.find((m) => m.id === modelId);
+            const supported = nextDef?.supportedEfforts;
+            if (supported && supported.length > 0 && !supported.includes(effort)) {
+              setEffort(supported.includes('medium') ? 'medium' : supported[supported.length - 1]);
+            }
+          }}
+        />
+      </>
+    ));
+  };
+
   const handleCreate = async () => {
     const trimmed = text.trim();
     if (!trimmed) {
@@ -288,7 +339,8 @@ export const NewScheduleModal: React.FC<{
       day: freq === 'weekly' ? day : undefined,
       time: freq === 'every' ? '' : time || '09:00',
       channel,
-      model: 'auto',
+      model,
+      effort,
       device: defaultDevice,
       notify: parsed.notify,
       until: parsed.until,
@@ -370,6 +422,22 @@ export const NewScheduleModal: React.FC<{
           {parsedHints.until === 'goal' && (
             <span className="tag blue">做到了就停</span>
           )}
+        </div>
+      </div>
+      <div className="field">
+        <label>模型与思考深度</label>
+        <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+          <SelectButton
+            boxed
+            label={model === 'auto' ? '自动' : getModelName(model)}
+            onClick={(e) => openModelMenu(e.currentTarget)}
+          />
+          <EffortPicker
+            compact
+            value={effort}
+            supported={selectedModelDef?.supportedEfforts}
+            onChange={setEffort}
+          />
         </div>
       </div>
     </ModalShell>

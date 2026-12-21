@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import type { IssuePriority, IssueStatus, TriageItem, WorkspaceSnapshot } from '@dynamic/protocol';
 import { Icon } from '../../components/Icons';
+import { MarkdownText } from '../../components/MarkdownText';
 import { MainHeader, PopoverMenuItem } from '../../components/Primitives';
 import { useApp } from '../../store/AppContext';
 import {
@@ -305,7 +306,7 @@ export const InboxView: React.FC<InboxViewProps> = ({ snapshot }) => {
                       </button>
                       <LabelChips labels={d.labels} labelDefs={labelDefs} />
                     </div>
-                    <div className="tri-desc">{d.desc}</div>
+                    <MarkdownText text={d.desc} className="tri-desc" />
                     {d.subs && d.subs.length > 0 && (
                       <div className="tri-subs">
                         {d.subs.map((s, idx) => (

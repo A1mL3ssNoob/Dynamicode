@@ -307,6 +307,13 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Updating existing GitHub Release: $TAG"
             gh release edit "$TAG" --title "$TITLE" --notes-file release-notes.md
+            while IFS= read -r old; do
+              [ -z "$old" ] && continue
+              if [ ! -f "dist-release-flat/$old" ]; then
+                echo "Deleting stale release asset: $old"
+                gh release delete-asset "$TAG" "$old" -y
+              fi
+            done < <(gh release view "$TAG" --json assets --jq '.assets[].name')
             gh release upload "$TAG" dist-release-flat/* --clobber
           else
             echo "Creating GitHub Release: $TAG ($RELEASE_FLAG)"

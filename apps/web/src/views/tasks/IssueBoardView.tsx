@@ -224,7 +224,10 @@ export const IssueBoardView: React.FC<IssueBoardViewProps> = ({
   };
 
   const handleRunIssue = async (issue: Issue) => {
-    const model = issue.who && issue.who !== 'me' ? issue.who : 'sonnet';
+    const defaultModel = models.some((m) => m.id === 'sonnet')
+      ? 'sonnet'
+      : (models[0]?.id ?? 'sonnet');
+    const model = issue.who && issue.who !== 'me' ? issue.who : defaultModel;
     const res = await dispatchAction<{ threadId?: string }>('issue.run', {
       id: issue.id,
       model,

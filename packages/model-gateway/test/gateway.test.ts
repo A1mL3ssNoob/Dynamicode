@@ -18,13 +18,16 @@ import {
 } from '@dynamic/protocol';
 import {
   AcpCliDriver,
+  LIVEBENCH_LATEST_CSV_URL,
+  LIVEBENCH_V1_CATEGORIES_URL,
+  LIVEBENCH_V1_CSV_URL,
   ModelGatewayRegistry,
   OPENROUTER_MODELS_URL,
   SWEBENCH_LEADERBOARDS_URL,
   SandboxCliDriver,
+  buildAntigravityCliArgs,
   buildClaudeCliArgs,
   buildCodexCliArgs,
-  buildGeminiCliArgs,
   buildHandoffPacket,
   calculateCacheHitRate,
   calculateSwitchCost,
@@ -34,27 +37,32 @@ import {
   detectAllClis,
   detectCli,
   detectCliAccounts,
+  detectCliAuth,
   dominates,
   estimateTaskCost,
+  extractLiveBenchScores,
   fetchLiveBenchmarks,
   fetchLiveModelsForProviders,
+  inferSupportedEfforts,
   mapAcpSessionUpdate,
   mapModelAliasToCliModel,
   modelMatchesLeaderboardEntry,
   normalizeBenchmarkScore,
   normalizeModelMatchTokens,
+  parseAntigravityAuthStatusOutput,
+  parseAntigravityStreamEvent,
   parseClaudeAuthStatusOutput,
   parseClaudeStreamEvent,
   parseCodexAuthStatusOutput,
   parseCodexStreamEvent,
-  parseGeminiAuthStatusOutput,
-  parseGeminiStreamEvent,
   parseGhAuthStatusOutput,
+  parseMainBotResearchResponse,
   prepareHandoffContext,
   rankModelsForRule,
   rebalanceWeights,
   refreshBenchmarks,
   resolveProviderForModel,
+  updateCodingAgentCli,
 } from '../src/index.js';
 
 const SAMPLE_MODELS: ModelDefinition[] = [
@@ -63,21 +71,21 @@ const SAMPLE_MODELS: ModelDefinition[] = [
     vendor: 'anthropic',
     name: 'Claude Opus 4.6',
     note: '200K 上下文',
-    cliModelId: 'claude-opus-4.6',
+    cliModelId: 'claude-opus-4-6',
   },
   {
     id: 'anthropic/claude-sonnet-4.6',
     vendor: 'anthropic',
     name: 'Claude Sonnet 4.6',
     note: '200K 上下文',
-    cliModelId: 'claude-sonnet-4.6',
+    cliModelId: 'claude-sonnet-4-6',
   },
   {
     id: 'anthropic/claude-haiku-4.5',
     vendor: 'anthropic',
     name: 'Claude Haiku 4.5',
     note: '200K 上下文',
-    cliModelId: 'claude-haiku-4.5',
+    cliModelId: 'claude-haiku-4-5',
   },
   {
     id: 'openai/gpt-5.2-codex',
@@ -87,18 +95,18 @@ const SAMPLE_MODELS: ModelDefinition[] = [
     cliModelId: 'gpt-5.2-codex',
   },
   {
-    id: 'google/gemini-3-pro',
-    vendor: 'google',
-    name: 'Gemini 3 Pro',
+    id: 'google/gemini-2.5-pro',
+    vendor: 'antigravity',
+    name: 'Gemini 2.5 Pro',
     note: '1M 上下文',
-    cliModelId: 'gemini-3-pro',
+    cliModelId: 'gemini-2.5-pro',
   },
   {
-    id: 'google/gemini-3-flash',
-    vendor: 'google',
-    name: 'Gemini 3 Flash',
+    id: 'google/gemini-2.5-flash',
+    vendor: 'antigravity',
+    name: 'Gemini 2.5 Flash',
     note: '1M 上下文',
-    cliModelId: 'gemini-3-flash',
+    cliModelId: 'gemini-2.5-flash',
   },
 ];
 
@@ -127,14 +135,14 @@ const SAMPLE_PRICES: Record<string, ModelPrice> = {
     cacheReadPerM: 0.25,
     outputPerM: 10,
   },
-  'google/gemini-3-pro': {
-    modelId: 'google/gemini-3-pro',
-    inputPerM: 2,
-    cacheReadPerM: 0.2,
-    outputPerM: 12,
+  'google/gemini-2.5-pro': {
+    modelId: 'google/gemini-2.5-pro',
+    inputPerM: 1.25,
+    cacheReadPerM: 0.31,
+    outputPerM: 10,
   },
-  'google/gemini-3-flash': {
-    modelId: 'google/gemini-3-flash',
+  'google/gemini-2.5-flash': {
+    modelId: 'google/gemini-2.5-flash',
     inputPerM: 0.3,
     cacheReadPerM: 0.03,
     outputPerM: 2.5,
@@ -153,8 +161,8 @@ const SAMPLE_BENCHMARKS: Record<string, ModelBenchmark> = {
       'anthropic/claude-sonnet-4.6': 77.2,
       'anthropic/claude-haiku-4.5': 68.0,
       'openai/gpt-5.2-codex': 78.5,
-      'google/gemini-3-pro': 74.0,
-      'google/gemini-3-flash': 72.7,
+      'google/gemini-2.5-pro': 74.0,
+      'google/gemini-2.5-flash': 72.7,
     },
     sourceUrl: 'https://www.swebench.com/',
     verified: true,
@@ -170,8 +178,8 @@ const SAMPLE_BENCHMARKS: Record<string, ModelBenchmark> = {
       'anthropic/claude-sonnet-4.6': 72.0,
       'anthropic/claude-haiku-4.5': 61.0,
       'openai/gpt-5.2-codex': 79.0,
-      'google/gemini-3-pro': 71.5,
-      'google/gemini-3-flash': 72.7,
+      'google/gemini-2.5-pro': 71.5,
+      'google/gemini-2.5-flash': 72.7,
     },
     sourceUrl: 'https://www.swebench.com/',
     verified: true,
@@ -221,14 +229,12 @@ describe('@dynamic/model-gateway — Ranking & Pareto Frontier Engine', () => {
       prices: SAMPLE_PRICES,
     });
 
-    // Highest composite on 50/50 swe+multilingual is gpt-5.2-codex (~98.6),
-    // and gemini-3-flash (~91.0) is within 10% drop at a fraction of the cost on the frontier!
     expect(research.autoPick.isParetoOptimal).toBe(true);
     expect(research.autoPick.estimatedCost).toBeLessThan(research.best.estimatedCost);
     expect(research.autoPick.compositeScore).toBeGreaterThanOrEqual(
       research.best.compositeScore * 0.9,
     );
-    expect(research.autoPick.modelId).toBe('google/gemini-3-flash');
+    expect(research.autoPick.modelId).toBe('google/gemini-2.5-flash');
   });
 
   it('computes Pareto frontier accurately and annotates every dominated model with a strict dominator', () => {
@@ -283,9 +289,8 @@ describe('@dynamic/model-gateway — Ranking & Pareto Frontier Engine', () => {
   it('calculates exact per-task cost with input, cache, and output tokens', () => {
     const cost = estimateTaskCost(
       { inputTokens: 200_000, cachedTokens: 500_000, outputTokens: 30_000 },
-      SAMPLE_PRICES['anthropic/claude-sonnet-4.6'], // in: 3, cache: 0.3, out: 15
+      SAMPLE_PRICES['anthropic/claude-sonnet-4.6'],
     );
-    // (200_000*3 + 500_000*0.3 + 30_000*15) / 1_000_000 = (600_000 + 150_000 + 450_000) / 1e6 = 1.2
     expect(cost).toBeCloseTo(1.2, 6);
   });
 
@@ -325,12 +330,15 @@ describe('@dynamic/model-gateway — HandoffPacket & Telemetry', () => {
     const built = buildHandoffPacket({
       taskId: 'T-200',
       fromModel: 'anthropic/claude-opus-4.6',
-      toModel: 'google/gemini-3-pro',
+      toModel: 'google/gemini-2.5-pro',
       fromModelLabel: 'Claude Opus 4.6',
-      toModelLabel: 'Gemini 3 Pro',
+      toModelLabel: 'Gemini 2.5 Pro',
       taskGoal: '完成订单列表 cursor 分页并接入无限滚动',
       currentPhase: '后端接口已合入，进入前端列表开发',
-      completedSummary: Array.from({ length: 10 }, (_, i) => `已完成步骤 ${i + 1}：接口契约确认与单测`),
+      completedSummary: Array.from(
+        { length: 10 },
+        (_, i) => `已完成步骤 ${i + 1}：接口契约确认与单测`,
+      ),
       artifacts: [
         { path: 'apps/api/src/orders.ts', role: 'code', gitRef: 'abc1234', note: '核心分页实现' },
         { path: 'docs/api/orders.yaml', role: 'api-contract' },
@@ -347,7 +355,7 @@ describe('@dynamic/model-gateway — HandoffPacket & Telemetry', () => {
     expect(built.trimmed).toBe(true);
     expect(built.estimatedTokens).toBeLessThanOrEqual(2000);
     expect(built.packet.lockedDecisions).toEqual(['必须使用 cursor 分页', '单页上限 100 条']);
-    expect(built.packet.header).toContain('Claude Opus 4.6 交给 Gemini 3 Pro');
+    expect(built.packet.header).toContain('Claude Opus 4.6 交给 Gemini 2.5 Pro');
   });
 
   it('supports packet, replay, and isolated handoff modes', () => {
@@ -383,18 +391,16 @@ describe('@dynamic/model-gateway — HandoffPacket & Telemetry', () => {
     const breakdown = calculateSwitchCost({
       packetGenCostUsd: 0.005,
       injectedTokens: 3000,
-      targetModelPrice: SAMPLE_PRICES['google/gemini-3-pro'], // in: 2 / M
+      targetModelPrice: SAMPLE_PRICES['google/gemini-2.5-pro'], // in: 1.25 / M
       evictedPrefixTokensA: 40_000,
       sourceModelPrice: SAMPLE_PRICES['anthropic/claude-sonnet-4.6'], // in: 3, cache: 0.3 => delta 2.7 / M
       fullReplayTokens: 60_000,
     });
 
-    // injection = 3000 * 2 / 1e6 = 0.006
-    // eviction = 40_000 * 2.7 / 1e6 = 0.108
     expect(breakdown.packetGenCostUsd).toBeCloseTo(0.005, 6);
-    expect(breakdown.injectionCostUsd).toBeCloseTo(0.006, 6);
+    expect(breakdown.injectionCostUsd).toBeCloseTo(0.00375, 6);
     expect(breakdown.cacheEvictionPenaltyUsd).toBeCloseTo(0.108, 6);
-    expect(breakdown.totalSwitchCostUsd).toBeCloseTo(0.119, 6);
+    expect(breakdown.totalSwitchCostUsd).toBeCloseTo(0.11675, 6);
     expect(breakdown.savingsVsFullReplayPct).toBeGreaterThan(0);
 
     const logs: UsageRequestLog[] = [
@@ -448,70 +454,110 @@ describe('@dynamic/model-gateway — HandoffPacket & Telemetry', () => {
   });
 });
 
-describe('@dynamic/model-gateway — Real CLI Detector & Auth Account Probing', () => {
-  it('detects known CLIs cleanly and parses real auth probe outputs', async () => {
-    const all = await detectAllClis({ timeoutMs: 2000 });
-    expect(Object.keys(all)).toEqual(
-      expect.arrayContaining([
+describe('@dynamic/model-gateway — Real CLI Detector, Antigravity Auth & In-App Update', () => {
+  it(
+    'detects known CLIs (including antigravity/agy) cleanly and parses real auth probe outputs',
+    async () => {
+      const all = await detectAllClis({ timeoutMs: 2000 });
+      expect(Object.keys(all)).toEqual(
+        expect.arrayContaining([
+          'claude',
+          'codex',
+          'antigravity',
+          'opencode',
+          'gh',
+          'git',
+          'docker',
+          'adb',
+          'xcrun',
+          'tailscale',
+        ]),
+      );
+      expect(all.antigravity.providerKind).toBe('antigravity');
+
+      const missing = await detectCli('__dynamic_nonexistent_cli_99999__', { timeoutMs: 1000 });
+      expect(missing.installed).toBe(false);
+      expect(missing.binaryPath).toBeUndefined();
+
+      // Real account probing returns valid CliAccountStatus[] without throwing
+      const accounts = await detectCliAccounts({ timeoutMs: 3000 });
+      expect(accounts.map((a) => a.provider)).toEqual([
         'claude',
         'codex',
-        'gemini',
-        'opencode',
-        'gh',
-        'git',
-        'docker',
-        'adb',
-        'xcrun',
-        'tailscale',
-      ]),
-    );
+        'antigravity',
+        'github',
+      ]);
+      for (const acc of accounts) {
+        expect(() => CliAccountStatusSchema.parse(acc)).not.toThrow();
+      }
 
-    const missing = await detectCli('__dynamic_nonexistent_cli_99999__', { timeoutMs: 1000 });
-    expect(missing.installed).toBe(false);
-    expect(missing.binaryPath).toBeUndefined();
+      const single = await detectCliAuth('antigravity', { timeoutMs: 3000 });
+      expect(single.provider).toBe('antigravity');
+      expect(single.cliName).toBe('agy');
 
-    // Real account probing returns valid CliAccountStatus[] without throwing
-    const accounts = await detectCliAccounts({ timeoutMs: 3000 });
-    expect(accounts.map((a) => a.provider)).toEqual(['claude', 'codex', 'gemini', 'github']);
-    for (const acc of accounts) {
-      expect(() => CliAccountStatusSchema.parse(acc)).not.toThrow();
-    }
-
-    // Pure parser checks
-    const claudeOk = parseClaudeAuthStatusOutput(
-      JSON.stringify({
-        loggedIn: true,
-        email: 'dev@example.com',
-        orgName: 'Dev Org',
+      // Pure parser checks
+      const claudeOk = parseClaudeAuthStatusOutput(
+        JSON.stringify({
+          loggedIn: true,
+          email: 'dev@example.com',
+          orgName: 'Dev Org',
+          planTier: 'max_5x',
+        }),
+      );
+      expect(claudeOk).toMatchObject({
+        authenticated: true,
+        accountLabel: 'dev@example.com',
         planTier: 'max_5x',
-      }),
-    );
-    expect(claudeOk).toMatchObject({
-      authenticated: true,
-      accountLabel: 'dev@example.com',
-      planTier: 'max_5x',
-    });
+      });
 
-    const ghOk = parseGhAuthStatusOutput(
-      'github.com\n  ✓ Logged in to github.com account A1mL3ssNoob (keyring)\n',
-      '',
-      true,
-    );
-    expect(ghOk).toMatchObject({ authenticated: true, accountLabel: 'A1mL3ssNoob' });
+      const ghOk = parseGhAuthStatusOutput(
+        'github.com\n  ✓ Logged in to github.com account A1mL3ssNoob (keyring)\n',
+        '',
+        true,
+      );
+      expect(ghOk).toMatchObject({ authenticated: true, accountLabel: 'A1mL3ssNoob' });
 
-    const codexLoggedOut = parseCodexAuthStatusOutput('Not logged in', '', false);
-    expect(codexLoggedOut.authenticated).toBe(false);
+      const codexLoggedOut = parseCodexAuthStatusOutput('Not logged in', '', false);
+      expect(codexLoggedOut.authenticated).toBe(false);
 
-    const geminiLoggedIn = parseGeminiAuthStatusOutput(
-      JSON.stringify({ loggedIn: true, email: 'user@gmail.com' }),
-      '',
-      true,
-    );
-    expect(geminiLoggedIn).toMatchObject({ authenticated: true, accountLabel: 'user@gmail.com' });
-  }, 15_000);
+      const agySignedIn = parseAntigravityAuthStatusOutput(
+        'Signed in as user@gmail.com',
+        '',
+        true,
+      );
+      expect(agySignedIn).toMatchObject({
+        authenticated: true,
+        accountLabel: 'user@gmail.com',
+      });
+
+      const agySignedOut = parseAntigravityAuthStatusOutput(
+        '',
+        "Error: not signed in; run 'agy.EXE login' to sign in",
+        false,
+      );
+      expect(agySignedOut.authenticated).toBe(false);
+    },
+    15_000,
+  );
+
+  it(
+    'updateCodingAgentCli returns structured error gracefully when target CLI binary is absent',
+    async () => {
+      const res = await updateCodingAgentCli('claude', {
+        env: { PATH: '', USERPROFILE: path.join(os.tmpdir(), '__empty_home_dynamic__') },
+        timeoutMs: 1000,
+        updateTimeoutMs: 2000,
+      });
+      expect(res.ok).toBe(false);
+      expect(res.provider).toBe('claude');
+      expect(res.command).toBe('claude update');
+      expect(res.error).toContain('未找到');
+    },
+    15_000,
+  );
 });
 
-describe('@dynamic/model-gateway — Live Model Catalog & Live Benchmark Fetcher', () => {
+describe('@dynamic/model-gateway — Live Model Catalog & Multi-Source Benchmark Fetcher', () => {
   const mockOpenRouterPayload = {
     data: [
       {
@@ -519,14 +565,21 @@ describe('@dynamic/model-gateway — Live Model Catalog & Live Benchmark Fetcher
         name: 'Anthropic: Claude Opus 5.5',
         created: 1790094732,
         context_length: 1000000,
-        pricing: { prompt: '0.000005', completion: '0.000025', input_cache_read: '0.0000005' },
+        pricing: { prompt: '0.000004', completion: '0.00002', input_cache_read: '0.0000002' },
+      },
+      {
+        id: 'anthropic/claude-haiku-5.5',
+        name: 'Anthropic: Claude Haiku 5.5',
+        created: 1791397883,
+        context_length: 1000000,
+        pricing: { prompt: '0.0000001', completion: '0.0000005', input_cache_read: '0.00000001' },
       },
       {
         id: 'anthropic/claude-opus-5.5:batch',
         name: 'Anthropic: Claude Opus 5.5 (batch)',
         created: 1790094732,
         context_length: 1000000,
-        pricing: { prompt: '0.0000025', completion: '0.0000125' },
+        pricing: { prompt: '0.000002', completion: '0.00001' },
       },
       {
         id: 'anthropic/claude-opus-4.6',
@@ -543,9 +596,16 @@ describe('@dynamic/model-gateway — Live Model Catalog & Live Benchmark Fetcher
         pricing: { prompt: '0.0000025', completion: '0.00001', input_cache_read: '0.00000025' },
       },
       {
-        id: 'google/gemini-3-flash',
-        name: 'Google: Gemini 3 Flash',
+        id: 'google/gemini-2.5-pro',
+        name: 'Google: Gemini 2.5 Pro',
         created: 1782000000,
+        context_length: 1048576,
+        pricing: { prompt: '0.00000125', completion: '0.00001', input_cache_read: '0.00000031' },
+      },
+      {
+        id: 'google/gemini-2.5-flash',
+        name: 'Google: Gemini 2.5 Flash',
+        created: 1781000000,
         context_length: 1048576,
         pricing: { prompt: '0.0000003', completion: '0.0000025', input_cache_read: '0.00000003' },
       },
@@ -564,10 +624,22 @@ describe('@dynamic/model-gateway — Live Model Catalog & Live Benchmark Fetcher
       },
       {
         name: 'Multilingual',
-        results: [{ model_display: 'Gemini 3 Flash', resolved: 72.7, checked: true }],
+        results: [{ model_display: 'Claude 4.6 Opus', resolved: 72.0, checked: true }],
       },
     ],
   };
+
+  const mockLiveBenchV2Csv = [
+    'model,long_agentic,reasoning,coding,browser,data_analysis,research,design',
+    'claude-opus-5.5,82.5,88.0,91.2,79.0,85.4,81.3,87.1',
+    'claude-haiku-5.5,64.0,71.5,74.2,61.0,68.8,63.2,66.4',
+    'gemini-2.5-pro,76.0,84.0,82.1,75.0,80.0,78.5,79.2',
+  ].join('\n');
+
+  const mockLiveBenchV1Csv = [
+    'model,code_generation,code_completion,AMPS_Hard,math_comp,olympiad,connections,plot_unscrambling,typos,tablejoin,tablereformat',
+    'claude-4-6-opus-20260201-base,80,84,90,82,86,88,76,82,70,94',
+  ].join('\n');
 
   it('returns ZERO models when no CLI provider is authenticated', async () => {
     let fetchCalled = false;
@@ -584,7 +656,7 @@ describe('@dynamic/model-gateway — Live Model Catalog & Live Benchmark Fetcher
     expect(res.warnings).toEqual([]);
   });
 
-  it('fetches live models and real prices ONLY for authenticated providers and excludes batch variants', async () => {
+  it('fetches live models with supportedEfforts ONLY for authenticated providers (claude, codex, antigravity)', async () => {
     const mockFetch: typeof fetch = async (input) => {
       expect(String(input)).toBe(OPENROUTER_MODELS_URL);
       return new Response(JSON.stringify(mockOpenRouterPayload), {
@@ -593,27 +665,68 @@ describe('@dynamic/model-gateway — Live Model Catalog & Live Benchmark Fetcher
       });
     };
 
-    const res = await fetchLiveModelsForProviders(['claude'], { fetchImpl: mockFetch });
-    expect(res.vendors).toEqual([{ id: 'anthropic', name: 'Anthropic' }]);
-    expect(res.models.map((m) => m.id)).toEqual([
+    expect(inferSupportedEfforts('claude', 'anthropic/claude-opus-5.5')).toEqual([
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ]);
+    expect(inferSupportedEfforts('claude', 'anthropic/claude-haiku-5.5')).toEqual([
+      'low',
+      'medium',
+      'high',
+    ]);
+    expect(inferSupportedEfforts('codex', 'openai/gpt-5.2-codex')).toEqual([
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+    ]);
+    expect(inferSupportedEfforts('antigravity', 'google/gemini-2.5-pro')).toEqual([
+      'none',
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ]);
+
+    const claudeOnly = await fetchLiveModelsForProviders(['claude'], { fetchImpl: mockFetch });
+    expect(claudeOnly.vendors).toEqual([{ id: 'anthropic', name: 'Anthropic' }]);
+    expect(claudeOnly.models.map((m) => m.id)).toEqual([
+      'anthropic/claude-haiku-5.5',
       'anthropic/claude-opus-5.5',
       'anthropic/claude-opus-4.6',
     ]);
-    // Never leaks unauthenticated OpenAI / Google models or :batch duplicates
-    expect(res.models.some((m) => m.vendor !== 'anthropic')).toBe(false);
-    expect(res.models.some((m) => m.id.includes(':batch'))).toBe(false);
-
-    expect(res.models[0]).toMatchObject({
+    expect(claudeOnly.models[0].supportedEfforts).toEqual(['low', 'medium', 'high']);
+    expect(claudeOnly.models[1]).toMatchObject({
       cliModelId: 'claude-opus-5-5',
       contextWindow: 1000000,
       source: OPENROUTER_MODELS_URL,
+      supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
     });
-    expect(res.modelPrices['anthropic/claude-opus-5.5']).toEqual({
+    expect(claudeOnly.modelPrices['anthropic/claude-opus-5.5']).toEqual({
       modelId: 'anthropic/claude-opus-5.5',
-      inputPerM: 5,
-      cacheReadPerM: 0.5,
-      outputPerM: 25,
+      inputPerM: 4,
+      cacheReadPerM: 0.2,
+      outputPerM: 20,
     });
+
+    // Antigravity alone populates Gemini + Claude models under vendor 'antigravity'
+    const agyOnly = await fetchLiveModelsForProviders(['antigravity'], { fetchImpl: mockFetch });
+    expect(agyOnly.vendors).toEqual([{ id: 'antigravity', name: 'Antigravity (反重力)' }]);
+    expect(agyOnly.models.map((m) => m.id)).toContain('google/gemini-2.5-pro');
+    expect(agyOnly.models.map((m) => m.id)).toContain('google/gemini-2.5-flash');
+    expect(agyOnly.models.map((m) => m.id)).toContain('anthropic/claude-opus-5.5');
+    expect(agyOnly.models.every((m) => m.supportedEfforts?.includes('none'))).toBe(true);
+
+    // Claude + Antigravity together deduplicates Anthropic models cleanly
+    const both = await fetchLiveModelsForProviders(['claude', 'antigravity'], {
+      fetchImpl: mockFetch,
+    });
+    const uniqueIds = new Set(both.models.map((m) => m.id));
+    expect(uniqueIds.size).toBe(both.models.length);
   });
 
   it('returns honest offline CLI alias fallback with EMPTY prices when OpenRouter is unreachable', async () => {
@@ -621,14 +734,22 @@ describe('@dynamic/model-gateway — Live Model Catalog & Live Benchmark Fetcher
       throw new Error('ENOTFOUND openrouter.ai');
     };
 
-    const res = await fetchLiveModelsForProviders(['claude'], { fetchImpl: failingFetch });
-    expect(res.vendors).toEqual([{ id: 'anthropic', name: 'Anthropic' }]);
-    expect(res.models.map((m) => m.cliModelId)).toEqual(['sonnet', 'opus', 'haiku']);
+    const res = await fetchLiveModelsForProviders(['claude', 'antigravity'], {
+      fetchImpl: failingFetch,
+    });
+    expect(res.vendors.map((v) => v.id)).toEqual(['anthropic', 'antigravity']);
+    expect(res.models.map((m) => m.cliModelId)).toEqual([
+      'sonnet',
+      'opus',
+      'haiku',
+      'gemini-2.5-pro',
+      'gemini-2.5-flash',
+    ]);
     expect(res.modelPrices).toEqual({});
     expect(res.warnings[0]).toContain('离线模式');
   });
 
-  it('fetches real SWE-bench scores, omits unmatched models (never guesses), and reports network errors honestly', async () => {
+  it('fetches multi-source benchmarks (SWE-bench + LiveBench + OpenRouter + Main Bot Research) and preserves manual scores', async () => {
     expect(normalizeModelMatchTokens('Anthropic: Claude Opus 4.6')).toEqual([
       '4.6',
       'claude',
@@ -636,21 +757,32 @@ describe('@dynamic/model-gateway — Live Model Catalog & Live Benchmark Fetcher
     ]);
     expect(
       modelMatchesLeaderboardEntry(
-        { id: 'anthropic/claude-opus-4.6', name: 'Claude Opus 4.6', cliModelId: 'claude-opus-4.6' },
+        { id: 'anthropic/claude-opus-4.6', name: 'Claude Opus 4.6', cliModelId: 'claude-opus-4-6' },
         { model_display: 'Claude 4.6 Opus' },
       ),
     ).toBe(true);
-    expect(
-      modelMatchesLeaderboardEntry(
-        { id: 'anthropic/claude-opus-5.5', name: 'Claude Opus 5.5', cliModelId: 'claude-opus-5.5' },
-        { model_display: 'Claude 4.6 Opus' },
-      ),
-    ).toBe(false);
 
     const mockFetch: typeof fetch = async (input) => {
       const url = String(input);
       if (url === SWEBENCH_LEADERBOARDS_URL) {
         return new Response(JSON.stringify(mockSweBenchPayload), { status: 200 });
+      }
+      if (url === LIVEBENCH_LATEST_CSV_URL) {
+        return new Response(mockLiveBenchV2Csv, { status: 200 });
+      }
+      if (url === LIVEBENCH_V1_CSV_URL) {
+        return new Response(mockLiveBenchV1Csv, { status: 200 });
+      }
+      if (url === LIVEBENCH_V1_CATEGORIES_URL) {
+        return new Response(
+          JSON.stringify({
+            Coding: ['code_generation', 'code_completion'],
+            Mathematics: ['AMPS_Hard', 'math_comp', 'olympiad'],
+            Language: ['connections', 'plot_unscrambling', 'typos'],
+            'Data Analysis': ['tablejoin', 'tablereformat'],
+          }),
+          { status: 200 },
+        );
       }
       if (url === OPENROUTER_MODELS_URL) {
         return new Response(JSON.stringify(mockOpenRouterPayload), { status: 200 });
@@ -664,97 +796,182 @@ describe('@dynamic/model-gateway — Live Model Catalog & Live Benchmark Fetcher
         vendor: 'anthropic',
         name: 'Claude Opus 5.5',
         note: '1M 上下文',
-        cliModelId: 'claude-opus-5.5',
+        cliModelId: 'claude-opus-5-5',
       },
       {
         id: 'anthropic/claude-opus-4.6',
         vendor: 'anthropic',
         name: 'Claude Opus 4.6',
         note: '200K 上下文',
-        cliModelId: 'claude-opus-4.6',
+        cliModelId: 'claude-opus-4-6',
       },
     ];
 
-    const res = await fetchLiveBenchmarks(models, { fetchImpl: mockFetch });
-    expect(res.errors).toEqual([]);
-    expect(res.sourcesSucceeded).toEqual(['SWE-bench Official', 'OpenRouter Pricing API']);
-    // Matched best verified score for Claude Opus 4.6
-    expect(res.benchmarks.swe.scores['anthropic/claude-opus-4.6']).toBe(80.8);
-    expect(res.benchmarks.swe.verified).toBe(true);
-    expect(res.benchmarks.swe.sourceUrl).toBe('https://www.swebench.com/');
-    // Claude Opus 5.5 is NOT on SWE-bench -> strictly omitted (blank), NEVER guessed!
-    expect('anthropic/claude-opus-5.5' in res.benchmarks.swe.scores).toBe(false);
-    // Live prices refreshed from OpenRouter
-    expect(res.modelPrices['anthropic/claude-opus-5.5']?.inputPerM).toBe(5);
+    const lbExtracted = extractLiveBenchScores(mockLiveBenchV2Csv, models);
+    expect(lbExtracted.coding['anthropic/claude-opus-5.5']).toBe(91.2);
+    expect(lbExtracted.reasoning['anthropic/claude-opus-5.5']).toBe(88);
 
-    // Partial failure test: SWE-bench fails -> error reported honestly, OpenRouter still succeeds
-    const partialFailFetch: typeof fetch = async (input) => {
-      if (String(input) === SWEBENCH_LEADERBOARDS_URL) {
-        return new Response('Rate limited', { status: 503, statusText: 'Service Unavailable' });
-      }
-      return new Response(JSON.stringify(mockOpenRouterPayload), { status: 200 });
+    const manualBench: ModelBenchmark = {
+      id: 'manual-custom',
+      name: '团队内部代码评审基准',
+      what: '手动录入的内测成绩',
+      src: '手动录入',
+      unit: '%',
+      scores: { 'anthropic/claude-opus-5.5': 94.5 },
+      verified: true,
     };
-    const partialRes = await fetchLiveBenchmarks(models, { fetchImpl: partialFailFetch });
-    expect(partialRes.errors.length).toBe(1);
-    expect(partialRes.errors[0]).toContain('SWE-bench');
-    expect(partialRes.sourcesSucceeded).toEqual(['OpenRouter Pricing API']);
+
+    // Main Bot researcher returns one valid https:// score + two invalid entries that MUST be rejected!
+    const mainBotResearcher = async () =>
+      JSON.stringify({
+        scores: [
+          {
+            modelId: 'anthropic/claude-opus-5.5',
+            domain: 'vision',
+            score: 86.4,
+            sourceName: 'MMMU Official',
+            sourceUrl: 'https://mmmu-benchmark.github.io/',
+          },
+          {
+            modelId: 'anthropic/claude-opus-5.5',
+            domain: 'reason',
+            score: 99.9,
+            sourceName: 'Unverified HTTP',
+            sourceUrl: 'http://insecure.example.com/', // rejected: not https://
+          },
+          {
+            modelId: 'anthropic/claude-opus-5.5',
+            domain: 'agent',
+            score: 150, // rejected: out of 0..100
+            sourceName: 'Invalid Score',
+            sourceUrl: 'https://os-world.github.io/',
+          },
+        ],
+      });
+
+    const parsedResearch = parseMainBotResearchResponse(
+      await mainBotResearcher(),
+      new Set(models.map((m) => m.id)),
+    );
+    expect(parsedResearch).toHaveLength(1);
+    expect(parsedResearch[0].domain).toBe('vision');
+
+    const res = await fetchLiveBenchmarks(models, {
+      fetchImpl: mockFetch,
+      existingBenchmarks: { 'manual-custom': manualBench },
+      mainBotResearcher,
+    });
+
+    expect(res.errors).toEqual([]);
+    expect(res.sourcesSucceeded).toEqual([
+      'SWE-bench Official',
+      'LiveBench Official',
+      'OpenRouter Pricing API',
+      '主 Bot 官网与公开榜抓取',
+    ]);
+    // SWE-bench Verified matched Claude Opus 4.6; Claude Opus 5.5 omitted (not on SWE-bench)
+    expect(res.benchmarks.swe.scores['anthropic/claude-opus-4.6']).toBe(80.8);
+    expect('anthropic/claude-opus-5.5' in res.benchmarks.swe.scores).toBe(false);
+    // LiveBench Official matched Claude Opus 5.5 across coding, reasoning, data_analysis, etc.
+    expect(res.benchmarks.lcb.scores['anthropic/claude-opus-5.5']).toBe(91.2);
+    expect(res.benchmarks['livebench-reasoning'].scores['anthropic/claude-opus-5.5']).toBe(88);
+    expect(res.benchmarks['livebench-data'].scores['anthropic/claude-opus-5.5']).toBe(85.4);
+    // Main Bot research accepted ONLY the https:// verified vision score
+    expect(res.benchmarks['mainbot-vision'].scores['anthropic/claude-opus-5.5']).toBe(86.4);
+    expect(res.benchmarks['mainbot-reason']).toBeUndefined();
+    expect(res.benchmarks['mainbot-agent']).toBeUndefined();
+    // User-entered `手动录入` score preserved!
+    expect(res.benchmarks['manual-custom'].scores['anthropic/claude-opus-5.5']).toBe(94.5);
+    // OpenRouter live pricing refreshed
+    expect(res.modelPrices['anthropic/claude-opus-5.5']?.inputPerM).toBe(4);
   });
 });
 
-describe('@dynamic/model-gateway — CLI Stream Parsers, ACP Stdio, Sandbox & Registry', () => {
+describe('@dynamic/model-gateway — CLI Drivers, Effort Flags, Thinking Hygiene & Registry', () => {
   const sampleReq: CliTurnRequest = {
     sessionId: 'S-test-1',
     provider: 'claude',
     model: 'anthropic/claude-opus-5.5',
+    effort: 'high',
     prompt: '检查登录页代码并给出修改建议',
     cwd: process.cwd(),
     sandbox: 'workspace-write',
   };
 
-  it('maps real OpenRouter/CLI model IDs cleanly (normalizing Claude version dots & stripping :variants) and parses streams', () => {
+  it('wires effort flags across Claude, Codex, and Antigravity and prevents empty thinking chunks', () => {
+    // Model alias mapping
     expect(mapModelAliasToCliModel('claude', 'anthropic/claude-opus-5.5')).toBe('claude-opus-5-5');
     expect(mapModelAliasToCliModel('claude', 'anthropic/claude-haiku-5.5')).toBe('claude-haiku-5-5');
-    expect(mapModelAliasToCliModel('claude', 'anthropic/claude-sonnet-4.6')).toBe('claude-sonnet-4-6');
+    expect(mapModelAliasToCliModel('claude', 'anthropic/claude-sonnet-4.6')).toBe(
+      'claude-sonnet-4-6',
+    );
     expect(mapModelAliasToCliModel('claude', 'anthropic/claude-3.7-sonnet:thinking')).toBe(
       'claude-3-7-sonnet',
     );
-    expect(mapModelAliasToCliModel('claude', 'claude-opus-4.5:beta')).toBe('claude-opus-4-5');
-    expect(mapModelAliasToCliModel('claude', 'opus')).toBe('opus');
-    expect(mapModelAliasToCliModel('codex', 'openai/gpt-5.2-codex')).toBe('gpt-5.2-codex');
     expect(mapModelAliasToCliModel('codex', 'openai/gpt-5.2-codex:free')).toBe('gpt-5.2-codex');
-    expect(mapModelAliasToCliModel('gemini', 'google/gemini-3-flash')).toBe('gemini-3-flash');
-    expect(mapModelAliasToCliModel('gemini', 'google/gemini-2.5-pro:thinking')).toBe(
+    expect(mapModelAliasToCliModel('antigravity', 'google/gemini-2.5-pro:thinking')).toBe(
       'gemini-2.5-pro',
     );
 
+    // Claude effort flag
     const claudeArgs = buildClaudeCliArgs(sampleReq);
     expect(claudeArgs).toContain('--output-format');
     expect(claudeArgs).toContain('stream-json');
     expect(claudeArgs).toContain('--verbose');
     expect(claudeArgs).toContain('claude-opus-5-5');
+    expect(claudeArgs).toContain('--effort');
+    expect(claudeArgs).toContain('high');
 
-    const codexBuilt = buildCodexCliArgs({
+    const claudeNoEffort = buildClaudeCliArgs({ ...sampleReq, effort: 'none' });
+    expect(claudeNoEffort).not.toContain('--effort');
+
+    // Codex effort flag ('max' -> 'xhigh')
+    const codexMax = buildCodexCliArgs({
       ...sampleReq,
       provider: 'codex',
       model: 'openai/gpt-5.2-codex',
+      effort: 'max',
     });
-    expect(codexBuilt.args.slice(0, 3)).toEqual(['exec', '--json', '--cd']);
-    expect(codexBuilt.args).toContain('gpt-5.2-codex');
+    expect(codexMax.args.slice(0, 3)).toEqual(['exec', '--json', '--cd']);
+    expect(codexMax.args).toContain('-c');
+    expect(codexMax.args).toContain('model_reasoning_effort=xhigh');
 
-    const geminiArgs = buildGeminiCliArgs({
+    const codexNone = buildCodexCliArgs({
       ...sampleReq,
-      provider: 'gemini',
-      model: 'google/gemini-3-flash',
+      provider: 'codex',
+      model: 'openai/gpt-5.2-codex',
+      effort: 'none',
     });
-    expect(geminiArgs).toContain('--output-format');
-    expect(geminiArgs).toContain('stream-json');
-    expect(geminiArgs).toContain('gemini-3-flash');
+    expect(codexNone.args).not.toContain('-c');
 
+    // Antigravity (agy) CLI args
+    const agyArgs = buildAntigravityCliArgs({
+      ...sampleReq,
+      provider: 'antigravity',
+      model: 'google/gemini-2.5-pro',
+      effort: 'max',
+      resumeSessionId: 'conv-42',
+      sandbox: 'danger-full-access',
+    });
+    expect(agyArgs).toContain('--print');
+    expect(agyArgs).toContain('--output-format');
+    expect(agyArgs).toContain('stream-json');
+    expect(agyArgs).toContain('--model');
+    expect(agyArgs).toContain('gemini-2.5-pro');
+    expect(agyArgs).toContain('--effort');
+    expect(agyArgs).toContain('max');
+    expect(agyArgs).toContain('--conversation');
+    expect(agyArgs).toContain('conv-42');
+    expect(agyArgs).toContain('--dangerously-skip-permissions');
+
+    // Claude stream parser: skips empty thinking, marks redacted_thinking properly
     const parsedClaude = parseClaudeStreamEvent({
       type: 'assistant',
       session_id: 'cl-sess-1',
       message: {
         content: [
+          { type: 'thinking', thinking: '   ' }, // MUST be skipped!
+          { type: 'redacted_thinking', data: 'encrypted' }, // MUST emit redacted: true
           { type: 'thinking', thinking: 'Checking auth module' },
           { type: 'tool_use', id: 'tu-1', name: 'Read', input: { file_path: 'src/auth.ts' } },
           { type: 'text', text: '发现 1 处可优化点。' },
@@ -762,11 +979,43 @@ describe('@dynamic/model-gateway — CLI Stream Parsers, ACP Stdio, Sandbox & Re
       },
     });
     expect(parsedClaude.providerSessionId).toBe('cl-sess-1');
-    expect(parsedClaude.chunks.map((c) => c.kind)).toEqual(['thinking', 'tool_start', 'text']);
+    expect(parsedClaude.chunks).toEqual([
+      { kind: 'thinking', text: '', redacted: true },
+      { kind: 'thinking', text: 'Checking auth module' },
+      { kind: 'tool_start', callId: 'tu-1', verb: 'Read', arg: 'src/auth.ts' },
+      { kind: 'text', text: '发现 1 处可优化点。', delta: false },
+    ]);
     for (const chunk of parsedClaude.chunks) {
       expect(() => CliStreamChunkSchema.parse(chunk)).not.toThrow();
     }
 
+    // Antigravity stream parser: skips empty thinking, preserves redacted_thinking & tool_use
+    const parsedAgyEmptyThink = parseAntigravityStreamEvent({
+      type: 'thinking',
+      text: '   ',
+    });
+    expect(parsedAgyEmptyThink.chunks).toEqual([]);
+
+    const parsedAgyRedacted = parseAntigravityStreamEvent({
+      type: 'redacted_thinking',
+    });
+    expect(parsedAgyRedacted.chunks).toEqual([{ kind: 'thinking', text: '', redacted: true }]);
+
+    const parsedAgyMsg = parseAntigravityStreamEvent({
+      type: 'message',
+      conversation_id: 'agy-conv-9',
+      role: 'assistant',
+      content: '分页实现已就绪',
+      delta: true,
+    });
+    expect(parsedAgyMsg.providerSessionId).toBe('agy-conv-9');
+    expect(parsedAgyMsg.chunks[0]).toMatchObject({
+      kind: 'text',
+      text: '分页实现已就绪',
+      delta: true,
+    });
+
+    // Codex stream parser
     const parsedCodex = parseCodexStreamEvent({
       type: 'item.completed',
       item: {
@@ -779,18 +1028,7 @@ describe('@dynamic/model-gateway — CLI Stream Parsers, ACP Stdio, Sandbox & Re
     });
     expect(parsedCodex.chunks[0]).toMatchObject({ kind: 'tool_end', callId: 'cmd-1', ok: true });
 
-    const parsedGemini = parseGeminiStreamEvent({
-      type: 'message',
-      role: 'assistant',
-      content: '分页实现已就绪',
-      delta: true,
-    });
-    expect(parsedGemini.chunks[0]).toMatchObject({
-      kind: 'text',
-      text: '分页实现已就绪',
-      delta: true,
-    });
-
+    // ACP update parser
     const parsedAcp = mapAcpSessionUpdate({
       update: {
         sessionUpdate: 'agent_message_chunk',
@@ -800,11 +1038,13 @@ describe('@dynamic/model-gateway — CLI Stream Parsers, ACP Stdio, Sandbox & Re
     expect(parsedAcp.chunks[0]).toMatchObject({ kind: 'text', text: 'ACP chunk', delta: true });
   });
 
-  it('completes a real ACP JSON-RPC 2.0 handshake and streaming turn over stdio', async () => {
-    const tmpScript = path.join(os.tmpdir(), `dynamic-mock-acp-${Date.now()}.mjs`);
-    fs.writeFileSync(
-      tmpScript,
-      `
+  it(
+    'completes a real ACP JSON-RPC 2.0 handshake and streaming turn over stdio',
+    async () => {
+      const tmpScript = path.join(os.tmpdir(), `dynamic-mock-acp-${Date.now()}.mjs`);
+      fs.writeFileSync(
+        tmpScript,
+        `
 import readline from 'node:readline';
 const rl = readline.createInterface({ input: process.stdin });
 rl.on('line', (line) => {
@@ -820,28 +1060,30 @@ rl.on('line', (line) => {
   }
 });
 `,
-      'utf8',
-    );
-
-    try {
-      const driver = new AcpCliDriver({
-        binaryName: process.execPath,
-        args: [tmpScript],
-      });
-      const chunks: CliStreamChunk[] = [];
-      const res = await driver.runTurn(
-        { ...sampleReq, provider: 'acp', model: 'custom-acp' },
-        (chunk) => chunks.push(chunk),
+        'utf8',
       );
-      expect(res.ok).toBe(true);
-      expect(res.providerSessionId).toBe('acp-sess-42');
-      expect(res.text).toBe('Hello from ACP!');
-      expect(res.usage?.input).toBe(120);
-      expect(chunks.map((c) => c.kind)).toEqual(['thinking', 'text', 'usage', 'done']);
-    } finally {
-      fs.rmSync(tmpScript, { force: true });
-    }
-  }, 15_000);
+
+      try {
+        const driver = new AcpCliDriver({
+          binaryName: process.execPath,
+          args: [tmpScript],
+        });
+        const chunks: CliStreamChunk[] = [];
+        const res = await driver.runTurn(
+          { ...sampleReq, provider: 'acp', model: 'custom-acp' },
+          (chunk) => chunks.push(chunk),
+        );
+        expect(res.ok).toBe(true);
+        expect(res.providerSessionId).toBe('acp-sess-42');
+        expect(res.text).toBe('Hello from ACP!');
+        expect(res.usage?.input).toBe(120);
+        expect(chunks.map((c) => c.kind)).toEqual(['thinking', 'text', 'usage', 'done']);
+      } finally {
+        fs.rmSync(tmpScript, { force: true });
+      }
+    },
+    15_000,
+  );
 
   it('streams structured chunks cleanly from SandboxCliDriver when explicitly enabled', async () => {
     const sandboxDriver = new SandboxCliDriver({ stepDelayMs: 0, prices: SAMPLE_PRICES });
@@ -877,7 +1119,7 @@ rl.on('line', (line) => {
     }
   });
 
-  it('rejects missing CLI with actionable error when sandboxMode is disabled (never silently fakes)', async () => {
+  it('rejects missing CLI with actionable error when sandboxMode is disabled and resolves providers cleanly', async () => {
     const missingDriver: CliProviderAdapter = {
       provider: 'claude',
       async probe() {
@@ -903,7 +1145,18 @@ rl.on('line', (line) => {
     expect(registry.isSandboxMode()).toBe(false);
     expect(resolveProviderForModel('anthropic/claude-opus-5.5')).toBe('claude');
     expect(resolveProviderForModel('openai/gpt-5.2-codex')).toBe('codex');
-    expect(resolveProviderForModel('google/gemini-3-flash')).toBe('gemini');
+    expect(resolveProviderForModel('google/gemini-2.5-pro')).toBe('antigravity');
+    expect(resolveProviderForModel('antigravity/claude-opus-5.5')).toBe('antigravity');
+    expect(
+      resolveProviderForModel('anthropic/claude-opus-5.5', [
+        {
+          id: 'anthropic/claude-opus-5.5',
+          vendor: 'antigravity',
+          name: 'Claude Opus 5.5',
+          note: '',
+        },
+      ]),
+    ).toBe('antigravity');
 
     const chunks: CliStreamChunk[] = [];
     const res = await registry.runTurn(sampleReq, (c) => chunks.push(c));

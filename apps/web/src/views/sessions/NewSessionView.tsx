@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
-import type { WorkspaceSnapshot } from '@dynamic/protocol';
+import type { ReasoningEffort, WorkspaceSnapshot } from '@dynamic/protocol';
 import { DynamicLogo, Icon } from '../../components/Icons';
 import {
+  EffortPicker,
   MainHeader,
   ModalShell,
   PopoverMenuItem,
@@ -13,6 +14,8 @@ import type { AppContextValue, ModalState } from '../../types/view-context';
 import { ChatComposer } from '../chat/ChatComposer';
 import { getProjectById } from '../chat/chatHelpers';
 import {
+  clampEffort,
+  getVisibleModels,
   NEW_SESSION_QUICK_PROMPTS,
   patchSessionUiState,
   useSessionUiState,
@@ -61,7 +64,7 @@ export const NewSessionView: React.FC<NewSessionViewProps> = ({ snapshot }) => {
     onlineDevices.find((d) => d.id === ui.newSessionDevice) ??
     onlineDevices[0] ??
     snapshot.devices[0];
-  const availableModels = snapshot.models;
+  const availableModels = getVisibleModels(snapshot);
   const hasModels = availableModels.length > 0;
   const fallbackModelId =
     (snapshot.settings.mainModel &&
@@ -72,6 +75,11 @@ export const NewSessionView: React.FC<NewSessionViewProps> = ({ snapshot }) => {
     ui.newSessionModel && availableModels.some((m) => m.id === ui.newSessionModel)
       ? ui.newSessionModel
       : fallbackModelId;
+  const selectedModel = availableModels.find((m) => m.id === selectedModelId);
+  const activeEffort = clampEffort(
+    ui.newSessionEffort ?? snapshot.settings.mainEffort ?? 'high',
+    selectedModel?.supportedEfforts,
+  );
 
   const handleLaunch = async (prompt: string) => {
     if (submitting || !hasModels || !selectedModelId) return;
@@ -79,6 +87,7 @@ export const NewSessionView: React.FC<NewSessionViewProps> = ({ snapshot }) => {
     const res = await dispatchAction<{ id?: string; sessionId?: string }>('session.create', {
       prompt,
       model: selectedModelId,
+      effort: activeEffort,
       device: selectedDev?.id ?? 'local',
       project: selectedProj?.id,
     });
@@ -165,7 +174,12 @@ export const NewSessionView: React.FC<NewSessionViewProps> = ({ snapshot }) => {
           vendors={vendors}
           models={availableModels}
           onSelect={(modelId) => {
-            patchSessionUiState({ newSessionModel: modelId });
+            const nextModel = availableModels.find((m) => m.id === modelId);
+            const nextEffort = clampEffort(activeEffort, nextModel?.supportedEfforts);
+            patchSessionUiState({
+              newSessionModel: modelId,
+              newSessionEffort: nextEffort,
+            });
             close();
           }}
         />
@@ -174,7 +188,7 @@ export const NewSessionView: React.FC<NewSessionViewProps> = ({ snapshot }) => {
           <div className="menu-label">暂无可用模型</div>
           <PopoverMenuItem
             icon="user"
-            label="请先登录至少一个原生 CLI"
+            label="请先登录至少一个 Coding Agent"
             onClick={() => {
               close();
               navigate('#/settings/account');
@@ -218,14 +232,14 @@ export const NewSessionView: React.FC<NewSessionViewProps> = ({ snapshot }) => {
               <Icon name="alert" size="sm" />
             </span>
             <span className="grow" style={{ fontSize: 14 }}>
-              尚未检测到已登录的原生 CLI 模型，请先登录至少一个原生 CLI。
+              尚未检测到已登录的 Coding Agent，请先前往「设置 → Coding Agent」登录。
             </span>
             <button
               type="button"
               className="btn primary"
               onClick={() => navigate('#/settings/account')}
             >
-              前往账号设置
+              前往设置
             </button>
           </div>
         )}
@@ -238,7 +252,7 @@ export const NewSessionView: React.FC<NewSessionViewProps> = ({ snapshot }) => {
           placeholder={
             hasModels
               ? '描述要做的事，会直接开一个会话'
-              : '请先在账号设置中登录至少一个原生 CLI'
+              : '请先前往「设置 → Coding Agent」登录'
           }
           onSend={handleLaunch}
           barLeft={
@@ -272,6 +286,15 @@ export const NewSessionView: React.FC<NewSessionViewProps> = ({ snapshot }) => {
                 }
                 onClick={(e) => openModelPicker(e.currentTarget)}
               />
+              {hasModels && (
+                <EffortPicker
+                  value={activeEffort}
+                  supported={selectedModel?.supportedEfforts}
+                  onChange={(next) => patchSessionUiState({ newSessionEffort: next })}
+                  compact
+                  disabled={!hasModels}
+                />
+              )}
             </>
           }
         />
@@ -320,7 +343,7 @@ export const NewSessionModal: React.FC<{ modal: ModalState; ctx: AppContextValue
   const [deviceId, setDeviceId] = useState(
     String(modal.data?.device ?? (ui.newSessionDevice || snapshot?.devices[0]?.id || 'local')),
   );
-  const availableModels = snapshot?.models ?? [];
+  const availableModels = snapshot ? getVisibleModels(snapshot) : [];
   const hasModels = availableModels.length > 0;
   const fallbackModalModel =
     (snapshot?.settings.mainModel &&
@@ -334,12 +357,20 @@ export const NewSessionModal: React.FC<{ modal: ModalState; ctx: AppContextValue
         : fallbackModalModel),
   );
   const [modelId, setModelId] = useState(initialModalModel);
+  const [effort, setEffort] = useState<ReasoningEffort>(
+    (modal.data?.effort as ReasoningEffort | undefined) ??
+      ui.newSessionEffort ??
+      snapshot?.settings.mainEffort ??
+      'high',
+  );
   const [submitting, setSubmitting] = useState(false);
 
   if (!snapshot) return null;
 
   const activeModelId =
     modelId && availableModels.some((m) => m.id === modelId) ? modelId : fallbackModalModel;
+  const activeModel = availableModels.find((m) => m.id === activeModelId);
+  const activeEffort = clampEffort(effort, activeModel?.supportedEfforts);
 
   const selectedProj = projectId ? getProjectById(projectId, snapshot) : undefined;
   const onlineDevices = snapshot.devices.filter((d) => d.status !== 'offline');
@@ -352,6 +383,7 @@ export const NewSessionModal: React.FC<{ modal: ModalState; ctx: AppContextValue
     const res = await dispatchAction<{ id?: string; sessionId?: string }>('session.create', {
       prompt: trimmed,
       model: activeModelId,
+      effort: activeEffort,
       device: selectedDev?.id ?? deviceId,
       project: selectedProj?.id,
     });
@@ -394,7 +426,7 @@ export const NewSessionModal: React.FC<{ modal: ModalState; ctx: AppContextValue
             <Icon name="alert" size="sm" />
           </span>
           <span className="grow" style={{ fontSize: 13.5 }}>
-            请先登录至少一个原生 CLI
+            请先登录至少一个 Coding Agent
           </span>
           <button
             type="button"
@@ -409,7 +441,7 @@ export const NewSessionModal: React.FC<{ modal: ModalState; ctx: AppContextValue
         </div>
       )}
       <div className="field">
-        <label htmlFor="ns-modal-prompt">任务描述（绕过主 Bot 直接启动 CLI 会话）</label>
+        <label htmlFor="ns-modal-prompt">任务描述（绕过主 Bot 直接启动会话）</label>
         <textarea
           id="ns-modal-prompt"
           className="input"
@@ -501,13 +533,15 @@ export const NewSessionModal: React.FC<{ modal: ModalState; ctx: AppContextValue
                   models={availableModels}
                   onSelect={(nextModel) => {
                     setModelId(nextModel);
+                    const nextModelDef = availableModels.find((m) => m.id === nextModel);
+                    setEffort(clampEffort(activeEffort, nextModelDef?.supportedEfforts));
                     close();
                   }}
                 />
               ) : (
                 <PopoverMenuItem
                   icon="user"
-                  label="请先登录至少一个原生 CLI"
+                  label="请先登录至少一个 Coding Agent"
                   onClick={() => {
                     close();
                     closeModal();
@@ -518,6 +552,15 @@ export const NewSessionModal: React.FC<{ modal: ModalState; ctx: AppContextValue
             )
           }
         />
+
+        {hasModels && (
+          <EffortPicker
+            value={activeEffort}
+            supported={activeModel?.supportedEfforts}
+            onChange={setEffort}
+            compact
+          />
+        )}
       </div>
     </ModalShell>
   );

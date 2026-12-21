@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import type {
+  ReasoningEffort,
   ScheduleFreq,
   ScheduleItem,
   ScheduleNotify,
@@ -9,6 +10,8 @@ import type {
 } from '@dynamic/protocol';
 import { Icon } from '../../components/Icons';
 import {
+  EFFORT_LABELS,
+  EffortPicker,
   MainHeader,
   PopoverMenuItem,
   SelectButton,
@@ -84,9 +87,20 @@ export const ScheduleListView: React.FC<ScheduleListViewProps> = ({ snapshot }) 
           <Icon name="clock" size="sm" />
         </div>
         <div className="col grow" style={{ gap: 2, minWidth: 0 }}>
-          <span className="ellipsis" style={{ fontWeight: 600, color: 'var(--text-0)' }}>
-            {sc.name}
-          </span>
+          <div className="row" style={{ gap: 6 }}>
+            <span className="ellipsis" style={{ fontWeight: 600, color: 'var(--text-0)' }}>
+              {sc.name}
+            </span>
+            {sc.effort && (
+              <span
+                className="tag"
+                style={{ height: 20, fontSize: 11.5, padding: '0 6px' }}
+                data-tip={`思考深度：${EFFORT_LABELS[sc.effort] ?? sc.effort}`}
+              >
+                {EFFORT_LABELS[sc.effort] ?? sc.effort}
+              </span>
+            )}
+          </div>
           <span className="muted ellipsis">
             {freqText(sc)} · {chName(sc.channel)}
           </span>
@@ -336,6 +350,9 @@ export const ScheduleDetailView: React.FC<ScheduleDetailViewProps> = ({
     ));
   };
 
+  const selectedModelDef =
+    sc.model && sc.model !== 'auto' ? models.find((m) => m.id === sc.model) : undefined;
+
   const openModelMenu = (el: HTMLElement) => {
     openMenu('scModel', el, { id: sc.id }, (close) => (
       <>
@@ -354,7 +371,15 @@ export const ScheduleDetailView: React.FC<ScheduleDetailViewProps> = ({
           models={models}
           onSelect={(modelId) => {
             close();
-            updateField({ model: modelId });
+            const nextDef = models.find((m) => m.id === modelId);
+            const supported = nextDef?.supportedEfforts;
+            if (sc.effort && supported && supported.length > 0 && !supported.includes(sc.effort)) {
+              const fallbackEffort: ReasoningEffort =
+                supported.includes('medium') ? 'medium' : supported[supported.length - 1];
+              updateField({ model: modelId, effort: fallbackEffort });
+            } else {
+              updateField({ model: modelId });
+            }
           }}
         />
       </>
@@ -619,6 +644,14 @@ export const ScheduleDetailView: React.FC<ScheduleDetailViewProps> = ({
                   boxed
                   label={modelLabel}
                   onClick={(e) => openModelMenu(e.currentTarget)}
+                />
+              </div>
+              <div className="r">
+                <span className="lbl">思考深度</span>
+                <EffortPicker
+                  value={sc.effort}
+                  supported={selectedModelDef?.supportedEfforts}
+                  onChange={(effort) => updateField({ effort })}
                 />
               </div>
               <div className="r">

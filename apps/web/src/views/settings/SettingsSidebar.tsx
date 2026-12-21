@@ -41,7 +41,7 @@ export const SETTINGS_CATEGORIES: SettingsCategoryMeta[] = [
   { id: 'release', label: '版本与更新', icon: 'download', hash: '#/settings/release' },
   { id: 'notifications', label: '通知', icon: 'bell', hash: '#/settings/notifications' },
   { id: 'appearance', label: '外观与工作区', icon: 'sun', hash: '#/settings/appearance' },
-  { id: 'account', label: '账号与原生 CLI', icon: 'user', hash: '#/settings/account' },
+  { id: 'account', label: 'Coding Agent', icon: 'bot', hash: '#/settings/account' },
 ];
 
 export function resolveSettingsCategory(route: RouteState): SettingsCategoryId {
@@ -77,6 +77,7 @@ export function resolveSettingsCategory(route: RouteState): SettingsCategoryId {
     case 'look':
       return 'appearance';
     case 'account':
+    case 'agents':
       return 'account';
     default:
       return 'route';

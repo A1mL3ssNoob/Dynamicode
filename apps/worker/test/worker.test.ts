@@ -25,9 +25,12 @@ import {
   gitWorktreeRemove,
   normalizeLineEndings,
   normalizeToPosix,
+  parsePosixDfOutput,
+  parseWindowsLogicalDisksJson,
   PathTraversalError,
   resolveSafeRepoPath,
   resolveWorkerConfigFromEnv,
+  sampleDiskVolumes,
   toRepoRelativePosix,
   WorkerCliRunner,
   WorkerDaemon,
@@ -301,8 +304,112 @@ describe('primitives/exec: cross-platform execRun', () => {
   }, 15_000);
 });
 
-describe('capabilities: node discovery', () => {
-  it('discovers OS, arch, host metrics, local CLIs, and real CLI auth status cleanly without throwing', async () => {
+describe('capabilities: multi-disk parsing & node discovery', () => {
+  it('parses Windows multi-drive JSON arrays and single-object responses accurately', () => {
+    const gb = 1024 ** 3;
+    // Multi-partition 3 TB Windows PC (unsorted input -> sorted by drive letter)
+    const multiJson = JSON.stringify([
+      {
+        DeviceID: 'E:',
+        VolumeName: 'Games',
+        Size: 1024 * gb,
+        FreeSpace: 400 * gb,
+      },
+      {
+        DeviceID: 'C:',
+        VolumeName: 'Windows',
+        Size: 512 * gb,
+        FreeSpace: 212 * gb,
+      },
+      {
+        DeviceID: 'D:',
+        VolumeName: '',
+        Size: 1536 * gb,
+        FreeSpace: 1000 * gb,
+      },
+      {
+        DeviceID: 'Z:',
+        VolumeName: 'EmptyCD',
+        Size: 0,
+        FreeSpace: 0,
+      },
+    ]);
+
+    const parsedMulti = parseWindowsLogicalDisksJson(multiJson);
+    expect(parsedMulti).not.toBeNull();
+    expect(parsedMulti!.diskGb).toEqual([1460, 3072]);
+    expect(parsedMulti!.diskVolumes).toEqual([
+      { mount: 'C:', label: 'Windows', usedGb: 300, totalGb: 512 },
+      { mount: 'D:', usedGb: 536, totalGb: 1536 },
+      { mount: 'E:', label: 'Games', usedGb: 624, totalGb: 1024 },
+    ]);
+
+    // Single-drive PowerShell ConvertTo-Json bare object response
+    const singleJson = JSON.stringify({
+      DeviceID: 'c:',
+      VolumeName: 'OS',
+      Size: 500 * gb,
+      FreeSpace: 125 * gb,
+    });
+    const parsedSingle = parseWindowsLogicalDisksJson(singleJson);
+    expect(parsedSingle).not.toBeNull();
+    expect(parsedSingle!.diskGb).toEqual([375, 500]);
+    expect(parsedSingle!.diskVolumes).toEqual([
+      { mount: 'C:', label: 'OS', usedGb: 375, totalGb: 500 },
+    ]);
+  });
+
+  it('parses POSIX df -kP output for Linux and macOS, filtering virtual mounts and deduplicating devices', () => {
+    const linuxDf = [
+      'Filesystem     1024-blocks      Used Available Capacity Mounted on',
+      'udev               8192000         0   8192000       0% /dev',
+      'tmpfs              1638400      2048   1636352       1% /run',
+      '/dev/nvme0n1p2   524288000 209715200 314572800      40% /',
+      '/dev/nvme0n1p2   524288000 209715200 314572800      40% /var/lib/docker',
+      '/dev/loop0          102400    102400         0     100% /snap/core/1',
+      '/dev/sda1       1048576000 314572800 734003200      30% /mnt/Data',
+      'overlay          524288000 209715200 314572800      40% /var/lib/docker/overlay2',
+    ].join('\n');
+
+    const parsedLinux = parsePosixDfOutput(linuxDf, 'linux');
+    expect(parsedLinux).not.toBeNull();
+    expect(parsedLinux!.diskGb).toEqual([500, 1500]);
+    expect(parsedLinux!.diskVolumes).toEqual([
+      { mount: '/', usedGb: 200, totalGb: 500 },
+      { mount: '/mnt/Data', label: 'Data', usedGb: 300, totalGb: 1000 },
+    ]);
+
+    const macDf = [
+      'Filesystem       1024-blocks      Used Available Capacity Mounted on',
+      '/dev/disk3s1s1     524288000  20971520 209715200      10% /',
+      'devfs                    200       200         0     100% /dev',
+      '/dev/disk3s5       524288000 280000000 209715200      57% /System/Volumes/Data',
+      '/dev/disk3s6       524288000   1048576 209715200       1% /System/Volumes/VM',
+      'map auto_home              0         0         0     100% /System/Volumes/Data/home',
+      '/dev/disk4s1      1048576000 419430400 629145600      40% /Volumes/External SSD',
+    ].join('\n');
+
+    const parsedMac = parsePosixDfOutput(macDf, 'darwin');
+    expect(parsedMac).not.toBeNull();
+    expect(parsedMac!.diskVolumes).toEqual([
+      { mount: '/', usedGb: 300, totalGb: 500 },
+      { mount: '/Volumes/External SSD', label: 'External SSD', usedGb: 400, totalGb: 1000 },
+    ]);
+    expect(parsedMac!.diskGb).toEqual([700, 1500]);
+  });
+
+  it('samples real local host disks and discovers OS, arch, host metrics, local CLIs, and real CLI auth status', async () => {
+    const diskAgg = await sampleDiskVolumes();
+    expect(diskAgg.diskGb[1]).toBeGreaterThan(0);
+    expect(diskAgg.diskGb[0]).toBeGreaterThanOrEqual(0);
+    expect(diskAgg.diskGb[0]).toBeLessThanOrEqual(diskAgg.diskGb[1]);
+    expect(diskAgg.diskVolumes.length).toBeGreaterThanOrEqual(1);
+    for (const vol of diskAgg.diskVolumes) {
+      expect(vol.mount.length).toBeGreaterThan(0);
+      expect(vol.totalGb).toBeGreaterThan(0);
+      expect(vol.usedGb).toBeGreaterThanOrEqual(0);
+    }
+
     const discovered = await discoverNodeCapabilities({
       workerId: 'test-node-1',
       workerName: 'Test Node',
@@ -319,16 +426,23 @@ describe('capabilities: node discovery', () => {
     expect(discovered.device.capabilities).toContain('exec');
     expect(discovered.device.mem[1]).toBeGreaterThan(0);
     expect(discovered.device.disk[1]).toBeGreaterThan(0);
+    expect(discovered.device.diskVolumes?.length).toBeGreaterThanOrEqual(1);
 
     // Real CLI account status attached onto DeviceNode
     expect(Array.isArray(discovered.cliAccounts)).toBe(true);
     expect(discovered.device.cliAccounts).toEqual(discovered.cliAccounts);
     const probedProviders = discovered.cliAccounts.map((a) => a.provider);
-    expect(probedProviders).toEqual(expect.arrayContaining(['claude', 'codex', 'gemini', 'github']));
+    expect(probedProviders).toEqual(
+      expect.arrayContaining(['claude', 'codex', 'antigravity', 'github']),
+    );
 
     // Unauthenticated probed AI CLIs must never be reported in cliProviders
     for (const acc of discovered.cliAccounts) {
-      if (acc.provider === 'claude' || acc.provider === 'codex' || acc.provider === 'gemini') {
+      if (
+        acc.provider === 'claude' ||
+        acc.provider === 'codex' ||
+        acc.provider === 'antigravity'
+      ) {
         if (acc.authenticated) {
           expect(discovered.device.cliProviders).toContain(acc.provider);
         } else {
@@ -412,14 +526,24 @@ describe('WorkerDaemon: WebSocket RPC dispatch, explicit sandbox opt-in, reconne
     const sock = sockets[0];
     sock.simulateOpen();
 
-    // 1. Registered capabilities with token
+    // 1. Registered capabilities with token & diskVolumes, plus heartbeat includes diskVolumes
     expect(sock.sent).toHaveLength(1);
     const regMsg = sock.sent[0];
     expect(regMsg.type).toBe('ws:worker.register');
     if (regMsg.type === 'ws:worker.register') {
       expect(regMsg.device.id).toBe('worker-test-node');
       expect(regMsg.token).toBe('tok-test-123');
+      expect(regMsg.device.diskVolumes?.length).toBeGreaterThanOrEqual(1);
     }
+
+    expect(daemon.sendHeartbeat()).toBe(true);
+    const hbMsg = sock.sent.find(
+      (m): m is Extract<WsClientMessage, { type: 'ws:worker.heartbeat' }> =>
+        m.type === 'ws:worker.heartbeat',
+    );
+    expect(hbMsg).toBeDefined();
+    expect(hbMsg!.disk[1]).toBeGreaterThan(0);
+    expect(hbMsg!.diskVolumes?.length).toBeGreaterThanOrEqual(1);
 
     // 2. Dispatch fs.read job
     sock.simulateServerMessage({

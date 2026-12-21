@@ -22,7 +22,9 @@ import {
   type CliAccountStatus,
   type DesignSystem,
   type DesignTokens,
+  type DeviceCliProvider,
   type DeviceNode,
+  type DiskVolume,
   type DispatchBrief,
   type HandoffPacket,
   type IntegrationCategory,
@@ -44,6 +46,7 @@ import {
   type ProtoNode,
   type ProtoPage,
   type ProtoPageState,
+  type ReasoningEffort,
   type ReleaseEntry,
   type ReleasePhase,
   type ReviewComment,
@@ -311,9 +314,77 @@ function cleanNodeDiffTags(node: ProtoNode): ProtoNode {
 
 interface DetectedAccounts {
   claude: boolean;
-  chatgpt: boolean;
-  gemini: boolean;
+  codex: boolean;
+  antigravity: boolean;
   github: boolean;
+}
+
+const VALID_CLI_PROVIDERS = new Set<string>(['claude', 'codex', 'antigravity', 'acp']);
+const VALID_CLI_ACCOUNT_PROVIDERS = new Set<string>([
+  'claude',
+  'codex',
+  'antigravity',
+  'github',
+  'acp',
+]);
+const VALID_REASONING_EFFORTS = new Set<string>([
+  'none',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+]);
+
+function sanitizeCliProvider(value: unknown): DeviceCliProvider | undefined {
+  return typeof value === 'string' && VALID_CLI_PROVIDERS.has(value)
+    ? (value as DeviceCliProvider)
+    : undefined;
+}
+
+function sanitizeCliProviders(value: unknown): DeviceCliProvider[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value.filter(
+    (item): item is DeviceCliProvider =>
+      typeof item === 'string' && VALID_CLI_PROVIDERS.has(item),
+  );
+}
+
+function sanitizeCliAccounts(value: unknown): CliAccountStatus[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value
+    .filter(
+      (item): item is CliAccountStatus =>
+        Boolean(item) &&
+        typeof item === 'object' &&
+        VALID_CLI_ACCOUNT_PROVIDERS.has(String((item as Record<string, unknown>).provider)),
+    )
+    .map((item) => structuredClone(item));
+}
+
+function sanitizeReasoningEffort(value: unknown): ReasoningEffort | undefined {
+  return typeof value === 'string' && VALID_REASONING_EFFORTS.has(value)
+    ? (value as ReasoningEffort)
+    : undefined;
+}
+
+function sanitizeDiskVolumes(value: unknown): DiskVolume[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out: DiskVolume[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const mount = asString(rec.mount);
+    const usedGb = asNumber(rec.usedGb);
+    const totalGb = asNumber(rec.totalGb);
+    if (mount !== undefined && usedGb !== undefined && totalGb !== undefined) {
+      const vol: DiskVolume = { mount, usedGb, totalGb };
+      const label = asString(rec.label);
+      if (label !== undefined) vol.label = label;
+      out.push(vol);
+    }
+  }
+  return out;
 }
 
 function aggregateOnlineCliAccounts(devices: readonly DeviceNode[]): CliAccountStatus[] {
@@ -321,6 +392,7 @@ function aggregateOnlineCliAccounts(devices: readonly DeviceNode[]): CliAccountS
   for (const device of devices) {
     if (device.status !== 'online' || !Array.isArray(device.cliAccounts)) continue;
     for (const acc of device.cliAccounts) {
+      if (!VALID_CLI_ACCOUNT_PROVIDERS.has(acc.provider)) continue;
       const existing = byProvider.get(acc.provider);
       if (!existing) {
         byProvider.set(acc.provider, structuredClone(acc));
@@ -343,15 +415,17 @@ function detectOnlineAccounts(devices: readonly DeviceNode[]): DetectedAccounts 
     const accounts = online.flatMap((d) => d.cliAccounts ?? []);
     return {
       claude: accounts.some((a) => a.provider === 'claude' && a.authenticated === true),
-      chatgpt: accounts.some((a) => a.provider === 'codex' && a.authenticated === true),
-      gemini: accounts.some((a) => a.provider === 'gemini' && a.authenticated === true),
+      codex: accounts.some((a) => a.provider === 'codex' && a.authenticated === true),
+      antigravity: accounts.some((a) => a.provider === 'antigravity' && a.authenticated === true),
       github: accounts.some((a) => a.provider === 'github' && a.authenticated === true),
     };
   }
   return {
     claude: online.some((d) => Array.isArray(d.cliProviders) && d.cliProviders.includes('claude')),
-    chatgpt: online.some((d) => Array.isArray(d.cliProviders) && d.cliProviders.includes('codex')),
-    gemini: online.some((d) => Array.isArray(d.cliProviders) && d.cliProviders.includes('gemini')),
+    codex: online.some((d) => Array.isArray(d.cliProviders) && d.cliProviders.includes('codex')),
+    antigravity: online.some(
+      (d) => Array.isArray(d.cliProviders) && d.cliProviders.includes('antigravity'),
+    ),
     github: online.some((d) => Array.isArray(d.tools) && d.tools.includes('gh')),
   };
 }
@@ -370,7 +444,7 @@ function syncAccountsFromDevices(
   }
 
   const after = detectOnlineAccounts(state.devices);
-  const keys: Array<keyof DetectedAccounts> = ['claude', 'chatgpt', 'gemini', 'github'];
+  const keys: Array<keyof DetectedAccounts> = ['claude', 'codex', 'antigravity', 'github'];
   for (const key of keys) {
     if (!after[key]) {
       state.settings.accounts[key] = false;
@@ -773,9 +847,10 @@ function applyEventInPlace(
         unread: asBoolean(raw.unread),
         pinned: asBoolean(raw.pinned),
         archived: asBoolean(raw.archived),
-        cliProvider: asString(raw.cliProvider) as Session['cliProvider'],
+        cliProvider: sanitizeCliProvider(raw.cliProvider),
         sandbox: asString(raw.sandbox) as Session['sandbox'],
         viewMode: asString(raw.viewMode) as SessionViewMode | undefined,
+        effort: sanitizeReasoningEffort(raw.effort),
       };
 
       const idx = state.sessions.findIndex((s) => s.id === id);
@@ -828,12 +903,14 @@ function applyEventInPlace(
         if (device !== undefined) session.device = device;
         const thread = asString(payload.thread);
         if (thread !== undefined) session.thread = thread;
-        const cliProvider = asString(payload.cliProvider) as Session['cliProvider'];
+        const cliProvider = sanitizeCliProvider(payload.cliProvider);
         if (cliProvider !== undefined) session.cliProvider = cliProvider;
         const sandbox = asString(payload.sandbox) as Session['sandbox'];
         if (sandbox !== undefined) session.sandbox = sandbox;
         const viewMode = asString(payload.viewMode) as SessionViewMode | undefined;
         if (viewMode !== undefined) session.viewMode = viewMode;
+        const effort = sanitizeReasoningEffort(payload.effort);
+        if (effort !== undefined) session.effort = effort;
       }
       break;
     }
@@ -871,14 +948,20 @@ function applyEventInPlace(
     case 'session.model.switched': {
       const session = state.sessions.find((s) => s.id === event.entityId);
       const nextModel = asString(payload.model);
-      if (session && nextModel) {
-        session.model = nextModel;
-        const cliProvider = asString(payload.cliProvider) as Session['cliProvider'];
+      const nextEffort = sanitizeReasoningEffort(payload.effort);
+      if (session && (nextModel || nextEffort !== undefined)) {
+        if (nextModel) {
+          session.model = nextModel;
+        }
+        if (nextEffort !== undefined) {
+          session.effort = nextEffort;
+        }
+        const cliProvider = sanitizeCliProvider(payload.cliProvider);
         if (cliProvider) session.cliProvider = cliProvider;
         if (asString(payload.state)) session.state = asString(payload.state)!;
         session.time = asString(payload.time) ?? shortTime;
 
-        if (session.thread) {
+        if (nextModel && session.thread) {
           const thread = state.threads.find((t) => t.id === session.thread);
           if (thread) thread.model = nextModel;
         }
@@ -1439,6 +1522,7 @@ function applyEventInPlace(
             time: asString(raw.time) ?? '09:00',
             channel: asString(raw.channel) ?? 'main',
             model: asString(raw.model) ?? state.settings.mainModel,
+            effort: sanitizeReasoningEffort(raw.effort),
             device: asString(raw.device) ?? state.settings.defaultDevice ?? 'local',
             notify: (asString(raw.notify) as ScheduleNotify | undefined) ?? 'found',
             until: (asString(raw.until) as ScheduleUntil | undefined) ?? 'never',
@@ -1476,6 +1560,8 @@ function applyEventInPlace(
         if (channel !== undefined) schedule.channel = channel;
         const model = asString(payload.model);
         if (model !== undefined) schedule.model = model;
+        const effort = sanitizeReasoningEffort(payload.effort);
+        if (effort !== undefined) schedule.effort = effort;
         const device = asString(payload.device);
         if (device !== undefined) schedule.device = device;
         const notify = asString(payload.notify) as ScheduleNotify | undefined;
@@ -1911,9 +1997,16 @@ function applyEventInPlace(
         payload.device && typeof payload.device === 'object'
           ? asRecord(payload.device)
           : payload;
+      const cloned = structuredClone(raw);
+      const sanitizedProviders = sanitizeCliProviders(cloned.cliProviders);
+      const sanitizedAccounts = sanitizeCliAccounts(cloned.cliAccounts);
+      const sanitizedDiskVolumes = sanitizeDiskVolumes(cloned.diskVolumes);
       const device = {
-        ...structuredClone(raw),
+        ...cloned,
         id: asString(raw.id) ?? event.entityId,
+        cliProviders: sanitizedProviders ?? [],
+        ...(sanitizedAccounts !== undefined ? { cliAccounts: sanitizedAccounts } : {}),
+        ...(sanitizedDiskVolumes !== undefined ? { diskVolumes: sanitizedDiskVolumes } : {}),
       } as DeviceNode;
       const idx = state.devices.findIndex((d) => d.id === device.id);
       if (idx >= 0) {
@@ -1943,6 +2036,10 @@ function applyEventInPlace(
         if (Array.isArray(payload.disk) && payload.disk.length === 2) {
           device.disk = [Number(payload.disk[0]), Number(payload.disk[1])];
         }
+        const diskVolumes = sanitizeDiskVolumes(payload.diskVolumes);
+        if (diskVolumes !== undefined) {
+          device.diskVolumes = diskVolumes;
+        }
         const latency = asString(payload.latency);
         if (latency !== undefined) device.latency = latency;
         const uptime = asString(payload.uptime);
@@ -1956,15 +2053,14 @@ function applyEventInPlace(
           device.tools = tools;
           affectsAccounts = true;
         }
-        const cliProviders = asStringArray(payload.cliProviders) as
-          | DeviceNode['cliProviders']
-          | undefined;
+        const cliProviders = sanitizeCliProviders(payload.cliProviders);
         if (cliProviders !== undefined) {
           device.cliProviders = cliProviders;
           affectsAccounts = true;
         }
-        if (Array.isArray(payload.cliAccounts)) {
-          device.cliAccounts = structuredClone(payload.cliAccounts as CliAccountStatus[]);
+        const cliAccounts = sanitizeCliAccounts(payload.cliAccounts);
+        if (cliAccounts !== undefined) {
+          device.cliAccounts = cliAccounts;
           affectsAccounts = true;
         }
         const repos = asStringArray(payload.repos);
@@ -1984,11 +2080,17 @@ function applyEventInPlace(
     }
 
     case 'integration.toggled': {
+      if (asBoolean(payload.deleted) === true || asBoolean(payload.removed) === true) {
+        state.integrations = state.integrations.filter((it) => it.id !== event.entityId);
+        break;
+      }
       const item = state.integrations.find((it) => it.id === event.entityId);
       if (item) {
         item.on = asBoolean(payload.on) ?? !item.on;
         const name = asString(payload.name);
         if (name !== undefined) item.name = name;
+        const desc = asString(payload.desc);
+        if (desc !== undefined) item.desc = desc;
         const where = asStringArray(payload.where);
         if (where !== undefined) item.where = where;
       }
@@ -2005,6 +2107,7 @@ function applyEventInPlace(
         id,
         cat: (asString(raw.cat) as IntegrationCategory | undefined) ?? 'mcp',
         name: asString(raw.name) ?? id,
+        desc: asString(raw.desc),
         icon: asString(raw.icon) ?? 'plug',
         where: asStringArray(raw.where) ?? [],
         on: asBoolean(raw.on) ?? true,
@@ -2023,8 +2126,39 @@ function applyEventInPlace(
         payload.patch && typeof payload.patch === 'object'
           ? asRecord(payload.patch)
           : payload;
-      const sanitizedPatch = { ...rawPatch };
+      const sanitizedPatch = structuredClone(rawPatch);
       delete sanitizedPatch.sandbox;
+
+      if (sanitizedPatch.mainEffort !== undefined) {
+        const effort = sanitizeReasoningEffort(sanitizedPatch.mainEffort);
+        if (effort !== undefined) sanitizedPatch.mainEffort = effort;
+        else delete sanitizedPatch.mainEffort;
+      }
+      if (sanitizedPatch.hiddenAgents !== undefined) {
+        const hiddenAgents = asStringArray(sanitizedPatch.hiddenAgents);
+        if (hiddenAgents !== undefined) sanitizedPatch.hiddenAgents = hiddenAgents;
+        else delete sanitizedPatch.hiddenAgents;
+      }
+      if (sanitizedPatch.hiddenModels !== undefined) {
+        const hiddenModels = asStringArray(sanitizedPatch.hiddenModels);
+        if (hiddenModels !== undefined) sanitizedPatch.hiddenModels = hiddenModels;
+        else delete sanitizedPatch.hiddenModels;
+      }
+      if (
+        sanitizedPatch.accounts &&
+        typeof sanitizedPatch.accounts === 'object' &&
+        !Array.isArray(sanitizedPatch.accounts)
+      ) {
+        const rawAcc = sanitizedPatch.accounts as Record<string, unknown>;
+        const cleanAcc: Record<string, boolean> = {};
+        for (const key of ['claude', 'codex', 'antigravity', 'github'] as const) {
+          if (typeof rawAcc[key] === 'boolean') {
+            cleanAcc[key] = rawAcc[key];
+          }
+        }
+        sanitizedPatch.accounts = cleanAcc;
+      }
+
       deepMergePlain(
         state.settings as unknown as Record<string, unknown>,
         sanitizedPatch,
@@ -2090,20 +2224,75 @@ function applyEventInPlace(
           payload.modelPrices as Record<string, ModelPrice>,
         );
       }
-      if (Array.isArray(payload.cliAccounts)) {
-        const accounts = structuredClone(payload.cliAccounts as CliAccountStatus[]);
-        state.cliAccounts = accounts;
+      const sanitizedAccounts = sanitizeCliAccounts(payload.cliAccounts);
+      if (sanitizedAccounts !== undefined) {
+        state.cliAccounts = sanitizedAccounts;
         state.settings.accounts = {
-          claude: accounts.some((a) => a.provider === 'claude' && a.authenticated === true),
-          chatgpt: accounts.some((a) => a.provider === 'codex' && a.authenticated === true),
-          gemini: accounts.some((a) => a.provider === 'gemini' && a.authenticated === true),
-          github: accounts.some((a) => a.provider === 'github' && a.authenticated === true),
+          claude: sanitizedAccounts.some(
+            (a) => a.provider === 'claude' && a.authenticated === true,
+          ),
+          codex: sanitizedAccounts.some(
+            (a) => a.provider === 'codex' && a.authenticated === true,
+          ),
+          antigravity: sanitizedAccounts.some(
+            (a) => a.provider === 'antigravity' && a.authenticated === true,
+          ),
+          github: sanitizedAccounts.some(
+            (a) => a.provider === 'github' && a.authenticated === true,
+          ),
         };
       }
       if (payload.mode === 'live' || payload.mode === 'empty') {
         state.mode = payload.mode as WorkspaceMode;
       }
       reconcileSelectedModels(state);
+      break;
+    }
+
+    case 'benchmark.score.set': {
+      const benchId =
+        asString(payload.benchmarkId) ?? asString(payload.domain) ?? event.entityId;
+      const modelId = asString(payload.modelId);
+      const fetchedAt = asString(payload.fetchedAt) ?? event.ts;
+      const sourceLabel = asString(payload.source) ?? asString(payload.src) ?? '手动录入';
+
+      if (modelId && benchId) {
+        if (payload.score === null) {
+          const existing = state.benchmarks[benchId];
+          if (existing) {
+            delete existing.scores[modelId];
+            existing.fetchedAt = fetchedAt;
+          }
+          state.settings.benchmarks.updatedAt = fetchedAt;
+        } else {
+          const score = asNumber(payload.score);
+          if (score !== undefined) {
+            if (!state.benchmarks[benchId]) {
+              const domainDef = state.benchmarkDomains.find((d) => d.id === benchId);
+              state.benchmarks[benchId] = {
+                id: benchId,
+                name: asString(payload.name) ?? domainDef?.name ?? benchId,
+                what: asString(payload.what) ?? '',
+                src: sourceLabel,
+                unit: payload.unit === 'Elo' ? 'Elo' : '%',
+                scores: {},
+                verified: asBoolean(payload.verified) ?? true,
+              };
+            }
+            const bench = state.benchmarks[benchId];
+            bench.scores[modelId] = score;
+            bench.src = sourceLabel;
+            bench.fetchedAt = fetchedAt;
+            if (typeof payload.sourceUrl === 'string') {
+              bench.sourceUrl = payload.sourceUrl;
+            }
+            if (typeof payload.verified === 'boolean') {
+              bench.verified = payload.verified;
+            }
+            state.settings.benchmarks.updatedAt = fetchedAt;
+          }
+        }
+      }
       break;
     }
 
@@ -2199,6 +2388,8 @@ function applyEventInPlace(
         }
         const manualModel = asString(payload.manualModel);
         if (manualModel !== undefined) existing.manualModel = manualModel;
+        const effort = sanitizeReasoningEffort(payload.effort);
+        if (effort !== undefined) existing.effort = effort;
         if (payload.weights && typeof payload.weights === 'object') {
           existing.weights = structuredClone(payload.weights as Record<string, number>);
         }
@@ -2218,6 +2409,7 @@ function applyEventInPlace(
           strategy: (asString(payload.strategy) as RoutingStrategy | undefined) ?? 'strongest',
           tolerancePct: asNumber(payload.tolerancePct) ?? 10,
           manualModel: asString(payload.manualModel) ?? 'auto',
+          effort: sanitizeReasoningEffort(payload.effort),
           weights:
             payload.weights && typeof payload.weights === 'object'
               ? structuredClone(payload.weights as Record<string, number>)

@@ -10,6 +10,7 @@ import type {
   EventActor,
   KernelContext,
   OrchestratorEngine,
+  ReasoningEffort,
   ScheduleItem,
   WorkerJob,
   WorkspaceSnapshot,
@@ -19,6 +20,7 @@ import { projectWorkerStream } from './egress-filter.js';
 import { classifyIntent, type IntentClassification } from './intent-router.js';
 import {
   buildExecutionPlan,
+  resolveModelEffort,
   rewriteRoutingRuleFromGuide,
   selectModelForTask,
   selectWorkerDevice,
@@ -366,6 +368,12 @@ export class RouterBotV1Engine implements OrchestratorEngine {
       });
 
       if (this.autoDispatchJobs && thread && sessionId) {
+        const activeSession = snapshot.sessions.find((s) => s.id === sessionId);
+        const modelDef = snapshot.models.find((m) => m.id === thread.model);
+        const effort = resolveModelEffort(
+          activeSession?.effort ?? snapshot.settings.mainEffort ?? 'high',
+          modelDef?.supportedEfforts,
+        );
         await this.dispatchSessionTurn({
           ctx,
           snapshot,
@@ -374,6 +382,7 @@ export class RouterBotV1Engine implements OrchestratorEngine {
           threadId: thread.id,
           sessionId,
           modelId: thread.model,
+          effort,
           deviceId: thread.device,
           prompt: text,
           time: nowTime,
@@ -503,6 +512,7 @@ export class RouterBotV1Engine implements OrchestratorEngine {
             state: '开始执行',
             cliProvider: plan.model.cliProvider,
             sandbox: 'workspace-write',
+            ...(plan.model.effort ? { effort: plan.model.effort } : {}),
           },
           transcript: [
             {
@@ -559,6 +569,7 @@ export class RouterBotV1Engine implements OrchestratorEngine {
         threadId,
         sessionId,
         modelId: plan.model.modelId,
+        effort: plan.model.effort,
         deviceId: plan.device.deviceId,
         prompt: text,
         time: nowTime,
@@ -574,6 +585,7 @@ export class RouterBotV1Engine implements OrchestratorEngine {
     threadId: string;
     sessionId: string;
     modelId: string;
+    effort?: ReasoningEffort;
     deviceId: string;
     prompt: string;
     time: string;
@@ -585,6 +597,12 @@ export class RouterBotV1Engine implements OrchestratorEngine {
       activeThreadId: params.threadId,
     });
 
+    const modelDef = params.snapshot.models.find((m) => m.id === params.modelId);
+    const resolvedEffort = resolveModelEffort(
+      params.effort ?? params.snapshot.settings.mainEffort ?? 'high',
+      modelDef?.supportedEfforts,
+    );
+
     const job: WorkerJob = {
       id: `job-${params.sessionId}-${crypto.randomBytes(3).toString('hex')}`,
       kind: 'cli.turn',
@@ -594,6 +612,7 @@ export class RouterBotV1Engine implements OrchestratorEngine {
       sandbox: 'workspace-write',
       payload: {
         model: params.modelId,
+        effort: resolvedEffort,
         prompt: params.prompt,
         systemPrompt: channelContext.systemPrompt,
       },

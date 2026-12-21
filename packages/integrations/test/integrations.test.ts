@@ -19,11 +19,13 @@ import {
   McpClientHost,
   ReleaseManager,
   canUpdateNow,
+  checkForAppUpdate,
   compareSemver,
   computeSha256,
   createIntegrationsGateway,
   evaluateApprovalAction,
   evaluateMergeGate,
+  extractSemverFromAssetName,
   isReleaseNewer,
   mapGhChecksToCiRun,
   parseSha256Sums,
@@ -600,6 +602,114 @@ describe('ReleaseManager (idle gating, rollback, GitHub check, SHA-256)', () => 
     expect(res.lastCheckedAt).toBeTruthy();
     expect(res.releases).toHaveLength(1);
     expect(mgr.getState().availableSha256).toBe(expectedHash);
+  });
+
+  it('handles v0.1.0 -> pr-3 upgrade picking highest semver asset (0.1.1 over 0.1.0) with SHA256', async () => {
+    expect(extractSemverFromAssetName('Dynamicode_0.1.1_x64-setup.exe')).toBe('0.1.1');
+    expect(extractSemverFromAssetName('Dynamicode_0.1.0_x64-setup.exe')).toBe('0.1.0');
+    expect(extractSemverFromAssetName('Dynamicode_0.1.1-beta.2_aarch64.dmg')).toBe('0.1.1-beta.2');
+
+    const sha010 = computeSha256('installer-0.1.0');
+    const sha011 = computeSha256('installer-0.1.1');
+
+    const mockFetch: FetchLike = async (input) => {
+      const url = String(input);
+      if (url.includes('/releases?per_page=15')) {
+        return {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          json: async () => [
+            {
+              tag_name: 'pr-3',
+              name: 'PR #3 Build',
+              html_url: `https://github.com/${DEFAULT_RELEASE_REPO}/releases/tag/pr-3`,
+              draft: false,
+              prerelease: true,
+              published_at: '2026-12-21T09:00:00Z',
+              body: '- Upgrade to 0.1.1 (#3)',
+              assets: [
+                // Intentionally put older 0.1.0 asset FIRST to ensure highest semver wins
+                {
+                  name: 'Dynamicode_0.1.0_x64-setup.exe',
+                  size: 10_000,
+                  browser_download_url:
+                    'https://objects.example.test/pr-3/Dynamicode_0.1.0_x64-setup.exe',
+                },
+                {
+                  name: 'Dynamicode_0.1.1_x64-setup.exe',
+                  size: 12_345,
+                  browser_download_url:
+                    'https://objects.example.test/pr-3/Dynamicode_0.1.1_x64-setup.exe',
+                },
+                {
+                  name: 'SHA256SUMS.txt',
+                  size: 200,
+                  browser_download_url: 'https://objects.example.test/pr-3/SHA256SUMS.txt',
+                },
+              ],
+            },
+          ],
+        };
+      }
+      if (url.endsWith('SHA256SUMS.txt')) {
+        return {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          json: async () => ({}),
+          text: async () =>
+            `${sha010}  Dynamicode_0.1.0_x64-setup.exe\n${sha011}  Dynamicode_0.1.1_x64-setup.exe\n`,
+        };
+      }
+      return { ok: false, status: 404, statusText: 'Not Found', json: async () => ({}) };
+    };
+
+    const res = await checkForAppUpdate({
+      currentVersion: '0.1.0',
+      channel: 'beta',
+      platform: 'win32',
+      arch: 'x64',
+      fetchImpl: mockFetch,
+    });
+
+    expect(res.online).toBe(true);
+    expect(res.hasUpdate).toBe(true);
+    expect(res.updateAvailable).toBe(true);
+    expect(res.latestVersion).toBe('0.1.1');
+    expect(res.availableVersion).toBe('0.1.1');
+    expect(res.availableTag).toBe('pr-3');
+    expect(res.availableAssetName).toBe('Dynamicode_0.1.1_x64-setup.exe');
+    expect(res.availableAssetSize).toBe(12_345);
+    expect(res.availableDownloadUrl).toBe(
+      'https://objects.example.test/pr-3/Dynamicode_0.1.1_x64-setup.exe',
+    );
+    expect(res.availableSha256).toBe(sha011);
+
+    // Even when currentBuildTag is already 'pr-3' from an earlier 0.1.0 build, 0.1.1 > 0.1.0 still triggers update!
+    const sameTagRes = await checkForAppUpdate({
+      currentVersion: '0.1.0',
+      currentBuildTag: 'pr-3',
+      channel: 'beta',
+      platform: 'win32',
+      arch: 'x64',
+      fetchImpl: mockFetch,
+    });
+    expect(sameTagRes.hasUpdate).toBe(true);
+    expect(sameTagRes.latestVersion).toBe('0.1.1');
+    expect(sameTagRes.availableAssetName).toBe('Dynamicode_0.1.1_x64-setup.exe');
+
+    // Once upgraded to 0.1.1 on pr-3, no further update is reported
+    const upToDateRes = await checkForAppUpdate({
+      currentVersion: '0.1.1',
+      currentBuildTag: 'pr-3',
+      channel: 'beta',
+      platform: 'win32',
+      arch: 'x64',
+      fetchImpl: mockFetch,
+    });
+    expect(upToDateRes.hasUpdate).toBe(false);
+    expect(upToDateRes.updateAvailable).toBe(false);
   });
 
   it('streams installer download, verifies SHA-256, and deletes file on mismatch', async () => {

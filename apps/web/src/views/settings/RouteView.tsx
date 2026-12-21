@@ -6,6 +6,7 @@ import {
 } from '@dynamic/protocol';
 import { Icon } from '../../components/Icons';
 import {
+  EffortPicker,
   MainHeader,
   PopoverMenuItem,
   RankModelPicker,
@@ -482,6 +483,7 @@ const RouteCategoryDetail: React.FC<RouteCategoryDetailProps> = ({ snapshot, rul
   const canAddBench = Object.keys(snapshot.benchmarks).some(
     (bId) => !(bId in rule.weights),
   );
+  const activeRuleModelDef = snapshot.models.find((m) => m.id === resolved.modelId);
 
   return (
     <>
@@ -506,6 +508,12 @@ const RouteCategoryDetail: React.FC<RouteCategoryDetailProps> = ({ snapshot, rul
                 }
                 onClick={(e) => openPickMenu(e.currentTarget)}
               />
+              <EffortPicker
+                value={rule.effort ?? 'high'}
+                supported={activeRuleModelDef?.supportedEfforts}
+                onChange={(effort) => void updateRule({ effort })}
+                compact
+              />
             </>
           ) : (
             <button
@@ -513,7 +521,7 @@ const RouteCategoryDetail: React.FC<RouteCategoryDetailProps> = ({ snapshot, rul
               className="btn primary"
               onClick={() => navigate('#/settings/account')}
             >
-              前往账号与原生 CLI 登录
+              前往 Coding Agent 登录
             </button>
           )
         }
@@ -714,7 +722,7 @@ const RouteCategoryDetail: React.FC<RouteCategoryDetailProps> = ({ snapshot, rul
                     <tr>
                       <td colSpan={weightEntries.length + 4}>
                         <div className="empty">
-                          尚未检测到已登录的原生 CLI 模型，请先前往「账号与原生 CLI」登录。
+                          尚未检测到已登录的 Coding Agent 模型，请先前往「Coding Agent」登录。
                         </div>
                       </td>
                     </tr>
@@ -965,7 +973,42 @@ export const RouteView: React.FC<RouteViewProps> = ({ snapshot, subSegment }) =>
   }, [snapshot.cliAccounts, snapshot.devices]);
 
   const providerDisplayName = (p: string) =>
-    p === 'claude' ? 'Claude' : p === 'codex' ? 'Codex' : p === 'gemini' ? 'Gemini' : p;
+    p === 'claude'
+      ? 'Claude Code'
+      : p === 'codex'
+        ? 'Codex'
+        : p === 'antigravity'
+          ? 'Antigravity（反重力）'
+          : p;
+
+  const hiddenAgents = new Set(snapshot.settings.hiddenAgents ?? []);
+  const hiddenModels = new Set(snapshot.settings.hiddenModels ?? []);
+  const vendorToAgent = (vendor: string) =>
+    vendor === 'anthropic'
+      ? 'claude'
+      : vendor === 'openai'
+        ? 'codex'
+        : vendor === 'antigravity' || vendor === 'google'
+          ? 'antigravity'
+          : vendor;
+
+  const visibleSnapshotModels = snapshot.models.filter(
+    (m) =>
+      !hiddenModels.has(m.id) &&
+      !hiddenAgents.has(vendorToAgent(m.vendor)) &&
+      !hiddenAgents.has(m.vendor),
+  );
+  const filteredRankSnapshot = useMemo(
+    () => ({
+      models: visibleSnapshotModels,
+      benchmarks: snapshot.benchmarks,
+      modelPrices: snapshot.modelPrices,
+    }),
+    [visibleSnapshotModels, snapshot.benchmarks, snapshot.modelPrices],
+  );
+  const mainModelDef = snapshot.models.find(
+    (m) => m.id === snapshot.settings.mainModel,
+  );
 
   if (snapshot.models.length === 0) {
     return (
@@ -993,21 +1036,21 @@ export const RouteView: React.FC<RouteViewProps> = ({ snapshot, subSegment }) =>
             <div className="section">
               <div className="card pad" style={{ padding: '32px 24px', textAlign: 'center' }}>
                 <div className="serif" style={{ fontSize: 20, fontWeight: 600, marginBottom: 8 }}>
-                  尚未检测到已登录的原生 CLI 模型
+                  尚未检测到已登录的 Coding Agent 模型
                 </div>
                 <p
                   className="muted"
                   style={{ maxWidth: 480, margin: '0 auto 18px', fontSize: 14, lineHeight: 1.65 }}
                 >
-                  Dynamicode 仅展示并调度你本机已安装且已完成官方登录的 CLI 厂商模型，绝不虚构或预填未登录厂商的模型。
+                  Dynamicode 仅展示并调度你本机已安装且已完成官方登录的 Coding Agent 模型，绝不虚构或预填未登录厂商的模型。
                 </p>
                 <button
                   type="button"
                   className="btn primary"
                   onClick={() => navigate('#/settings/account')}
                 >
-                  <Icon name="user" size="sm" />
-                  前往账号与原生 CLI 检测登录
+                  <Icon name="bot" size="sm" />
+                  前往 Coding Agent 检测登录
                 </button>
               </div>
             </div>
@@ -1067,7 +1110,7 @@ export const RouteView: React.FC<RouteViewProps> = ({ snapshot, subSegment }) =>
 
       <div className="main-body scroll">
         <div className="page narrow" style={{ paddingTop: 0 }}>
-          {/* Active Authenticated CLI Providers Banner */}
+          {/* Active Authenticated Coding Agent Banner */}
           <div className="section">
             <div className="card row" style={{ padding: '10px 14px' }}>
               <span className="tag add" style={{ fontWeight: 600 }}>
@@ -1081,8 +1124,8 @@ export const RouteView: React.FC<RouteViewProps> = ({ snapshot, subSegment }) =>
                           ? `${providerDisplayName(a.provider)} (${a.label})`
                           : providerDisplayName(a.provider),
                       )
-                      .join('、')} · 仅展示已登录厂商的真实模型（共 ${snapshot.models.length} 个）`
-                  : `仅展示已同步的真实模型（共 ${snapshot.models.length} 个）`}
+                      .join('、')} · 可用模型 ${visibleSnapshotModels.length} / ${snapshot.models.length}`
+                  : `仅展示已同步的真实模型（可用 ${visibleSnapshotModels.length} / ${snapshot.models.length}）`}
               </span>
               <button
                 type="button"
@@ -1090,7 +1133,7 @@ export const RouteView: React.FC<RouteViewProps> = ({ snapshot, subSegment }) =>
                 style={{ fontSize: 13 }}
                 onClick={() => navigate('#/settings/account')}
               >
-                管理账号
+                管理 Coding Agent
                 <Icon name="right" size="xs" />
               </button>
             </div>
@@ -1102,22 +1145,31 @@ export const RouteView: React.FC<RouteViewProps> = ({ snapshot, subSegment }) =>
               <span className="section-title">主 Bot</span>
             </div>
             <div className="rows">
-              <div className="r">
+              <div className="r" style={{ paddingTop: 10, paddingBottom: 10, flexWrap: 'wrap' }}>
                 <div className="col grow">
                   <span className="lbl">主 Bot 用的模型</span>
                   <span className="muted" style={{ fontSize: 12.5 }}>
                     主 Bot 只负责对话与调度；这是修改主 Bot 模型的唯一入口
                   </span>
                 </div>
-                <SelectButton
-                  boxed
-                  label={
-                    snapshot.settings.mainModel
-                      ? getModelName(snapshot.settings.mainModel)
-                      : '未选择模型'
-                  }
-                  onClick={(e) => openMainModelMenu(e.currentTarget)}
-                />
+                <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                  <SelectButton
+                    boxed
+                    label={
+                      snapshot.settings.mainModel
+                        ? getModelName(snapshot.settings.mainModel)
+                        : '未选择模型'
+                    }
+                    onClick={(e) => openMainModelMenu(e.currentTarget)}
+                  />
+                  <EffortPicker
+                    value={snapshot.settings.mainEffort ?? 'high'}
+                    supported={mainModelDef?.supportedEfforts}
+                    onChange={(mainEffort) =>
+                      void dispatchAction('settings.update', { mainEffort })
+                    }
+                  />
+                </div>
               </div>
             </div>
           </div>
@@ -1129,7 +1181,10 @@ export const RouteView: React.FC<RouteViewProps> = ({ snapshot, subSegment }) =>
             </div>
             <div className="rows">
               {rules.map((rule) => {
-                const resolved = resolveRouteModel(rule, snapshot);
+                const resolved = resolveRouteModel(rule, filteredRankSnapshot);
+                const ruleModelDef = snapshot.models.find(
+                  (m) => m.id === resolved.modelId,
+                );
                 const stratLabel = rule.strategy === 'strongest' ? '要最强' : '兼顾成本';
                 const btnLabel = resolved.isManual
                   ? `${resolved.modelName} · 手动`
@@ -1142,17 +1197,32 @@ export const RouteView: React.FC<RouteViewProps> = ({ snapshot, subSegment }) =>
                   <div
                     key={rule.id}
                     className="r click"
+                    style={{ flexWrap: 'wrap', paddingTop: 8, paddingBottom: 8 }}
                     onClick={() => navigate(`#/settings/route/${rule.id}`)}
                   >
                     <span className="lbl">{rule.name}</span>
                     <span className={`tag ${rule.strategy === 'strongest' ? '' : 'blue'}`}>
                       {stratLabel}
                     </span>
-                    <SelectButton
-                      boxed
-                      label={btnLabel}
-                      onClick={(e) => openRuleModelMenu(e, rule)}
-                    />
+                    <div
+                      className="row"
+                      style={{ gap: 8 }}
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <SelectButton
+                        boxed
+                        label={btnLabel}
+                        onClick={(e) => openRuleModelMenu(e, rule)}
+                      />
+                      <EffortPicker
+                        value={rule.effort ?? 'high'}
+                        supported={ruleModelDef?.supportedEfforts}
+                        onChange={(effort) =>
+                          void dispatchAction('route.update', { id: rule.id, effort })
+                        }
+                        compact
+                      />
+                    </div>
                     <span className="muted" style={{ display: 'grid' }}>
                       <Icon name="right" size="xs" />
                     </span>

@@ -2,6 +2,7 @@ import path from 'node:path';
 import { z } from 'zod';
 import {
   HandoffPacketSchema,
+  ReasoningEffortSchema,
   SandboxModeSchema,
   WorkerJobKindSchema,
   WorkerJobResultSchema,
@@ -15,6 +16,7 @@ import {
 } from '@dynamic/protocol';
 import {
   discoverNodeCapabilities,
+  sampleDiskVolumes,
   sampleSystemMetrics,
   type CapabilitiesDiscoveryOptions,
   type DiscoveredCapabilities,
@@ -455,8 +457,22 @@ export class WorkerDaemon {
       cpu: metrics.cpu,
       mem: metrics.mem,
       disk: metrics.disk,
+      diskVolumes: metrics.diskVolumes ?? this.device.diskVolumes,
       uptime: metrics.uptime,
     };
+
+    // Refresh multi-disk volumes asynchronously in background for subsequent heartbeats
+    void sampleDiskVolumes(this.defaultCwd, { env: this.capabilitiesOptions.env })
+      .then((agg) => {
+        if (this.device) {
+          this.device = {
+            ...this.device,
+            disk: agg.diskGb,
+            diskVolumes: agg.diskVolumes,
+          };
+        }
+      })
+      .catch(() => {});
 
     return this.sendMessage({
       type: 'ws:worker.heartbeat',
@@ -464,6 +480,7 @@ export class WorkerDaemon {
       cpu: metrics.cpu,
       mem: metrics.mem,
       disk: metrics.disk,
+      ...(this.device.diskVolumes ? { diskVolumes: this.device.diskVolumes } : {}),
       latency: this.device.latency,
     });
   }
@@ -824,6 +841,8 @@ export class WorkerDaemon {
           const provider = readString(p, 'provider') as CliProviderKind | undefined;
           const cwd = readString(p, 'cwd') ?? repoRoot;
           const sandbox = (readString(p, 'sandbox') ?? job.sandbox ?? 'workspace-write') as WorkerJob['sandbox'];
+          const effortRaw = readString(p, 'effort');
+          const effort = effortRaw ? ReasoningEffortSchema.parse(effortRaw) : undefined;
           const handoffPacket =
             p.handoffPacket !== undefined
               ? HandoffPacketSchema.parse(p.handoffPacket)
@@ -842,6 +861,7 @@ export class WorkerDaemon {
               prompt,
               cwd,
               sandbox,
+              effort,
               systemPrompt: readString(p, 'systemPrompt'),
               handoffPacket,
               resumeSessionId: readString(p, 'resumeSessionId'),

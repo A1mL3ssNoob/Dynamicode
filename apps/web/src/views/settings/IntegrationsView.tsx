@@ -1,10 +1,11 @@
-import React from 'react';
-import type { IntegrationItem, WorkspaceSnapshot } from '@dynamic/protocol';
+import React, { useState } from 'react';
+import type { CliAccountStatus, IntegrationItem, WorkspaceSnapshot } from '@dynamic/protocol';
 import { Icon } from '../../components/Icons';
 import {
   MainHeader,
   PanelToggleBtn,
   RightPanelHeader,
+  StatusBadge,
   ToggleSwitch,
 } from '../../components/Primitives';
 import { useApp } from '../../store/AppContext';
@@ -14,48 +15,49 @@ export interface IntegrationsViewProps {
   category?: string;
 }
 
-type IntegrationTabId = 'all' | 'code-ci' | 'db-monitor' | 'mcp' | 'other';
-
-const INT_TABS: Array<{ id: IntegrationTabId; label: string }> = [
-  { id: 'all', label: '全部' },
-  { id: 'code-ci', label: '代码与 CI' },
-  { id: 'db-monitor', label: '数据库与监控' },
-  { id: 'mcp', label: 'MCP 服务器' },
-  { id: 'other', label: '其他' },
-];
-
 const APPROVAL_LEVELS = [
   { l: 'L0', name: '自动执行', text: '只读查询、隔离 worktree 里的本地提交' },
   { l: 'L1', name: '做完告诉我', text: '推送 agent/* 分支、创建 Draft PR' },
   { l: 'L2', name: '先问我', text: '合并到 main、强推、删除分支、对外发布' },
 ];
 
-function isDbOrMonitor(item: IntegrationItem): boolean {
-  const id = item.id.toLowerCase();
-  const text = `${item.name} ${item.where.join(' ')}`.toLowerCase();
-  return (
-    id.includes('postgres') ||
-    id.includes('sentry') ||
-    id.includes('supabase') ||
-    id.includes('datadog') ||
-    /postgres|sentry|supabase|datadog|数据库|监控|报错/.test(text)
+function resolveGitHubAccount(snapshot: WorkspaceSnapshot): {
+  authenticated: boolean;
+  installed: boolean;
+  accountLabel?: string;
+  hosts: string[];
+} {
+  const onlineDevices = snapshot.devices.filter((d) => d.status !== 'offline');
+  const entries: Array<{ status: CliAccountStatus; host?: string }> = [];
+
+  for (const s of snapshot.cliAccounts ?? []) {
+    if (s.provider === 'github') entries.push({ status: s });
+  }
+  for (const d of onlineDevices) {
+    for (const s of d.cliAccounts ?? []) {
+      if (s.provider === 'github') entries.push({ status: s, host: d.name });
+    }
+  }
+
+  const best =
+    entries.find((e) => e.status.authenticated)?.status ??
+    entries.find((e) => e.status.installed)?.status ??
+    entries[0]?.status;
+
+  const hosts = Array.from(
+    new Set(
+      entries
+        .filter((e) => e.status.installed && e.host)
+        .map((e) => e.host as string),
+    ),
   );
-}
 
-function primaryGroupOf(item: IntegrationItem): Exclude<IntegrationTabId, 'all'> {
-  if (item.cat === 'ci' || item.cat === 'cli' || item.id === 'gh-hook') return 'code-ci';
-  if (isDbOrMonitor(item)) return 'db-monitor';
-  if (item.cat === 'mcp') return 'mcp';
-  return 'other';
-}
-
-function resolveTab(raw?: string): IntegrationTabId {
-  if (!raw) return 'all';
-  if (raw === 'code-ci' || raw === 'ci' || raw === 'cli') return 'code-ci';
-  if (raw === 'db-monitor') return 'db-monitor';
-  if (raw === 'mcp') return 'mcp';
-  if (raw === 'other' || raw === 'hook') return 'other';
-  return 'all';
+  return {
+    authenticated: Boolean(best?.authenticated),
+    installed: Boolean(best?.installed || hosts.length > 0),
+    accountLabel: best?.accountLabel,
+    hosts,
+  };
 }
 
 export const IntegrationsRightPanel: React.FC = () => {
@@ -96,12 +98,10 @@ export const IntegrationsRightPanel: React.FC = () => {
 
 export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
   snapshot,
-  category,
 }) => {
   const {
     canBack,
     goBack,
-    navigate,
     openModal,
     dispatchAction,
     showToast,
@@ -111,7 +111,21 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
     mobileListOpen,
   } = useApp();
 
-  const activeTab = resolveTab(category);
+  const [rescanning, setRescanning] = useState(false);
+
+  const githubAccount = resolveGitHubAccount(snapshot);
+  const githubItem = snapshot.integrations.find((i) => i.id === 'github');
+  const ghActionsItem = snapshot.integrations.find((i) => i.id === 'gh-actions');
+  const mcpItems = snapshot.integrations.filter(
+    (i) => i.cat === 'mcp' && i.id !== 'github-mcp' && i.id !== 'sentry' && i.id !== 'postgres',
+  );
+  // Keep any user-added or enabled MCP servers cleanly
+  const customMcpItems = snapshot.integrations.filter(
+    (i) =>
+      i.cat === 'mcp' &&
+      (i.on || i.where.length > 0 || !['github-mcp', 'sentry', 'postgres'].includes(i.id)),
+  );
+  const visibleMcpServers = customMcpItems.length > 0 ? customMcpItems : mcpItems;
 
   const handleToggle = async (item: IntegrationItem, nextOn: boolean) => {
     const res = await dispatchAction('integration.toggle', {
@@ -123,30 +137,30 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
     }
   };
 
-  const groupsToRender: Array<{ id: string; title: string; items: IntegrationItem[] }> = (() => {
-    const all = snapshot.integrations;
-    if (activeTab === 'all') {
-      return [
-        { id: 'code-ci', title: '代码与 CI', items: all.filter((i) => primaryGroupOf(i) === 'code-ci') },
-        { id: 'db-monitor', title: '数据库与监控', items: all.filter((i) => primaryGroupOf(i) === 'db-monitor') },
-        { id: 'mcp', title: 'MCP 服务器', items: all.filter((i) => primaryGroupOf(i) === 'mcp') },
-        { id: 'other', title: '其他', items: all.filter((i) => primaryGroupOf(i) === 'other') },
-      ].filter((g) => g.items.length > 0);
+  const handleRemoveMcp = async (item: IntegrationItem) => {
+    const res = await dispatchAction('integration.remove', { id: item.id });
+    if (res.ok && !res.toast) {
+      showToast(`已移除 ${item.name}`);
     }
-    if (activeTab === 'mcp') {
-      return [{ id: 'mcp', title: 'MCP 服务器', items: all.filter((i) => i.cat === 'mcp') }];
+  };
+
+  const handleRescanGitHub = async () => {
+    if (rescanning) return;
+    setRescanning(true);
+    const targetDevice =
+      snapshot.devices.find((d) => d.status === 'online')?.id ?? 'auto';
+    const res = await dispatchAction('device.rescan', { id: targetDevice });
+    setRescanning(false);
+    if (res.ok && !res.toast) {
+      showToast('已重新检测 GitHub 账号授权状态');
     }
-    if (activeTab === 'code-ci') {
-      const ciProviders = all.filter((i) => i.cat === 'ci');
-      const codeTools = all.filter((i) => i.cat === 'cli' || i.id === 'gh-hook');
-      return [
-        { id: 'ci-providers', title: 'CI 提供商', items: ciProviders },
-        { id: 'code-cli', title: '本地 CLI 与代码钩子', items: codeTools },
-      ].filter((g) => g.items.length > 0);
-    }
-    const label = INT_TABS.find((t) => t.id === activeTab)?.label ?? '集成';
-    return [{ id: activeTab, title: label, items: all.filter((i) => primaryGroupOf(i) === activeTab) }];
-  })();
+  };
+
+  const githubEnabled = githubAccount.authenticated
+    ? Boolean(githubItem ? githubItem.on : snapshot.settings.accounts.github)
+    : false;
+
+  const ghActionsEnabled = Boolean(ghActionsItem?.on);
 
   return (
     <>
@@ -155,20 +169,7 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
         onBack={() => goBack()}
         showMobileListToggle
         onMobileListToggle={() => setMobileListOpen(!mobileListOpen)}
-        left={
-          <div className="seg head-seg">
-            {INT_TABS.map((t) => (
-              <button
-                key={t.id}
-                type="button"
-                className={t.id === activeTab ? 'on' : ''}
-                onClick={() => navigate(`#/settings/integrations/${t.id}`)}
-              >
-                {t.label}
-              </button>
-            ))}
-          </div>
-        }
+        left={<span className="head-title">集成</span>}
         right={
           <>
             <button
@@ -177,7 +178,7 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
               onClick={() => openModal('connectInt')}
             >
               <Icon name="plus" size="sm" />
-              添加集成 / MCP Server
+              添加 MCP Server
             </button>
             <PanelToggleBtn
               open={Boolean(rightPanel.integrations)}
@@ -188,60 +189,224 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
       />
 
       <div className="main-body scroll">
-        <div className="page" style={{ paddingTop: 0 }}>
-          {groupsToRender.length === 0 ? (
-            <div className="empty">
-              <div className="serif">该分类暂无集成</div>
-              <p>点击右上角「添加集成 / MCP Server」连接新工具。</p>
+        <div className="page narrow" style={{ paddingTop: 0 }}>
+          {/* 1 & 2. GitHub & GitHub Actions */}
+          <div className="section">
+            <div className="section-head">
+              <span className="section-title">代码仓库与 CI</span>
+              <button
+                type="button"
+                className="text-btn"
+                disabled={rescanning}
+                onClick={() => void handleRescanGitHub()}
+              >
+                {rescanning ? (
+                  <>
+                    <span className="spinner" />
+                    检测中…
+                  </>
+                ) : (
+                  <>
+                    <Icon name="refresh" size="xs" />
+                    重新检测
+                  </>
+                )}
+              </button>
             </div>
-          ) : (
-            groupsToRender.map((g) => (
-              <div key={g.id} className="section">
-                <div className="section-head">
-                  <span className="section-title">{g.title}</span>
-                  <span className="muted">
-                    {g.items.filter((i) => i.on).length} / {g.items.length} 已启用
+            <div className="rows">
+              {/* GitHub */}
+              <div className="r" style={{ paddingTop: 12, paddingBottom: 12 }}>
+                <div className="tile" style={{ width: 36, height: 36 }}>
+                  <Icon name="merge" size="sm" />
+                </div>
+                <div className="col grow" style={{ gap: 4 }}>
+                  <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                    <span style={{ fontWeight: 600 }}>GitHub</span>
+                    {githubAccount.authenticated ? (
+                      <StatusBadge
+                        status="done"
+                        label={
+                          githubAccount.accountLabel
+                            ? `已登录 @${githubAccount.accountLabel.replace(/^@/, '')}`
+                            : '已登录'
+                        }
+                      />
+                    ) : (
+                      <StatusBadge status="idle" label="未登录" />
+                    )}
+                  </div>
+                  <span className="muted" style={{ fontSize: 13 }}>
+                    用于读取仓库代码、PR Diff、CI 状态与合并审批
+                  </span>
+                  {!githubAccount.authenticated && (
+                    <div className="row" style={{ gap: 8, flexWrap: 'wrap', marginTop: 2 }}>
+                      <span className="muted" style={{ fontSize: 12.5 }}>
+                        在本机终端完成 GitHub 账号授权后点击「重新检测」：
+                      </span>
+                      <button
+                        type="button"
+                        className="text-btn mono"
+                        style={{ fontSize: 12 }}
+                        data-tip="复制授权命令"
+                        onClick={() => {
+                          navigator.clipboard?.writeText('gh auth login').catch(() => {});
+                          showToast('已复制 GitHub 授权命令');
+                        }}
+                      >
+                        $ gh auth login
+                        <Icon name="copy" size="xs" />
+                      </button>
+                    </div>
+                  )}
+                </div>
+                {githubAccount.authenticated ? (
+                  <ToggleSwitch
+                    checked={githubEnabled}
+                    ariaLabel="启用 GitHub 集成"
+                    onChange={(next) => {
+                      if (githubItem) {
+                        void handleToggle(githubItem, next);
+                      }
+                      void dispatchAction('settings.update', {
+                        accounts: { github: next },
+                      });
+                    }}
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={rescanning}
+                    onClick={() => void handleRescanGitHub()}
+                  >
+                    重新检测
+                  </button>
+                )}
+              </div>
+
+              {/* GitHub Actions */}
+              <div className="r" style={{ paddingTop: 12, paddingBottom: 12 }}>
+                <div className="tile" style={{ width: 36, height: 36 }}>
+                  <Icon name="ci" size="sm" />
+                </div>
+                <div className="col grow" style={{ gap: 4 }}>
+                  <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                    <span style={{ fontWeight: 600 }}>GitHub Actions</span>
+                    <StatusBadge
+                      status={githubAccount.authenticated && ghActionsEnabled ? 'done' : 'idle'}
+                      label={
+                        !githubAccount.authenticated
+                          ? '需先登录 GitHub'
+                          : ghActionsEnabled
+                            ? '已启用'
+                            : '未启用'
+                      }
+                    />
+                  </div>
+                  <span className="muted" style={{ fontSize: 13 }}>
+                    读取 PR 检查结果与失败日志，供合并闸门和自动修复使用
                   </span>
                 </div>
-                <div className="rows">
-                  {g.items.map((item) => (
-                    <div
-                      key={item.id}
-                      className="r click"
-                      onClick={() => openModal('intDetail', { id: item.id })}
-                    >
-                      <div className="tile" style={{ width: 34, height: 34 }}>
-                        <Icon name={item.icon} size="sm" />
-                      </div>
-                      <span
-                        style={{ width: 156, fontWeight: 500 }}
-                        className="ellipsis"
-                      >
+                <ToggleSwitch
+                  checked={githubAccount.authenticated && ghActionsEnabled}
+                  disabled={!githubAccount.authenticated}
+                  ariaLabel="启用 GitHub Actions"
+                  onChange={(next) => {
+                    if (ghActionsItem) {
+                      void handleToggle(ghActionsItem, next);
+                    } else {
+                      void dispatchAction('integration.toggle', {
+                        id: 'gh-actions',
+                        on: next,
+                      });
+                    }
+                  }}
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* 3. MCP 工具扩展 */}
+          <div className="section">
+            <div className="section-head">
+              <div className="col grow" style={{ gap: 2 }}>
+                <span className="section-title">MCP 工具扩展</span>
+                <span className="muted" style={{ fontSize: 13 }}>
+                  接入外部工具服务器（如数据库、文档、设计稿等），让 Agent 可调用
+                </span>
+              </div>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => openModal('connectInt')}
+              >
+                <Icon name="plus" size="sm" />
+                添加 MCP Server
+              </button>
+            </div>
+
+            <div className="rows">
+              {visibleMcpServers.length === 0 ? (
+                <div className="r">
+                  <span className="lbl muted">
+                    尚未添加任何 MCP 工具服务器，点击右上角「添加 MCP Server」接入外部工具
+                  </span>
+                </div>
+              ) : (
+                visibleMcpServers.map((item) => (
+                  <div
+                    key={item.id}
+                    className="r click"
+                    onClick={() => openModal('intDetail', { id: item.id })}
+                  >
+                    <div className="tile" style={{ width: 34, height: 34 }}>
+                      <Icon name={item.icon || 'component'} size="sm" />
+                    </div>
+                    <div className="col grow" style={{ gap: 2 }}>
+                      <span style={{ fontWeight: 500 }} className="ellipsis">
                         {item.name}
                       </span>
-                      <span
-                        className="grow row"
-                        style={{ gap: 6, flexWrap: 'nowrap', overflow: 'hidden' }}
-                      >
-                        {item.where.map((w) => (
-                          <span key={w} className="tag">
-                            {w}
-                          </span>
-                        ))}
-                      </span>
-                      <div onClick={(e) => e.stopPropagation()}>
-                        <ToggleSwitch
-                          checked={item.on}
-                          ariaLabel={`切换 ${item.name}`}
-                          onChange={(next) => void handleToggle(item, next)}
-                        />
-                      </div>
+                      {item.desc && (
+                        <span className="muted ellipsis" style={{ fontSize: 12.5 }}>
+                          {item.desc}
+                        </span>
+                      )}
                     </div>
-                  ))}
-                </div>
-              </div>
-            ))
-          )}
+                    <span
+                      className="row"
+                      style={{ gap: 6, flexWrap: 'nowrap', overflow: 'hidden' }}
+                    >
+                      {item.where.map((w) => (
+                        <span key={w} className="tag">
+                          {w}
+                        </span>
+                      ))}
+                    </span>
+                    <div
+                      className="row"
+                      style={{ gap: 8 }}
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <ToggleSwitch
+                        checked={item.on}
+                        ariaLabel={`切换 ${item.name}`}
+                        onChange={(next) => void handleToggle(item, next)}
+                      />
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        data-tip="删除 MCP Server"
+                        aria-label={`删除 ${item.name}`}
+                        onClick={() => void handleRemoveMcp(item)}
+                      >
+                        <Icon name="trash" size="sm" />
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
         </div>
       </div>
     </>

@@ -58,7 +58,7 @@ export function parseCodexStreamEvent(raw: unknown): ParsedCodexEvent {
     const itemType = typeof item.type === 'string' ? item.type : '';
     const callId = typeof item.id === 'string' && item.id ? item.id : `codex-${Date.now()}`;
 
-    if (itemType === 'reasoning' && typeof item.text === 'string' && item.text) {
+    if (itemType === 'reasoning' && typeof item.text === 'string' && item.text.trim().length > 0) {
       result.chunks.push({ kind: 'thinking', text: item.text });
       return result;
     }
@@ -185,6 +185,10 @@ export function buildCodexCliArgs(
   const mappedModel = mapModelAliasToCliModel('codex', req.model);
   if (mappedModel) {
     args.push('--model', mappedModel);
+  }
+  if (req.effort && req.effort !== 'none') {
+    const codexEffort = req.effort === 'max' ? 'xhigh' : req.effort;
+    args.push('-c', `model_reasoning_effort=${codexEffort}`);
   }
   if (req.sandbox !== 'none') {
     args.push('--sandbox', req.sandbox);

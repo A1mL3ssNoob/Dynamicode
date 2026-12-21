@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import type { ChatMessage, WorkspaceSnapshot } from '@dynamic/protocol';
 import { Icon } from '../../components/Icons';
+import { MarkdownText } from '../../components/MarkdownText';
 import {
   Avatar,
   MainHeader,
@@ -485,7 +486,9 @@ export const ChatView: React.FC<ChatViewProps> = ({ channelId, snapshot }) => {
                       <b>{botDisplayName}</b>
                       <span className="faint num">{msg.time}</span>
                     </div>
-                    <div className="msg-text">{msg.text}</div>
+                    <div className="msg-text">
+                      <MarkdownText text={msg.text} />
+                    </div>
                   </div>
                 );
               case 'task':

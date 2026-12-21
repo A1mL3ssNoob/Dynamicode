@@ -2,14 +2,18 @@ import type {
   ModelBenchmark,
   ModelDefinition,
   ModelPrice,
+  ReasoningEffort,
   Vendor,
 } from '@dynamic/protocol';
 
-export type ModelCliProvider = 'claude' | 'codex' | 'gemini';
+export type ModelCliProvider = 'claude' | 'codex' | 'antigravity';
 
 export const OPENROUTER_MODELS_URL = 'https://openrouter.ai/api/v1/models';
 export const SWEBENCH_LEADERBOARDS_URL =
   'https://raw.githubusercontent.com/swe-bench/swe-bench.github.io/master/data/leaderboards.json';
+export const LIVEBENCH_LATEST_CSV_URL = 'https://livebench.ai/data/20261216/table.csv';
+export const LIVEBENCH_V1_CSV_URL = 'https://livebench.ai/v1/table_2025_11_25.csv';
+export const LIVEBENCH_V1_CATEGORIES_URL = 'https://livebench.ai/v1/categories_2025_11_25.json';
 
 export interface FetchLiveCatalogOptions {
   fetchImpl?: typeof fetch;
@@ -25,13 +29,32 @@ export interface LiveModelsCatalogResult {
   fetchedAt: string;
 }
 
+export interface VerifiedDomainScore {
+  score: number;
+  sourceName: string;
+  sourceUrl: string;
+}
+
+export interface MainBotResearchScore {
+  modelId: string;
+  domain: string;
+  score: number;
+  sourceName: string;
+  sourceUrl: string;
+}
+
 export interface FetchLiveBenchmarksOptions {
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  /** Existing benchmarks so user-entered `手动录入` scores are ALWAYS preserved */
+  existingBenchmarks?: Record<string, ModelBenchmark>;
+  /** Optional callback invoking the user's authenticated Coding Agent to research missing official scores */
+  mainBotResearcher?: (prompt: string) => Promise<string>;
 }
 
 export interface LiveBenchmarksResult {
   benchmarks: Record<string, ModelBenchmark>;
+  domainScores: Record<string, Record<string, VerifiedDomainScore>>;
   modelPrices: Record<string, ModelPrice>;
   updatedModels: ModelDefinition[];
   fetchedAt: string;
@@ -70,7 +93,7 @@ interface SweBenchLeaderboardRaw {
 const PROVIDER_TO_VENDOR: Record<ModelCliProvider, Vendor> = {
   claude: { id: 'anthropic', name: 'Anthropic' },
   codex: { id: 'openai', name: 'OpenAI' },
-  gemini: { id: 'google', name: 'Google' },
+  antigravity: { id: 'antigravity', name: 'Antigravity (反重力)' },
 };
 
 const EXCLUDED_MODEL_PATTERNS = [
@@ -84,40 +107,138 @@ const EXCLUDED_MODEL_PATTERNS = [
   /deep-research/i,
   /chat-latest/i,
   /-exp\b/i,
-  /-\d{4}-\d{2}-\d{2}$/i, // dated snapshot duplicates when unversioned alias exists
+  /-\d{4}-\d{2}-\d{2}$/i,
   /-\d{8}$/i,
 ];
 
 const SWEBENCH_BOARD_SPECS: Record<
   string,
-  { id: string; name: string; what: string }
+  { id: string; name: string; what: string; domain: string }
 > = {
   verified: {
     id: 'swe',
     name: 'SWE-bench Verified',
     what: '真实开源仓库 Issue 修复（人工校验集）',
+    domain: 'code',
   },
   'bash-only': {
     id: 'swe-bash',
     name: 'SWE-bench Bash-only',
     what: '仅用终端命令完成真实仓库 Issue 修复',
+    domain: 'code',
+  },
+  'bash only': {
+    id: 'swe-bash',
+    name: 'SWE-bench Bash-only',
+    what: '仅用终端命令完成真实仓库 Issue 修复',
+    domain: 'code',
   },
   multimodal: {
     id: 'swe-multimodal',
     name: 'SWE-bench Multimodal',
     what: '含界面截图与视觉信息的真实仓库修复',
+    domain: 'vision',
   },
   multilingual: {
     id: 'swe-multilingual',
     name: 'SWE-bench Multilingual',
     what: '多编程语言真实开源仓库 Issue 修复',
+    domain: 'code',
   },
   lite: {
     id: 'swe-lite',
     name: 'SWE-bench Lite',
     what: '真实开源仓库 Issue 修复（轻量集）',
+    domain: 'code',
   },
 };
+
+const LIVEBENCH_METRIC_SPECS: Record<
+  string,
+  { id: string; name: string; what: string; domain: string }
+> = {
+  coding: {
+    id: 'lcb',
+    name: 'LiveBench Coding',
+    what: 'LiveBench 实时编程评测（防数据污染）',
+    domain: 'code',
+  },
+  reasoning: {
+    id: 'livebench-reasoning',
+    name: 'LiveBench Reasoning',
+    what: 'LiveBench 逻辑与多步推理评测',
+    domain: 'reason',
+  },
+  mathematics: {
+    id: 'livebench-math',
+    name: 'LiveBench Mathematics',
+    what: 'LiveBench 数学竞赛与推导评测',
+    domain: 'math',
+  },
+  language: {
+    id: 'livebench-language',
+    name: 'LiveBench Language',
+    what: 'LiveBench 语言理解与文本处理评测',
+    domain: 'text',
+  },
+  agent: {
+    id: 'livebench-agent',
+    name: 'LiveBench Agentic / IF',
+    what: 'LiveBench 长程 Agent 与指令遵循评测',
+    domain: 'agent',
+  },
+  data_analysis: {
+    id: 'livebench-data',
+    name: 'LiveBench Data Analysis',
+    what: 'LiveBench 表格与数据分析评测',
+    domain: 'data',
+  },
+  design: {
+    id: 'livebench-design',
+    name: 'LiveBench Design',
+    what: 'LiveBench 界面设计与前端实现评测',
+    domain: 'front',
+  },
+  research: {
+    id: 'livebench-research',
+    name: 'LiveBench Research',
+    what: 'LiveBench 信息调研与事实准确性评测',
+    domain: 'fact',
+  },
+};
+
+const MAINBOT_DOMAIN_NAMES: Record<string, { name: string; what: string }> = {
+  code: { name: '主 Bot 核验 · 写代码', what: '主 Bot 查证的官方公开编程榜单成绩' },
+  front: { name: '主 Bot 核验 · 前端与界面', what: '主 Bot 查证的官方前端/WebDev 榜单成绩' },
+  vision: { name: '主 Bot 核验 · 视觉', what: '主 Bot 查证的 MMMU / ScreenSpot 官方成绩' },
+  reason: { name: '主 Bot 核验 · 推理', what: '主 Bot 查证的 GPQA / HLE 官方成绩' },
+  agent: { name: '主 Bot 核验 · Agent 与工具', what: '主 Bot 查证的 OSWorld / τ²-bench 官方成绩' },
+  math: { name: '主 Bot 核验 · 数学', what: '主 Bot 查证的官方数学基准成绩' },
+  text: { name: '主 Bot 核验 · 语言', what: '主 Bot 查证的官方语言基准成绩' },
+  data: { name: '主 Bot 核验 · 数据分析', what: '主 Bot 查证的官方数据分析基准成绩' },
+  long: { name: '主 Bot 核验 · 长上下文', what: '主 Bot 查证的官方长上下文基准成绩' },
+  fact: { name: '主 Bot 核验 · 事实准确', what: '主 Bot 查证的官方事实准确性成绩' },
+};
+
+/**
+ * Determine supported reasoning effort levels for a model belonging to a Coding Agent CLI provider.
+ */
+export function inferSupportedEfforts(
+  provider: ModelCliProvider,
+  modelId: string,
+): ReasoningEffort[] {
+  const lower = modelId.toLowerCase();
+  if (provider === 'claude') {
+    if (lower.includes('haiku')) {
+      return ['low', 'medium', 'high'];
+    }
+    return ['low', 'medium', 'high', 'xhigh', 'max'];
+  }
+  if (provider === 'codex') {
+    return ['low', 'medium', 'high', 'xhigh'];
+  }
+  return ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
+}
 
 function roundPrice(usdPerM: number): number {
   return Math.round(usdPerM * 10000) / 10000;
@@ -146,20 +267,20 @@ function stripVendorPrefix(modelId: string): string {
   return colonIdx >= 0 ? withoutVendor.slice(0, colonIdx) : withoutVendor;
 }
 
-function toCliModelId(vendorId: string, modelId: string): string {
+function toCliModelId(provider: ModelCliProvider, modelId: string): string {
   const bare = stripVendorPrefix(modelId);
-  if (vendorId === 'anthropic') {
+  if (provider === 'claude') {
     return bare.replace(/(?<=\d)\.(?=\d)/g, '-');
   }
   return bare;
 }
 
-function matchesVendorPrefix(vendorId: string, modelId: string): boolean {
+function matchesProviderModel(provider: ModelCliProvider, modelId: string): boolean {
   const lower = modelId.toLowerCase();
-  if (vendorId === 'anthropic') {
+  if (provider === 'claude') {
     return lower.startsWith('anthropic/claude-');
   }
-  if (vendorId === 'openai') {
+  if (provider === 'codex') {
     return (
       lower.startsWith('openai/gpt-') ||
       lower.startsWith('openai/o3') ||
@@ -167,10 +288,8 @@ function matchesVendorPrefix(vendorId: string, modelId: string): boolean {
       lower.startsWith('openai/codex')
     );
   }
-  if (vendorId === 'google') {
-    return lower.startsWith('google/gemini-');
-  }
-  return false;
+  // Antigravity (agy) supports Google Gemini & Anthropic Claude models
+  return lower.startsWith('google/gemini-') || lower.startsWith('anthropic/claude-');
 }
 
 function isCleanCodingCandidate(modelId: string): boolean {
@@ -205,11 +324,12 @@ function parseOpenRouterPrice(
   };
 }
 
-async function fetchJsonWithTimeout(
+async function fetchTextWithTimeout(
   url: string,
   fetchImpl: typeof fetch,
   timeoutMs: number,
-): Promise<unknown> {
+  accept = 'application/json, text/csv, text/plain',
+): Promise<string> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   timer.unref?.();
@@ -217,7 +337,7 @@ async function fetchJsonWithTimeout(
     const response = await fetchImpl(url, {
       method: 'GET',
       headers: {
-        Accept: 'application/json',
+        Accept: accept,
         'User-Agent': 'Dynamic-ADE/0.1',
       },
       signal: controller.signal,
@@ -225,10 +345,19 @@ async function fetchJsonWithTimeout(
     if (!response.ok) {
       throw new Error(`HTTP ${response.status} ${response.statusText}`.trim());
     }
-    return await response.json();
+    return await response.text();
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function fetchJsonWithTimeout(
+  url: string,
+  fetchImpl: typeof fetch,
+  timeoutMs: number,
+): Promise<unknown> {
+  const text = await fetchTextWithTimeout(url, fetchImpl, timeoutMs, 'application/json');
+  return JSON.parse(text);
 }
 
 function buildOfflineFallback(
@@ -250,6 +379,7 @@ function buildOfflineFallback(
           note: '本机 Claude CLI 默认别名',
           cliModelId: 'sonnet',
           source: 'cli-offline-fallback',
+          supportedEfforts: inferSupportedEfforts('claude', 'sonnet'),
         },
         {
           id: 'opus',
@@ -258,6 +388,7 @@ function buildOfflineFallback(
           note: '本机 Claude CLI 别名',
           cliModelId: 'opus',
           source: 'cli-offline-fallback',
+          supportedEfforts: inferSupportedEfforts('claude', 'opus'),
         },
         {
           id: 'haiku',
@@ -266,6 +397,7 @@ function buildOfflineFallback(
           note: '本机 Claude CLI 别名',
           cliModelId: 'haiku',
           source: 'cli-offline-fallback',
+          supportedEfforts: inferSupportedEfforts('claude', 'haiku'),
         },
       );
     } else if (provider === 'codex') {
@@ -276,16 +408,29 @@ function buildOfflineFallback(
         note: '本机 Codex CLI 默认模型',
         cliModelId: 'codex',
         source: 'cli-offline-fallback',
+        supportedEfforts: inferSupportedEfforts('codex', 'codex'),
       });
-    } else if (provider === 'gemini') {
-      models.push({
-        id: 'gemini',
-        vendor: 'google',
-        name: 'Gemini Default (CLI)',
-        note: '本机 Gemini CLI 默认模型',
-        cliModelId: 'gemini',
-        source: 'cli-offline-fallback',
-      });
+    } else if (provider === 'antigravity') {
+      models.push(
+        {
+          id: 'google/gemini-2.5-pro',
+          vendor: 'antigravity',
+          name: 'Gemini 2.5 Pro (Antigravity CLI)',
+          note: '本机 Antigravity CLI 默认别名',
+          cliModelId: 'gemini-2.5-pro',
+          source: 'cli-offline-fallback',
+          supportedEfforts: inferSupportedEfforts('antigravity', 'gemini-2.5-pro'),
+        },
+        {
+          id: 'google/gemini-2.5-flash',
+          vendor: 'antigravity',
+          name: 'Gemini 2.5 Flash (Antigravity CLI)',
+          note: '本机 Antigravity CLI 别名',
+          cliModelId: 'gemini-2.5-flash',
+          source: 'cli-offline-fallback',
+          supportedEfforts: inferSupportedEfforts('antigravity', 'gemini-2.5-flash'),
+        },
+      );
     }
   }
 
@@ -302,11 +447,11 @@ function buildOfflineFallback(
 
 /**
  * Fetch real, live first-party models and real pricing from OpenRouter ONLY for the user's
- * currently authenticated CLI providers.
+ * currently authenticated Coding Agent CLI providers (`claude`, `codex`, `antigravity`).
  *
  * Honesty guarantees:
  * - Empty authenticatedProviders -> empty catalog (zero phantom models).
- * - Unauthenticated vendors are NEVER included.
+ * - Unauthenticated providers are NEVER included.
  * - Offline fallback lists only authenticated CLI aliases with empty `modelPrices: {}` and an explicit warning.
  */
 export async function fetchLiveModelsForProviders(
@@ -348,16 +493,23 @@ export async function fetchLiveModelsForProviders(
     const models: ModelDefinition[] = [];
     const modelPrices: Record<string, ModelPrice> = {};
     const warnings: string[] = [];
+    const seenIds = new Set<string>();
+    const hasClaudeAuth = uniqueProviders.includes('claude');
 
-    const familyPriority = (vendorId: string, modelId: string): number => {
+    const familyPriority = (provider: ModelCliProvider, modelId: string): number => {
       const lower = modelId.toLowerCase();
-      if (vendorId === 'anthropic') {
+      if (provider === 'claude') {
         return /\b(opus|sonnet|haiku)\b/.test(lower.replace(/[-/]/g, ' ')) ? 0 : 1;
       }
-      if (vendorId === 'openai') {
+      if (provider === 'codex') {
         return /\b(codex|gpt|o3|o4)\b/.test(lower.replace(/[-/]/g, ' ')) ? 0 : 1;
       }
-      return 0;
+      // For Antigravity, prioritize Gemini flagship/flash first, then Claude Opus/Sonnet
+      if (lower.startsWith('google/gemini-')) return 0;
+      if (lower.startsWith('anthropic/claude-') && /\b(opus|sonnet|haiku)\b/.test(lower.replace(/[-/]/g, ' '))) {
+        return 1;
+      }
+      return 2;
     };
 
     for (const provider of uniqueProviders) {
@@ -365,21 +517,29 @@ export async function fetchLiveModelsForProviders(
       vendors.push(vendor);
 
       const matched = rawModels
-        .filter(
-          (m): m is Required<Pick<OpenRouterModelRaw, 'id'>> & OpenRouterModelRaw =>
-            typeof m.id === 'string' &&
-            matchesVendorPrefix(vendor.id, m.id) &&
-            isCleanCodingCandidate(m.id),
-        )
+        .filter((m): m is Required<Pick<OpenRouterModelRaw, 'id'>> & OpenRouterModelRaw => {
+          if (typeof m.id !== 'string') return false;
+          if (!matchesProviderModel(provider, m.id) || !isCleanCodingCandidate(m.id)) {
+            return false;
+          }
+          // Avoid duplicate Anthropic models when Claude CLI is already authenticated alongside Antigravity
+          if (provider === 'antigravity' && hasClaudeAuth && m.id.toLowerCase().startsWith('anthropic/')) {
+            return false;
+          }
+          return true;
+        })
         .sort(
           (a, b) =>
-            familyPriority(vendor.id, a.id) - familyPriority(vendor.id, b.id) ||
+            familyPriority(provider, a.id) - familyPriority(provider, b.id) ||
             (b.created ?? 0) - (a.created ?? 0),
         );
 
       const selected = matched.slice(0, maxModelsPerVendor);
 
       for (const raw of selected) {
+        if (seenIds.has(raw.id)) continue;
+        seenIds.add(raw.id);
+
         const contextWindow =
           typeof raw.context_length === 'number' &&
           Number.isInteger(raw.context_length) &&
@@ -392,9 +552,10 @@ export async function fetchLiveModelsForProviders(
           vendor: vendor.id,
           name: cleanDisplayName(raw.name, raw.id),
           note: formatContextNote(contextWindow),
-          cliModelId: toCliModelId(vendor.id, raw.id),
+          cliModelId: toCliModelId(provider, raw.id),
           contextWindow,
           source: OPENROUTER_MODELS_URL,
+          supportedEfforts: inferSupportedEfforts(provider, raw.id),
         };
         models.push(def);
 
@@ -425,14 +586,17 @@ export async function fetchLiveModelsForProviders(
 /**
  * Normalize a model name/ID into a canonical sorted set of lowercase tokens so
  * "Claude Opus 4.6" matches "Claude 4.6 Opus", "GPT-5.2 Codex" matches "GPT 5.2 Codex",
+ * and LiveBench IDs like "claude-4-sonnet-20250514-base" match "Claude Sonnet 4",
  * while NEVER falsely matching different version numbers (e.g. 4.5 != 4.6 != 5.5).
  */
 export function normalizeModelMatchTokens(raw: string): string[] {
   const cleaned = raw
     .toLowerCase()
-    .replace(/^(anthropic|openai|google|deepseek|meta-llama|qwen)[:/]\s*/g, '')
+    .replace(/^(anthropic|openai|google|antigravity|deepseek|meta-llama|qwen)[:/]\s*/g, '')
     .replace(/\([^)]*\)/g, ' ')
-    // Normalize dotted/hyphenated version pairs like 4-5 -> 4.5 (only single digit before & after)
+    // Strip LiveBench thinking/effort variant suffixes (e.g. "-thinking-32k", "-base", "-high-effort")
+    .replace(/-(?:base|thinking(?:-\d+k)?|high|medium|low|effort)\b/g, ' ')
+    // Normalize dotted/hyphenated version pairs like 4-5 -> 4.5
     .replace(/\b(\d)-(\d)\b/g, '$1.$2')
     .replace(/\bpreview\b/g, ' ')
     .replace(/\binstruct\b/g, ' ')
@@ -448,22 +612,21 @@ export function normalizeModelMatchTokens(raw: string): string[] {
   return [...new Set(tokens)].sort();
 }
 
-export function modelMatchesLeaderboardEntry(
+export function modelMatchesExternalLabel(
   model: Pick<ModelDefinition, 'id' | 'name' | 'cliModelId'>,
-  entry: SweBenchEntryRaw,
+  externalLabel: string,
 ): boolean {
-  const entryLabel = (entry.model_display || entry.name || '').trim();
-  if (!entryLabel) return false;
-
-  const entryTokens = normalizeModelMatchTokens(entryLabel);
-  if (entryTokens.length === 0) return false;
+  const label = externalLabel.trim();
+  if (!label) return false;
+  const targetTokens = normalizeModelMatchTokens(label);
+  if (targetTokens.length === 0) return false;
 
   const candidates = [model.name, model.cliModelId ?? '', model.id].filter(Boolean);
   for (const cand of candidates) {
     const candTokens = normalizeModelMatchTokens(cand);
     if (
-      candTokens.length === entryTokens.length &&
-      candTokens.every((t, idx) => t === entryTokens[idx])
+      candTokens.length === targetTokens.length &&
+      candTokens.every((t, idx) => t === targetTokens[idx])
     ) {
       return true;
     }
@@ -471,13 +634,251 @@ export function modelMatchesLeaderboardEntry(
   return false;
 }
 
+export function modelMatchesLeaderboardEntry(
+  model: Pick<ModelDefinition, 'id' | 'name' | 'cliModelId'>,
+  entry: SweBenchEntryRaw,
+): boolean {
+  const entryLabel = (entry.model_display || entry.name || '').trim();
+  return modelMatchesExternalLabel(model, entryLabel);
+}
+
 /**
- * Fetch REAL live benchmarks from official SWE-bench leaderboards and refresh live pricing
- * from OpenRouter for the user's real models.
+ * Simple RFC-4180 compliant CSV parser for LiveBench table.csv files.
+ */
+export function parseCsvTable(csvText: string): Array<Record<string, string>> {
+  const lines = csvText
+    .replace(/^\uFEFF/, '')
+    .split(/\r?\n/)
+    .filter((l) => l.trim().length > 0);
+  if (lines.length < 2) return [];
+
+  const splitRow = (line: string): string[] => {
+    const cols: string[] = [];
+    let cur = '';
+    let inQuotes = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (ch === '"') {
+        if (inQuotes && line[i + 1] === '"') {
+          cur += '"';
+          i += 1;
+        } else {
+          inQuotes = !inQuotes;
+        }
+      } else if (ch === ',' && !inQuotes) {
+        cols.push(cur.trim());
+        cur = '';
+      } else {
+        cur += ch;
+      }
+    }
+    cols.push(cur.trim());
+    return cols;
+  };
+
+  const headers = splitRow(lines[0]);
+  const rows: Array<Record<string, string>> = [];
+  for (let i = 1; i < lines.length; i++) {
+    const values = splitRow(lines[i]);
+    const row: Record<string, string> = {};
+    for (let c = 0; c < headers.length; c++) {
+      row[headers[c]] = values[c] ?? '';
+    }
+    rows.push(row);
+  }
+  return rows;
+}
+
+function parseNumericScore(raw: string | undefined): number | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || trimmed === 'n/a' || trimmed === 'na' || trimmed === '-' || trimmed === 'null') {
+    return undefined;
+  }
+  const n = Number(trimmed);
+  if (!Number.isFinite(n) || n < 0 || n > 100) return undefined;
+  return Math.round(n * 100) / 100;
+}
+
+function averageScores(nums: number[]): number | undefined {
+  if (nums.length === 0) return undefined;
+  const avg = nums.reduce((a, b) => a + b, 0) / nums.length;
+  return Math.round(avg * 100) / 100;
+}
+
+/**
+ * Parse a LiveBench CSV table (v2 `data/<release>/table.csv` or v1 `v1/table_<date>.csv`)
+ * into normalized category scores per model.
+ */
+export function extractLiveBenchScores(
+  csvText: string,
+  models: ModelDefinition[],
+  categoriesMap?: Record<string, string[]>,
+): Record<string, Record<string, number>> {
+  const rows = parseCsvTable(csvText);
+  if (rows.length === 0) return {};
+
+  const metricScores: Record<string, Record<string, number>> = {};
+
+  const recordBest = (metricKey: string, modelId: string, score: number): void => {
+    if (!metricScores[metricKey]) metricScores[metricKey] = {};
+    const prev = metricScores[metricKey][modelId];
+    if (prev === undefined || score > prev) {
+      metricScores[metricKey][modelId] = score;
+    }
+  };
+
+  const v1CatCols = (names: string[]): string[] => {
+    if (!categoriesMap) return [];
+    const cols: string[] = [];
+    for (const [k, v] of Object.entries(categoriesMap)) {
+      if (!Array.isArray(v)) continue;
+      if (names.includes(k.toLowerCase())) {
+        cols.push(...v);
+      }
+    }
+    return cols;
+  };
+
+  const avgCols = (row: Record<string, string>, cols: string[]): number | undefined => {
+    const vals: number[] = [];
+    for (const col of cols) {
+      const n = parseNumericScore(row[col]);
+      if (n !== undefined) vals.push(n);
+    }
+    return averageScores(vals);
+  };
+
+  for (const row of rows) {
+    const modelLabel = row.model || row.Model || '';
+    if (!modelLabel) continue;
+
+    const matchedModels = models.filter((m) => modelMatchesExternalLabel(m, modelLabel));
+    if (matchedModels.length === 0) continue;
+
+    // Direct v2 columns
+    const codingDirect = parseNumericScore(row.coding);
+    const reasoningDirect = parseNumericScore(row.reasoning);
+    const mathDirect = parseNumericScore(row.mathematics ?? row.math);
+    const languageDirect = parseNumericScore(row.language);
+    const agentDirect = averageScores(
+      [parseNumericScore(row.long_agentic), parseNumericScore(row.browser), parseNumericScore(row.if)].filter(
+        (v): v is number => v !== undefined,
+      ),
+    );
+    const dataDirect = parseNumericScore(row.data_analysis);
+    const designDirect = parseNumericScore(row.design);
+    const researchDirect = parseNumericScore(row.research);
+
+    // V1 multi-column category fallbacks
+    const codingScore =
+      codingDirect ??
+      avgCols(row, v1CatCols(['coding']).length ? v1CatCols(['coding']) : ['code_generation', 'code_completion']);
+    const reasoningScore =
+      reasoningDirect ??
+      avgCols(row, v1CatCols(['reasoning']).length ? v1CatCols(['reasoning']) : ['theory_of_mind', 'zebra_puzzle', 'spatial']);
+    const mathScore =
+      mathDirect ??
+      avgCols(row, v1CatCols(['mathematics']).length ? v1CatCols(['mathematics']) : ['AMPS_Hard', 'math_comp', 'olympiad']);
+    const languageScore =
+      languageDirect ??
+      avgCols(row, v1CatCols(['language']).length ? v1CatCols(['language']) : ['connections', 'plot_unscrambling', 'typos']);
+    const agentScore =
+      agentDirect ??
+      avgCols(
+        row,
+        v1CatCols(['if', 'agentic coding']).length
+          ? v1CatCols(['if', 'agentic coding'])
+          : ['paraphrase', 'simplify', 'story_generation', 'summarize', 'javascript', 'typescript', 'python'],
+      );
+    const dataScore =
+      dataDirect ??
+      avgCols(row, v1CatCols(['data analysis']).length ? v1CatCols(['data analysis']) : ['tablejoin', 'tablereformat']);
+
+    for (const model of matchedModels) {
+      if (codingScore !== undefined) recordBest('coding', model.id, codingScore);
+      if (reasoningScore !== undefined) recordBest('reasoning', model.id, reasoningScore);
+      if (mathScore !== undefined) recordBest('mathematics', model.id, mathScore);
+      if (languageScore !== undefined) recordBest('language', model.id, languageScore);
+      if (agentScore !== undefined) recordBest('agent', model.id, agentScore);
+      if (dataScore !== undefined) recordBest('data_analysis', model.id, dataScore);
+      if (designDirect !== undefined) recordBest('design', model.id, designDirect);
+      if (researchDirect !== undefined) recordBest('research', model.id, researchDirect);
+    }
+  }
+
+  return metricScores;
+}
+
+/**
+ * Parse and strictly validate JSON returned by the optional `mainBotResearcher` callback.
+ * ONLY accepts entries with:
+ * - modelId present in `allowedModelIds`
+ * - real `https://` `sourceUrl`
+ * - numeric `score` in [0, 100]
+ * - non-empty `domain` and `sourceName`
+ */
+export function parseMainBotResearchResponse(
+  rawText: string,
+  allowedModelIds: Set<string>,
+): MainBotResearchScore[] {
+  const trimmed = rawText.trim();
+  const start = trimmed.indexOf('{');
+  const end = trimmed.lastIndexOf('}');
+  if (start === -1 || end === -1 || end < start) {
+    return [];
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed.slice(start, end + 1));
+  } catch {
+    return [];
+  }
+
+  const scoresArr =
+    parsed && typeof parsed === 'object' && Array.isArray((parsed as { scores?: unknown }).scores)
+      ? ((parsed as { scores: unknown[] }).scores)
+      : [];
+
+  const accepted: MainBotResearchScore[] = [];
+  for (const item of scoresArr) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const modelId = typeof obj.modelId === 'string' ? obj.modelId.trim() : '';
+    const domain = typeof obj.domain === 'string' ? obj.domain.trim().toLowerCase() : '';
+    const score = typeof obj.score === 'number' ? obj.score : Number.NaN;
+    const sourceName = typeof obj.sourceName === 'string' ? obj.sourceName.trim() : '';
+    const sourceUrl = typeof obj.sourceUrl === 'string' ? obj.sourceUrl.trim() : '';
+
+    if (!allowedModelIds.has(modelId)) continue;
+    if (!domain || !sourceName) continue;
+    if (!Number.isFinite(score) || score < 0 || score > 100) continue;
+    if (!sourceUrl.startsWith('https://') || sourceUrl.length < 12) continue;
+
+    accepted.push({
+      modelId,
+      domain,
+      score: Math.round(score * 100) / 100,
+      sourceName,
+      sourceUrl,
+    });
+  }
+
+  return accepted;
+}
+
+/**
+ * Fetch REAL multi-source live benchmarks:
+ * 1. SWE-bench Official (`Verified`, `Bash-only`, `Multilingual`, `Multimodal`, `Lite`) -> `code` & `vision`
+ * 2. LiveBench Official (`livebench.ai`) -> `code`, `reason`, `math`, `text`, `agent`, `data`, `front`, `fact`
+ * 3. OpenRouter Pricing & Capabilities -> real `modelPrices` & `contextWindow`
+ * 4. Optional Main Bot Live Research (`options.mainBotResearcher`) -> strict `https://` verified lookup
  *
- * STRICT HONESTY RULE:
- * - Any model NOT found in a fetched leaderboard is strictly omitted from `scores` (left blank).
- * - Network/parse errors are reported honestly in `errors[]` — never silently faked!
+ * STRICT HONESTY RULES:
+ * - Any model/benchmark pair NOT found in a real fetched source is strictly omitted (left blank).
+ * - Existing user-entered `手动录入` benchmarks/scores are ALWAYS preserved.
+ * - Network/parse failures are reported honestly in `errors[]`.
  */
 export async function fetchLiveBenchmarks(
   models: ModelDefinition[],
@@ -487,15 +888,34 @@ export async function fetchLiveBenchmarks(
   const timeoutMs = options.timeoutMs ?? 12_000;
   const fetchedAt = new Date().toISOString();
   const benchmarks: Record<string, ModelBenchmark> = {};
+  const domainScores: Record<string, Record<string, VerifiedDomainScore>> = {};
   const modelPrices: Record<string, ModelPrice> = {};
   const updatedModels = models.map((m) => ({ ...m }));
   const errors: string[] = [];
   const sourcesSucceeded: string[] = [];
 
-  const [sweSettled, orSettled] = await Promise.allSettled([
-    fetchJsonWithTimeout(SWEBENCH_LEADERBOARDS_URL, fetchImpl, timeoutMs),
-    fetchJsonWithTimeout(OPENROUTER_MODELS_URL, fetchImpl, timeoutMs),
-  ]);
+  const recordDomainScore = (
+    domain: string,
+    modelId: string,
+    score: number,
+    sourceName: string,
+    sourceUrl: string,
+  ): void => {
+    if (!domainScores[domain]) domainScores[domain] = {};
+    const existing = domainScores[domain][modelId];
+    if (!existing || score > existing.score) {
+      domainScores[domain][modelId] = { score, sourceName, sourceUrl };
+    }
+  };
+
+  const [sweSettled, liveBenchV2Settled, liveBenchV1Settled, liveBenchV1CatSettled, orSettled] =
+    await Promise.allSettled([
+      fetchJsonWithTimeout(SWEBENCH_LEADERBOARDS_URL, fetchImpl, timeoutMs),
+      fetchTextWithTimeout(LIVEBENCH_LATEST_CSV_URL, fetchImpl, timeoutMs, 'text/csv, text/plain'),
+      fetchTextWithTimeout(LIVEBENCH_V1_CSV_URL, fetchImpl, timeoutMs, 'text/csv, text/plain'),
+      fetchJsonWithTimeout(LIVEBENCH_V1_CATEGORIES_URL, fetchImpl, timeoutMs),
+      fetchJsonWithTimeout(OPENROUTER_MODELS_URL, fetchImpl, timeoutMs),
+    ]);
 
   // 1. Official SWE-bench Leaderboards
   if (sweSettled.status === 'fulfilled') {
@@ -524,9 +944,15 @@ export async function fetchLiveBenchmarks(
               bestScore = Math.round(entry.resolved * 100) / 100;
             }
           }
-          // STRICT HONESTY: only include if actually found in real leaderboard
           if (bestScore !== undefined) {
             scores[model.id] = bestScore;
+            recordDomainScore(
+              spec.domain,
+              model.id,
+              bestScore,
+              spec.name,
+              'https://www.swebench.com/',
+            );
           }
         }
 
@@ -549,7 +975,69 @@ export async function fetchLiveBenchmarks(
     errors.push(`无法获取 SWE-bench 官方榜单：${msg}`);
   }
 
-  // 2. OpenRouter Live Pricing & Context Window Refresh
+  // 2. Official LiveBench CSVs (latest v2 + v1 fallback for older models)
+  const liveBenchMerged: Record<string, Record<string, number>> = {};
+  let liveBenchOk = false;
+
+  if (liveBenchV1Settled.status === 'fulfilled') {
+    const catMap =
+      liveBenchV1CatSettled.status === 'fulfilled' &&
+      liveBenchV1CatSettled.value &&
+      typeof liveBenchV1CatSettled.value === 'object'
+        ? (liveBenchV1CatSettled.value as Record<string, string[]>)
+        : undefined;
+    const v1Scores = extractLiveBenchScores(liveBenchV1Settled.value, updatedModels, catMap);
+    if (Object.keys(v1Scores).length > 0 || liveBenchV1Settled.value.includes(',')) {
+      liveBenchOk = true;
+      for (const [metricKey, scoreMap] of Object.entries(v1Scores)) {
+        liveBenchMerged[metricKey] = { ...(liveBenchMerged[metricKey] ?? {}), ...scoreMap };
+      }
+    }
+  }
+
+  if (liveBenchV2Settled.status === 'fulfilled') {
+    const v2Scores = extractLiveBenchScores(liveBenchV2Settled.value, updatedModels);
+    if (Object.keys(v2Scores).length > 0 || liveBenchV2Settled.value.includes(',')) {
+      liveBenchOk = true;
+      // Latest v2 overrides v1 where present
+      for (const [metricKey, scoreMap] of Object.entries(v2Scores)) {
+        liveBenchMerged[metricKey] = { ...(liveBenchMerged[metricKey] ?? {}), ...scoreMap };
+      }
+    }
+  }
+
+  if (liveBenchOk) {
+    sourcesSucceeded.push('LiveBench Official');
+    for (const [metricKey, scoreMap] of Object.entries(liveBenchMerged)) {
+      const spec = LIVEBENCH_METRIC_SPECS[metricKey];
+      if (!spec || Object.keys(scoreMap).length === 0) continue;
+
+      benchmarks[spec.id] = {
+        id: spec.id,
+        name: spec.name,
+        what: spec.what,
+        src: 'LiveBench Official',
+        unit: '%',
+        scores: scoreMap,
+        sourceUrl: 'https://livebench.ai/',
+        fetchedAt,
+        verified: true,
+      };
+      for (const [modelId, score] of Object.entries(scoreMap)) {
+        recordDomainScore(spec.domain, modelId, score, spec.name, 'https://livebench.ai/');
+      }
+    }
+  } else {
+    const reason =
+      liveBenchV2Settled.status === 'rejected'
+        ? liveBenchV2Settled.reason instanceof Error
+          ? liveBenchV2Settled.reason.message
+          : String(liveBenchV2Settled.reason)
+        : 'LiveBench CSV 解析为空';
+    errors.push(`无法获取 LiveBench 官方榜单：${reason}`);
+  }
+
+  // 3. OpenRouter Live Pricing & Context Window Refresh
   if (orSettled.status === 'fulfilled') {
     const payload = orSettled.value as { data?: OpenRouterModelRaw[] };
     const rawList = Array.isArray(payload?.data) ? payload.data : null;
@@ -597,8 +1085,85 @@ export async function fetchLiveBenchmarks(
     errors.push(`无法获取 OpenRouter 实时定价：${msg}`);
   }
 
+  // 4. Optional Main Bot Live Research Callback
+  if (options.mainBotResearcher && updatedModels.length > 0) {
+    const allowedIds = new Set(updatedModels.map((m) => m.id));
+    const modelLines = updatedModels.map((m) => `- ${m.id} (${m.name})`).join('\n');
+    const prompt = [
+      '请查证以下模型在官方公开排行榜（SWE-bench / GPQA / LiveBench / OSWorld / Tau-bench / MMMU）的真实成绩。',
+      '严格要求：只输出你能附上真实 https:// 官方来源链接的公开分数，找不到的留空，绝不编造或估算。',
+      '请严格返回 JSON 格式：',
+      '{"scores":[{"modelId":"...","domain":"code|front|vision|reason|agent|math|text|data|long|fact","score":0,"sourceName":"...","sourceUrl":"https://..."}]}',
+      '',
+      '待查证模型：',
+      modelLines,
+    ].join('\n');
+
+    try {
+      const raw = await options.mainBotResearcher(prompt);
+      const verifiedEntries = parseMainBotResearchResponse(raw, allowedIds);
+      if (verifiedEntries.length > 0) {
+        sourcesSucceeded.push('主 Bot 官网与公开榜抓取');
+        for (const entry of verifiedEntries) {
+          const benchId = `mainbot-${entry.domain}`;
+          const meta = MAINBOT_DOMAIN_NAMES[entry.domain] ?? {
+            name: `主 Bot 核验 · ${entry.domain}`,
+            what: '主 Bot 实时查证的官方公开榜单成绩',
+          };
+          if (!benchmarks[benchId]) {
+            benchmarks[benchId] = {
+              id: benchId,
+              name: meta.name,
+              what: meta.what,
+              src: entry.sourceName,
+              unit: '%',
+              scores: {},
+              sourceUrl: entry.sourceUrl,
+              fetchedAt,
+              verified: true,
+            };
+          }
+          benchmarks[benchId].scores[entry.modelId] = entry.score;
+          recordDomainScore(
+            entry.domain,
+            entry.modelId,
+            entry.score,
+            entry.sourceName,
+            entry.sourceUrl,
+          );
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      errors.push(`主 Bot 联网核验失败：${msg}`);
+    }
+  }
+
+  // 5. ALWAYS preserve existing user-entered `手动录入` benchmarks/scores
+  if (options.existingBenchmarks) {
+    for (const [id, prevBench] of Object.entries(options.existingBenchmarks)) {
+      if (prevBench.src !== '手动录入' && !id.startsWith('manual-')) continue;
+      const current = benchmarks[id];
+      if (!current) {
+        benchmarks[id] = {
+          ...prevBench,
+          scores: { ...prevBench.scores },
+        };
+      } else {
+        benchmarks[id] = {
+          ...current,
+          scores: {
+            ...current.scores,
+            ...prevBench.scores,
+          },
+        };
+      }
+    }
+  }
+
   return {
     benchmarks,
+    domainScores,
     modelPrices,
     updatedModels,
     fetchedAt,

@@ -16,6 +16,7 @@ import { registerMenu, registerModal } from '../registry';
 import { getSessionById } from '../chat/chatHelpers';
 import { NewSessionModal } from './NewSessionView';
 import {
+  clampEffort,
   getDefaultSessionId,
   getSessionUiState,
   patchSessionUiState,
@@ -274,7 +275,7 @@ function renderSessModelMenu(menu: PopoverMenuState, ctx: AppContextValue): Reac
         <div className="menu-label">暂无可用模型</div>
         <PopoverMenuItem
           icon="user"
-          label="请先登录至少一个原生 CLI"
+          label="请先登录至少一个 Coding Agent"
           onClick={() => {
             closeMenu();
             navigate('#/settings/account');
@@ -293,9 +294,17 @@ function renderSessModelMenu(menu: PopoverMenuState, ctx: AppContextValue): Reac
       onSelect={async (modelId) => {
         closeMenu();
         if (modelId === s.model) return;
+        const nextModel = snapshot.models.find((m) => m.id === modelId);
+        const nextEffort = clampEffort(
+          s.effort ?? snapshot.settings.mainEffort ?? 'high',
+          nextModel?.supportedEfforts,
+        );
         const res = await dispatchAction('session.switchModel', {
           id: s.id,
+          sessionId: s.id,
           model: modelId,
+          modelId,
+          effort: nextEffort,
         });
         if (res.ok && !res.toast) {
           showToast(`已切换到 ${getModelName(modelId)}，上下文用交接包接续`);

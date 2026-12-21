@@ -17,12 +17,18 @@ export interface DevicesViewProps {
   deviceId?: string;
 }
 
-const CLI_BADGES: Array<{ id: string; label: string; provider?: string; tool?: string }> = [
-  { id: 'claude', label: 'claude (Claude Code)', provider: 'claude' },
-  { id: 'codex', label: 'codex (Codex CLI)', provider: 'codex' },
-  { id: 'gemini', label: 'gemini (Gemini CLI)', provider: 'gemini' },
-  { id: 'gh', label: 'gh (GitHub CLI)', tool: 'gh' },
+const AGENT_BADGES: Array<{ id: string; label: string; provider: 'claude' | 'antigravity' | 'codex' }> = [
+  { id: 'claude', label: 'Claude Code', provider: 'claude' },
+  { id: 'antigravity', label: 'Antigravity（反重力）', provider: 'antigravity' },
+  { id: 'codex', label: 'Codex', provider: 'codex' },
 ];
+
+function formatDiskPair(usedGb: number, totalGb: number): string {
+  if (totalGb >= 1024) {
+    return `${(usedGb / 1024).toFixed(2)} / ${(totalGb / 1024).toFixed(2)} TB`;
+  }
+  return `${Math.round(usedGb)} / ${Math.round(totalGb)} GB`;
+}
 
 export const DevicesView: React.FC<DevicesViewProps> = ({ snapshot, deviceId }) => {
   const {
@@ -504,10 +510,22 @@ export const DevicesView: React.FC<DevicesViewProps> = ({ snapshot, deviceId }) 
                   </div>
                 </div>
                 <div className="card stat">
-                  <span className="k">磁盘</span>
-                  <span className="v num">
-                    {active.disk[0]} / {active.disk[1]} GB
+                  <span className="k">
+                    磁盘
+                    {active.diskVolumes && active.diskVolumes.length > 1 && (
+                      <span className="tag" style={{ fontSize: 11.5, height: 20 }}>
+                        {active.diskVolumes.length} 个分区
+                      </span>
+                    )}
                   </span>
+                  <span className="v num">
+                    {formatDiskPair(active.disk[0], active.disk[1])}
+                  </span>
+                  {active.disk[1] >= 1024 && (
+                    <span className="muted num" style={{ fontSize: 12 }}>
+                      {Math.round(active.disk[0])} / {Math.round(active.disk[1])} GB
+                    </span>
+                  )}
                   <div style={{ marginTop: 'auto' }}>
                     <Meter
                       progress={active.disk[1] > 0 ? active.disk[0] / active.disk[1] : 0}
@@ -517,6 +535,46 @@ export const DevicesView: React.FC<DevicesViewProps> = ({ snapshot, deviceId }) 
                 </div>
               </div>
             </div>
+
+            {active.diskVolumes && active.diskVolumes.length > 0 && (
+              <div className="section">
+                <div className="section-head">
+                  <span className="section-title">各磁盘分区</span>
+                  <span className="muted num" style={{ fontSize: 13 }}>
+                    总计 {formatDiskPair(active.disk[0], active.disk[1])}
+                  </span>
+                </div>
+                <div className="card pad">
+                  <div className="disk-volumes-list">
+                    {active.diskVolumes.map((vol) => {
+                      const ratio = vol.totalGb > 0 ? vol.usedGb / vol.totalGb : 0;
+                      const pct = Math.round(ratio * 100);
+                      return (
+                        <div key={vol.mount} className="disk-volume-row">
+                          <div className="disk-volume-head">
+                            <span className="row" style={{ gap: 6 }}>
+                              <span className="disk-volume-mount">{vol.mount}</span>
+                              {vol.label && (
+                                <span className="muted" style={{ fontSize: 12.5 }}>
+                                  {vol.label}
+                                </span>
+                              )}
+                            </span>
+                            <span className="disk-volume-meta">
+                              {formatDiskPair(vol.usedGb, vol.totalGb)} · {pct}%
+                            </span>
+                          </div>
+                          <Meter
+                            progress={ratio}
+                            variant={ratio > 0.85 ? 'danger' : ratio > 0.7 ? 'warn' : 'accent'}
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            )}
 
             <div className="section">
               <div className="section-head">
@@ -561,17 +619,17 @@ export const DevicesView: React.FC<DevicesViewProps> = ({ snapshot, deviceId }) 
               </div>
             </div>
 
-            {/* Detected Native CLIs */}
+            {/* Detected Coding Agents */}
             <div className="section">
               <div className="section-head">
-                <span className="section-title">检测到的原生 CLI</span>
+                <span className="section-title">检测到的 Coding Agent</span>
                 <button
                   type="button"
                   className="text-btn"
                   onClick={() => {
                     void dispatchAction('device.rescan', { id: active.id }).then((res) => {
                       if (res.ok && !res.toast) {
-                        showToast(`正在重新扫描 ${active.name} 上的 CLI 与工具…`);
+                        showToast(`正在重新扫描 ${active.name} 上的 Coding Agent 与工具…`);
                       }
                     });
                   }}
@@ -581,21 +639,27 @@ export const DevicesView: React.FC<DevicesViewProps> = ({ snapshot, deviceId }) 
                 </button>
               </div>
               <div className="rows">
-                {CLI_BADGES.map((cli) => {
+                {AGENT_BADGES.map((agent) => {
+                  const accountEntry = active.cliAccounts?.find(
+                    (a) => a.provider === agent.provider,
+                  );
                   const detected =
-                    (cli.provider &&
-                      active.cliProviders.includes(
-                        cli.provider as DeviceNode['cliProviders'][number],
-                      )) ||
-                    (cli.tool && active.tools.includes(cli.tool));
+                    Boolean(accountEntry?.installed) ||
+                    active.cliProviders.includes(agent.provider);
+                  const authed = Boolean(accountEntry?.authenticated);
                   return (
-                    <div key={cli.id} className="r">
-                      <span className="lbl mono" style={{ fontSize: 13.5 }}>
-                        {cli.label}
+                    <div key={agent.id} className="r">
+                      <span className="lbl" style={{ fontWeight: 500 }}>
+                        {agent.label}
+                        {accountEntry?.version && (
+                          <span className="muted mono" style={{ marginLeft: 8, fontSize: 12 }}>
+                            {accountEntry.version}
+                          </span>
+                        )}
                       </span>
                       <StatusBadge
-                        status={detected ? 'done' : 'idle'}
-                        label={detected ? '已检测到' : '未安装'}
+                        status={authed ? 'done' : detected ? 'wait' : 'idle'}
+                        label={authed ? '已登录' : detected ? '已安装' : '未安装'}
                       />
                     </div>
                   );

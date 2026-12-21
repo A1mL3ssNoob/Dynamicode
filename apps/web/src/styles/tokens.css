@@ -334,10 +334,9 @@ svg.i.lg { width: 20px; height: 20px; }
 .fork:hover { background: var(--bg-300); color: var(--text-0); }
 
 /* composer */
-.composer-wrap { padding: 0 24px 20px; position: relative; }
-.composer-wrap::before { content: ""; position: absolute; left: 0; right: 0; top: -28px; height: 28px; background: linear-gradient(to bottom, transparent, var(--bg-100)); pointer-events: none; }
-.composer { max-width: 760px; margin: 0 auto; background: var(--bg-0); border-radius: var(--r-2xl); box-shadow: var(--shadow-composer); padding: 12px 12px 10px 16px; transition: box-shadow .15s; }
-.composer:focus-within { box-shadow: 0 4px 20px rgba(0,0,0,.05), 0 0 0 0.5px var(--text-300); }
+.composer-wrap { position: relative; flex: none; padding: 12px 24px 20px; background: var(--bg-100); border-top: 0.5px solid var(--border); overflow: visible; }
+.composer { max-width: 760px; margin: 0 auto; background: var(--bg-0); border: 1px solid var(--border-strong); border-radius: 14px; box-shadow: none; padding: 12px 12px 10px 16px; transition: border-color .15s, box-shadow .15s; }
+.composer:focus-within { border-color: var(--text-300); box-shadow: 0 4px 20px rgba(0, 0, 0, .05); }
 .composer textarea { width: 100%; border: 0; outline: 0; resize: none; background: transparent; font-size: 15.5px; line-height: 1.55; min-height: 26px; max-height: 200px; padding: 2px 0 8px; color: var(--text-0); }
 .composer textarea::placeholder { color: var(--text-400); }
 .composer .bar { display: flex; align-items: center; gap: 4px; }
@@ -351,8 +350,7 @@ svg.i.lg { width: 20px; height: 20px; }
 /* greeting (new chat) */
 .greet { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 0 24px 12vh; gap: 28px; }
 .greet h1 { font-family: var(--font-serif); font-weight: 600; font-size: 36px; letter-spacing: -0.025em; margin: 0; display: flex; align-items: center; gap: 14px; color: var(--text-100); }
-.greet .composer-wrap { width: 100%; padding: 0; }
-.greet .composer-wrap::before { display: none; }
+.greet .composer-wrap { width: 100%; padding: 0; background: transparent; border-top: 0; }
 .greet .composer textarea { min-height: 56px; }
 .quick { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; max-width: 760px; }
 
@@ -574,9 +572,8 @@ textarea.input { height: auto; padding: 10px 12px; resize: none; line-height: 1.
 .serif-msgs .msg-text, .serif-msgs .tr-text { font-family: "New York", "Iowan Old Style", Georgia, "Songti SC", serif; font-size: 16px; }
 .list-body > .item + .item { margin-top: 1px; }
 
-.right .composer-wrap { padding: 0; }
-.right .composer-wrap::before { display: none; }
-.right .composer { box-shadow: 0 0 0 0.5px var(--border-strong); }
+.right .composer-wrap { padding: 0; background: transparent; border-top: 0; }
+.right .composer { border: 1px solid var(--border-strong); box-shadow: none; }
 .right .seg, .right .tabs button.on { background: var(--bg-300); }
 
 /* model picker: vendor column | that vendor's models */

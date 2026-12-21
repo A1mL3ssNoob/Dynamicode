@@ -5,6 +5,7 @@ import path from 'node:path';
 import {
   detectAllClis,
   detectCliAccounts,
+  KNOWN_CLIS,
   type CliDetectionResult,
   type KnownCliName,
 } from '@dynamic/model-gateway';
@@ -16,12 +17,19 @@ import {
   type DeviceNode,
   type DeviceOs,
   type DeviceRole,
+  type DiskVolume,
 } from '@dynamic/protocol';
+
+export interface DiskAggregate {
+  diskGb: [number, number];
+  diskVolumes: DiskVolume[];
+}
 
 export interface SystemMetrics {
   cpu: number;
   mem: [number, number];
   disk: [number, number];
+  diskVolumes?: DiskVolume[];
   uptime: string;
 }
 
@@ -35,6 +43,7 @@ export interface CapabilitiesDiscoveryOptions {
   latency?: string;
   cliTimeoutMs?: number;
   tailscaleTimeoutMs?: number;
+  diskTimeoutMs?: number;
   skipTailscale?: boolean;
   skipCliAccounts?: boolean;
   env?: NodeJS.ProcessEnv;
@@ -47,6 +56,11 @@ export interface DiscoveredCapabilities {
   tailscaleIp?: string;
   hostname: string;
 }
+
+const BYTES_PER_GB = 1024 ** 3;
+const KB_PER_GB = 1024 ** 2;
+
+let cachedDiskAggregate: DiskAggregate | null = null;
 
 /**
  * Map Node's `process.platform` to Dynamic's canonical `DeviceOs`.
@@ -113,7 +127,7 @@ function estimateCpuPercent(): number {
   }
 }
 
-function sampleDiskGb(targetPath: string): [number, number] {
+function sampleSingleDiskFallback(targetPath: string): DiskAggregate {
   try {
     if (typeof fs.statfsSync === 'function') {
       const stat = fs.statfsSync(targetPath);
@@ -121,32 +135,302 @@ function sampleDiskGb(targetPath: string): [number, number] {
       const totalBytes = Number(stat.blocks) * blockSize;
       const freeBytes = Number(stat.bavail ?? stat.bfree) * blockSize;
       if (Number.isFinite(totalBytes) && totalBytes > 0) {
-        const gb = 1024 ** 3;
-        const totalGb = Math.max(0.1, roundTo1(totalBytes / gb));
-        const usedGb = Math.min(totalGb, Math.max(0, roundTo1((totalBytes - freeBytes) / gb)));
-        return [usedGb, totalGb];
+        const totalGb = Math.max(0.1, roundTo1(totalBytes / BYTES_PER_GB));
+        const usedGb = Math.min(totalGb, Math.max(0, roundTo1((totalBytes - freeBytes) / BYTES_PER_GB)));
+        const parsedRoot = path.parse(path.resolve(targetPath)).root;
+        const mount =
+          process.platform === 'win32'
+            ? parsedRoot.replace(/[\\/]+$/, '') || 'C:'
+            : parsedRoot || '/';
+        return {
+          diskGb: [usedGb, totalGb],
+          diskVolumes: [{ mount, usedGb, totalGb }],
+        };
       }
     }
   } catch {
     // Ignore disk stat failures safely
   }
-  return [0, 1];
+  return {
+    diskGb: [0, 1],
+    diskVolumes: [],
+  };
+}
+
+interface RawWindowsDiskEntry {
+  DeviceID?: unknown;
+  VolumeName?: unknown;
+  Size?: unknown;
+  FreeSpace?: unknown;
 }
 
 /**
- * Sample current host CPU, memory, disk, and uptime metrics safely.
+ * Parse PowerShell `Get-CimInstance Win32_LogicalDisk ... | ConvertTo-Json -Compress` output
+ * (handling both single-object and array JSON responses) into aggregated GB totals + per-drive volumes.
  */
-export function sampleSystemMetrics(diskProbePath: string = process.cwd()): SystemMetrics {
-  const gb = 1024 ** 3;
-  const totalMemGb = Math.max(0.1, roundTo1(os.totalmem() / gb));
-  const usedMemGb = Math.min(totalMemGb, Math.max(0, roundTo1((os.totalmem() - os.freemem()) / gb)));
-  const disk = sampleDiskGb(diskProbePath);
+export function parseWindowsLogicalDisksJson(rawJson: string): DiskAggregate | null {
+  const cleaned = rawJson.replace(/^\uFEFF/, '').trim();
+  if (!cleaned) return null;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch {
+    return null;
+  }
+
+  const items: RawWindowsDiskEntry[] = Array.isArray(parsed)
+    ? (parsed as RawWindowsDiskEntry[])
+    : parsed && typeof parsed === 'object'
+      ? [parsed as RawWindowsDiskEntry]
+      : [];
+
+  const volumes: DiskVolume[] = [];
+  const seenMounts = new Set<string>();
+  let totalBytes = 0;
+  let usedBytes = 0;
+
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    const mount = typeof item.DeviceID === 'string' ? item.DeviceID.trim().toUpperCase() : '';
+    if (!mount || seenMounts.has(mount)) continue;
+
+    const size = Number(item.Size);
+    if (!Number.isFinite(size) || size <= 0) continue;
+
+    const rawFree = Number(item.FreeSpace);
+    const free = Number.isFinite(rawFree) ? Math.min(size, Math.max(0, rawFree)) : 0;
+    const used = Math.max(0, size - free);
+
+    const label =
+      typeof item.VolumeName === 'string' && item.VolumeName.trim().length > 0
+        ? item.VolumeName.trim()
+        : undefined;
+
+    const totalGb = Math.max(0.1, roundTo1(size / BYTES_PER_GB));
+    const usedGb = Math.min(totalGb, Math.max(0, roundTo1(used / BYTES_PER_GB)));
+
+    seenMounts.add(mount);
+    totalBytes += size;
+    usedBytes += used;
+    volumes.push({
+      mount,
+      ...(label ? { label } : {}),
+      usedGb,
+      totalGb,
+    });
+  }
+
+  if (volumes.length === 0 || totalBytes <= 0) {
+    return null;
+  }
+
+  volumes.sort((a, b) => a.mount.localeCompare(b.mount, undefined, { sensitivity: 'base' }));
+
+  const aggTotalGb = Math.max(0.1, roundTo1(totalBytes / BYTES_PER_GB));
+  const aggUsedGb = Math.min(aggTotalGb, Math.max(0, roundTo1(usedBytes / BYTES_PER_GB)));
 
   return {
-    cpu: estimateCpuPercent(),
-    mem: [usedMemGb, totalMemGb],
-    disk,
-    uptime: formatUptime(os.uptime()),
+    diskGb: [aggUsedGb, aggTotalGb],
+    diskVolumes: volumes,
+  };
+}
+
+const VIRTUAL_FS_SOURCES = new Set([
+  'tmpfs',
+  'devtmpfs',
+  'devfs',
+  'overlay',
+  'overlayfs',
+  'squashfs',
+  'udev',
+  'none',
+  'proc',
+  'sysfs',
+  'cgroup',
+  'cgroup2',
+  'mqueue',
+  'hugetlbfs',
+  'debugfs',
+  'tracefs',
+  'fusectl',
+  'configfs',
+  'securityfs',
+  'pstore',
+  'bpf',
+  'ramfs',
+  'efivarfs',
+  'autofs',
+  'nsfs',
+  'shm',
+]);
+
+function isVirtualPosixFilesystem(source: string, mount: string): boolean {
+  const srcLower = source.toLowerCase();
+  if (VIRTUAL_FS_SOURCES.has(srcLower)) return true;
+  if (
+    srcLower.startsWith('map ') ||
+    srcLower.startsWith('/dev/loop') ||
+    srcLower.startsWith('/dev/zram') ||
+    srcLower.startsWith('tmpfs') ||
+    srcLower.startsWith('overlay')
+  ) {
+    return true;
+  }
+
+  if (
+    mount === '/dev' ||
+    mount.startsWith('/dev/') ||
+    mount === '/proc' ||
+    mount.startsWith('/proc/') ||
+    mount === '/sys' ||
+    mount.startsWith('/sys/') ||
+    mount === '/run' ||
+    mount.startsWith('/run/') ||
+    mount.startsWith('/snap/') ||
+    mount === '/boot/efi' ||
+    mount.startsWith('/private/var/vm') ||
+    mount === '/System/Volumes/VM' ||
+    mount === '/System/Volumes/Preboot' ||
+    mount === '/System/Volumes/Update' ||
+    mount.startsWith('/System/Volumes/Update/') ||
+    mount === '/System/Volumes/xarts' ||
+    mount === '/System/Volumes/iSCPreboot' ||
+    mount === '/System/Volumes/Hardware'
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+function inferPosixMountLabel(mount: string): string | undefined {
+  if (mount === '/') return undefined;
+  if (mount.startsWith('/Volumes/')) {
+    const rest = mount.slice('/Volumes/'.length).trim();
+    return rest || undefined;
+  }
+  if (mount.startsWith('/mnt/')) {
+    const rest = mount.slice('/mnt/'.length).trim();
+    return rest || undefined;
+  }
+  if (mount.startsWith('/media/')) {
+    const parts = mount.slice('/media/'.length).split('/').filter(Boolean);
+    return parts[parts.length - 1];
+  }
+  return undefined;
+}
+
+/**
+ * Parse `df -kP` / `df -kPl` output on macOS and Linux, filtering out virtual/pseudo/loop/snap
+ * mounts and deduplicating shared device sources (including macOS APFS container siblings).
+ */
+export function parsePosixDfOutput(
+  rawOutput: string,
+  platform: NodeJS.Platform = process.platform,
+): DiskAggregate | null {
+  const lines = rawOutput
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length < 2) return null;
+
+  interface ParsedMountRow {
+    source: string;
+    totalKb: number;
+    usedKb: number;
+    availKb: number;
+    mount: string;
+  }
+
+  const parsedRows: ParsedMountRow[] = [];
+
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i];
+    // Handle macOS "map auto_home" lines cleanly by matching from the numeric columns
+    const match = /^(.+?)\s+(\d+)\s+(\d+)\s+(\d+)\s+\d+%\s+(.+)$/.exec(line);
+    if (!match) continue;
+
+    const source = match[1].trim();
+    const totalKb = Number.parseInt(match[2], 10);
+    const usedKb = Number.parseInt(match[3], 10);
+    const availKb = Number.parseInt(match[4], 10);
+    const mount = match[5].trim();
+
+    if (!Number.isFinite(totalKb) || totalKb <= 0) continue;
+    if (isVirtualPosixFilesystem(source, mount)) continue;
+
+    parsedRows.push({
+      source,
+      totalKb,
+      usedKb: Number.isFinite(usedKb) ? Math.max(0, usedKb) : 0,
+      availKb: Number.isFinite(availKb) ? Math.max(0, availKb) : 0,
+      mount,
+    });
+  }
+
+  if (parsedRows.length === 0) return null;
+
+  // Prefer `/` first so deduplication keeps the canonical root mount on shared devices/APFS containers
+  parsedRows.sort((a, b) => {
+    if (a.mount === '/') return -1;
+    if (b.mount === '/') return 1;
+    return a.mount.localeCompare(b.mount);
+  });
+
+  const seenSources = new Set<string>();
+  const seenApfsContainers = new Set<string>();
+  const volumes: DiskVolume[] = [];
+  let totalKbSum = 0;
+  let usedKbSum = 0;
+
+  for (const row of parsedRows) {
+    if (seenSources.has(row.source)) continue;
+
+    // On macOS, APFS volumes in the same container (e.g. /dev/disk3s1s1 at `/` and
+    // /dev/disk3s5 at `/System/Volumes/Data`) report the same container size; avoid double-counting.
+    if (platform === 'darwin') {
+      const apfsMatch = /^(\/dev\/disk\d+)s\d+/.exec(row.source);
+      if (apfsMatch) {
+        const container = apfsMatch[1];
+        if (seenApfsContainers.has(container) && row.mount.startsWith('/System/Volumes/')) {
+          continue;
+        }
+        seenApfsContainers.add(container);
+      }
+    }
+
+    seenSources.add(row.source);
+
+    // On APFS macOS, `totalKb - availKb` better reflects real container usage than the read-only sealed root snapshot alone
+    const effectiveUsedKb =
+      platform === 'darwin' && row.mount === '/' && row.totalKb > row.availKb
+        ? Math.max(row.usedKb, row.totalKb - row.availKb)
+        : row.usedKb;
+
+    const totalGb = Math.max(0.1, roundTo1(row.totalKb / KB_PER_GB));
+    const usedGb = Math.min(totalGb, Math.max(0, roundTo1(effectiveUsedKb / KB_PER_GB)));
+    const label = inferPosixMountLabel(row.mount);
+
+    totalKbSum += row.totalKb;
+    usedKbSum += Math.min(row.totalKb, effectiveUsedKb);
+
+    volumes.push({
+      mount: row.mount,
+      ...(label ? { label } : {}),
+      usedGb,
+      totalGb,
+    });
+  }
+
+  if (volumes.length === 0 || totalKbSum <= 0) return null;
+
+  const aggTotalGb = Math.max(0.1, roundTo1(totalKbSum / KB_PER_GB));
+  const aggUsedGb = Math.min(aggTotalGb, Math.max(0, roundTo1(usedKbSum / KB_PER_GB)));
+
+  return {
+    diskGb: [aggUsedGb, aggTotalGb],
+    diskVolumes: volumes,
   };
 }
 
@@ -180,6 +464,87 @@ function execFileSafe(
       resolve({ ok: false, stdout: '', stderr: '' });
     }
   });
+}
+
+/**
+ * Sample all local fixed disks across Windows, macOS, and Linux, returning summed GB usage
+ * and per-drive `DiskVolume[]`. Falls back safely to `fs.statfsSync` if shell probing fails.
+ */
+export async function sampleDiskVolumes(
+  diskProbePath: string = process.cwd(),
+  options: { timeoutMs?: number; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv } = {},
+): Promise<DiskAggregate> {
+  const platform = options.platform ?? process.platform;
+  const timeoutMs = options.timeoutMs ?? 4000;
+  let result: DiskAggregate | null = null;
+
+  if (platform === 'win32') {
+    const psCmd =
+      'Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | Select-Object DeviceID,VolumeName,Size,FreeSpace | ConvertTo-Json -Compress';
+    const res = await execFileSafe(
+      'powershell.exe',
+      ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', psCmd],
+      timeoutMs,
+      options.env,
+    );
+    if (res.ok && res.stdout.trim()) {
+      result = parseWindowsLogicalDisksJson(res.stdout);
+    }
+  } else {
+    const dfArgs = platform === 'darwin' ? ['-kPl'] : ['-kP'];
+    const res = await execFileSafe('df', dfArgs, timeoutMs, options.env);
+    if (res.ok && res.stdout.trim()) {
+      result = parsePosixDfOutput(res.stdout, platform);
+    }
+  }
+
+  const finalAggregate = result ?? sampleSingleDiskFallback(diskProbePath);
+  cachedDiskAggregate = finalAggregate;
+  return finalAggregate;
+}
+
+/**
+ * Sample current host CPU, memory, disk, and uptime metrics synchronously.
+ * Uses the most recent multi-disk aggregate when available, falling back to `fs.statfsSync`.
+ */
+export function sampleSystemMetrics(diskProbePath: string = process.cwd()): SystemMetrics {
+  const totalMemGb = Math.max(0.1, roundTo1(os.totalmem() / BYTES_PER_GB));
+  const usedMemGb = Math.min(
+    totalMemGb,
+    Math.max(0, roundTo1((os.totalmem() - os.freemem()) / BYTES_PER_GB)),
+  );
+  const diskAgg = cachedDiskAggregate ?? sampleSingleDiskFallback(diskProbePath);
+
+  return {
+    cpu: estimateCpuPercent(),
+    mem: [usedMemGb, totalMemGb],
+    disk: diskAgg.diskGb,
+    diskVolumes: diskAgg.diskVolumes,
+    uptime: formatUptime(os.uptime()),
+  };
+}
+
+/**
+ * Sample current host CPU, memory, multi-disk totals + per-drive volumes, and uptime asynchronously.
+ */
+export async function sampleSystemMetricsAsync(
+  diskProbePath: string = process.cwd(),
+  options: { timeoutMs?: number; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv } = {},
+): Promise<SystemMetrics> {
+  const totalMemGb = Math.max(0.1, roundTo1(os.totalmem() / BYTES_PER_GB));
+  const usedMemGb = Math.min(
+    totalMemGb,
+    Math.max(0, roundTo1((os.totalmem() - os.freemem()) / BYTES_PER_GB)),
+  );
+  const diskAgg = await sampleDiskVolumes(diskProbePath, options);
+
+  return {
+    cpu: estimateCpuPercent(),
+    mem: [usedMemGb, totalMemGb],
+    disk: diskAgg.diskGb,
+    diskVolumes: diskAgg.diskVolumes,
+    uptime: formatUptime(os.uptime()),
+  };
 }
 
 const IPV4_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
@@ -260,31 +625,21 @@ function defaultIconForOs(deviceOs: DeviceOs): DeviceIcon {
 
 function emptyCliMap(): Record<KnownCliName, CliDetectionResult> {
   const platform = process.platform;
-  const make = (name: KnownCliName, providerKind?: CliProviderKind): CliDetectionResult => ({
+  const entries = KNOWN_CLIS.map((name) => [
     name,
-    installed: false,
-    authHint: '',
-    providerKind,
-    platform,
-  });
-
-  return {
-    claude: make('claude', 'claude'),
-    codex: make('codex', 'codex'),
-    gemini: make('gemini', 'gemini'),
-    opencode: make('opencode', 'acp'),
-    gh: make('gh'),
-    git: make('git'),
-    docker: make('docker'),
-    adb: make('adb'),
-    xcrun: make('xcrun'),
-    tailscale: make('tailscale'),
-  };
+    {
+      name,
+      installed: false,
+      authHint: '',
+      platform,
+    } satisfies CliDetectionResult,
+  ]);
+  return Object.fromEntries(entries) as Record<KnownCliName, CliDetectionResult>;
 }
 
 /**
  * Discover complete local worker capabilities, installed native AI CLIs & tools,
- * optional Tailscale IP, host metrics, and configured repos.
+ * optional Tailscale IP, multi-disk host metrics, and configured repos.
  * Never throws on missing optional tooling.
  */
 export async function discoverNodeCapabilities(
@@ -295,7 +650,7 @@ export async function discoverNodeCapabilities(
   const hostname = os.hostname() || 'localhost';
   const defaultCwd = options.defaultCwd ?? env.DYNAMIC_WORKER_CWD ?? process.cwd();
 
-  const [clis, cliAccounts, tailscaleIp] = await Promise.all([
+  const [clis, cliAccounts, tailscaleIp, diskAggregate] = await Promise.all([
     detectAllClis({ timeoutMs: options.cliTimeoutMs ?? 2000, env }).catch(() => emptyCliMap()),
     options.skipCliAccounts
       ? Promise.resolve<CliAccountStatus[]>([])
@@ -305,6 +660,9 @@ export async function discoverNodeCapabilities(
     options.skipTailscale
       ? Promise.resolve(undefined)
       : detectTailscaleIp(options.tailscaleTimeoutMs ?? 1500, env).catch(() => undefined),
+    sampleDiskVolumes(defaultCwd, { timeoutMs: options.diskTimeoutMs ?? 4000, env }).catch(() =>
+      sampleSingleDiskFallback(defaultCwd),
+    ),
   ]);
 
   const installedTools: string[] = [];
@@ -333,7 +691,7 @@ export async function discoverNodeCapabilities(
       account.authenticated &&
       (account.provider === 'claude' ||
         account.provider === 'codex' ||
-        account.provider === 'gemini' ||
+        account.provider === 'antigravity' ||
         account.provider === 'acp')
     ) {
       cliProvidersSet.add(account.provider);
@@ -400,7 +758,8 @@ export async function discoverNodeCapabilities(
     latency: options.latency ?? '1ms',
     cpu: metrics.cpu,
     mem: metrics.mem,
-    disk: metrics.disk,
+    disk: diskAggregate.diskGb,
+    diskVolumes: diskAggregate.diskVolumes,
     capabilities: Array.from(capabilities),
     tools: Array.from(new Set(installedTools)),
     cliProviders,

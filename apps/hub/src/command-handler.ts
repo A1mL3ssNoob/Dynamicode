@@ -8,6 +8,9 @@ import {
   detectAllClis,
   fetchLiveBenchmarks,
   resolveProviderForModel,
+  updateCodingAgentCli,
+  type CodingAgentProvider,
+  type CodingAgentUpdateResult,
   type ModelGatewayRegistry,
 } from '@dynamic/model-gateway';
 import {
@@ -21,6 +24,7 @@ import {
   type IssueStatus,
   type ProtoNode,
   type ProtoPage,
+  type ReasoningEffort,
   type ScheduleItem,
   type TranscriptItem,
   type TriageItem,
@@ -33,6 +37,7 @@ import {
   PolicyGate,
   projectWorkerStream,
   resolveChannelContext,
+  resolveModelEffort,
   rewriteRoutingRuleFromGuide,
   selectModelForTask,
   selectWorkerDevice,
@@ -75,6 +80,8 @@ export interface CommandHandlerOptions {
   fetchImpl?: typeof fetch;
   /** Live CLI account + OpenRouter model catalog synchronization callback */
   syncLiveCatalog?: (forceRefresh?: boolean) => Promise<LiveCatalogSyncSummary>;
+  /** Injectable Coding Agent updater override (useful for unit tests) */
+  updateAgentCli?: (provider: CodingAgentProvider) => Promise<CodingAgentUpdateResult>;
 }
 
 const DEFAULT_USER_ACTOR: EventActor = {
@@ -114,6 +121,21 @@ function asNumber(value: unknown): number | undefined {
 
 function asBoolean(value: unknown): boolean | undefined {
   return typeof value === 'boolean' ? value : undefined;
+}
+
+const VALID_EFFORTS = new Set<string>(['none', 'low', 'medium', 'high', 'xhigh', 'max']);
+
+function parseReasoningEffort(value: unknown): ReasoningEffort | undefined {
+  return typeof value === 'string' && VALID_EFFORTS.has(value)
+    ? (value as ReasoningEffort)
+    : undefined;
+}
+
+function parseCodingAgentProvider(value: unknown): CodingAgentProvider | undefined {
+  if (value === 'claude' || value === 'codex' || value === 'antigravity') {
+    return value;
+  }
+  return undefined;
 }
 
 function asStringArray(value: unknown): string[] | undefined {
@@ -298,6 +320,9 @@ export class CommandHandler {
   private readonly autoDispatchJobs: boolean;
   private readonly fetchImpl?: typeof fetch;
   private readonly syncLiveCatalogFn?: (forceRefresh?: boolean) => Promise<LiveCatalogSyncSummary>;
+  private readonly updateAgentCliFn: (
+    provider: CodingAgentProvider,
+  ) => Promise<CodingAgentUpdateResult>;
 
   constructor(options: CommandHandlerOptions) {
     this.kernel = options.kernel;
@@ -308,6 +333,7 @@ export class CommandHandler {
     this.autoDispatchJobs = options.autoDispatchJobs ?? true;
     this.fetchImpl = options.fetchImpl;
     this.syncLiveCatalogFn = options.syncLiveCatalog;
+    this.updateAgentCliFn = options.updateAgentCli ?? updateCodingAgentCli;
   }
 
   dispose(): void {
@@ -320,6 +346,7 @@ export class CommandHandler {
     actor: EventActor,
     projectOverride?: string,
     includeChatSummary = false,
+    effortOverride?: ReasoningEffort,
   ): void {
     void this.runSessionTurn(
       sessionId,
@@ -327,6 +354,7 @@ export class CommandHandler {
       actor,
       projectOverride,
       includeChatSummary,
+      effortOverride,
     ).catch(() => {
       // Errors are surfaced via session/thread events; avoid unhandled rejections
     });
@@ -440,10 +468,11 @@ export class CommandHandler {
             (followupTrEv ? asString(asRecord(followupTrEv.payload).sessionId) ?? followupTrEv.entityId : undefined);
 
           if (targetSessionId) {
+            const reqEffort = parseReasoningEffort(payload.effort);
             if (asBoolean(payload.awaitTurn) === true) {
-              await this.runSessionTurn(targetSessionId, text, actor, undefined, true);
+              await this.runSessionTurn(targetSessionId, text, actor, undefined, true, reqEffort);
             } else {
-              this.scheduleBackgroundTurn(targetSessionId, text, actor, undefined, true);
+              this.scheduleBackgroundTurn(targetSessionId, text, actor, undefined, true, reqEffort);
             }
           }
         }
@@ -958,6 +987,10 @@ export class CommandHandler {
         const cliProvider =
           (asString(payload.cliProvider) as CliProviderKind | undefined) ??
           resolveProviderForModel(model, snapshot.models);
+        const modelDef = snapshot.models.find((m) => m.id === model);
+        const requestedEffort =
+          parseReasoningEffort(payload.effort) ?? snapshot.settings.mainEffort ?? 'high';
+        const resolvedEffort = resolveModelEffort(requestedEffort, modelDef?.supportedEfforts);
 
         const initialTranscript: TranscriptItem[] = prompt
           ? [
@@ -987,6 +1020,7 @@ export class CommandHandler {
                 state: prompt ? '执行中' : '就绪',
                 cliProvider,
                 sandbox: asString(payload.sandbox) ?? 'workspace-write',
+                ...(resolvedEffort ? { effort: resolvedEffort } : {}),
               },
               transcript: initialTranscript,
             },
@@ -997,9 +1031,23 @@ export class CommandHandler {
         let turnResult: { ok: boolean; error?: string } | undefined;
         if (prompt) {
           if (asBoolean(payload.awaitTurn) === true) {
-            turnResult = await this.runSessionTurn(sessionId, prompt, actor, project);
+            turnResult = await this.runSessionTurn(
+              sessionId,
+              prompt,
+              actor,
+              project,
+              false,
+              resolvedEffort,
+            );
           } else {
-            this.scheduleBackgroundTurn(sessionId, prompt, actor, project);
+            this.scheduleBackgroundTurn(
+              sessionId,
+              prompt,
+              actor,
+              project,
+              false,
+              resolvedEffort,
+            );
           }
         }
 
@@ -1044,6 +1092,7 @@ export class CommandHandler {
           { dispatch: false },
         );
 
+        const reqEffort = parseReasoningEffort(payload.effort);
         await this.kernel.commitEvent(
           {
             type: 'session.updated',
@@ -1054,13 +1103,14 @@ export class CommandHandler {
               status: 'run',
               state: '执行中',
               time: shortNow(),
+              ...(reqEffort ? { effort: reqEffort } : {}),
             },
           },
           { dispatch: false },
         );
 
         if (asBoolean(payload.awaitTurn) === true) {
-          const turnResult = await this.runSessionTurn(id, text, actor);
+          const turnResult = await this.runSessionTurn(id, text, actor, undefined, false, reqEffort);
           return {
             ok: true,
             data: turnResult,
@@ -1070,7 +1120,7 @@ export class CommandHandler {
           };
         }
 
-        this.scheduleBackgroundTurn(id, text, actor);
+        this.scheduleBackgroundTurn(id, text, actor, undefined, false, reqEffort);
         return {
           ok: true,
           data: { id, sessionId: id, streaming: true },
@@ -1148,18 +1198,43 @@ export class CommandHandler {
       }
 
       case 'session.switchModel': {
-        const id = asString(payload.id);
-        const nextModel = asString(payload.model);
+        const id = asString(payload.id) ?? asString(payload.sessionId);
+        const nextModel = asString(payload.model) ?? asString(payload.modelId);
+        const nextEffort = parseReasoningEffort(payload.effort);
         if (!id || !nextModel) return { ok: false, error: '缺少会话 ID 或目标模型' };
 
         const snapshot = this.kernel.getSnapshot();
         const session = snapshot.sessions.find((s) => s.id === id);
         if (!session) return { ok: false, error: `未找到会话 ${id}` };
 
+        const targetModelDef = snapshot.models.find((m) => m.id === nextModel);
+        const clampedEffort = nextEffort
+          ? resolveModelEffort(nextEffort, targetModelDef?.supportedEfforts)
+          : undefined;
+
+        // Effort-only change on the same model: update session.effort without emitting a model handoff divider
+        if (nextModel === session.model && clampedEffort) {
+          await this.kernel.commitEvent(
+            {
+              type: 'session.updated',
+              actor,
+              entityType: 'session',
+              entityId: id,
+              payload: { effort: clampedEffort },
+            },
+            { dispatch: false },
+          );
+          return {
+            ok: true,
+            toast: `思考强度已调整为 ${clampedEffort}`,
+            data: { effort: clampedEffort },
+          };
+        }
+
         const prevModel = session.model;
         const nextProvider = resolveProviderForModel(nextModel, snapshot.models);
         const fromLabel = snapshot.models.find((m) => m.id === prevModel)?.name ?? prevModel;
-        const toLabel = snapshot.models.find((m) => m.id === nextModel)?.name ?? nextModel;
+        const toLabel = targetModelDef?.name ?? nextModel;
 
         let handoffPacket;
         let transcriptItem: Extract<TranscriptItem, { k: 'handoff' }>;
@@ -1216,6 +1291,7 @@ export class CommandHandler {
               previousModel: prevModel,
               model: nextModel,
               cliProvider: nextProvider,
+              ...(clampedEffort ? { effort: clampedEffort } : {}),
               handoff: handoffPacket,
               transcriptItem,
             },
@@ -1438,6 +1514,9 @@ export class CommandHandler {
           { dispatch: false },
         );
 
+        const issueEffort =
+          parseReasoningEffort(payload.effort) ?? modelPick.effort;
+
         await this.kernel.commitEvent(
           {
             type: 'session.created',
@@ -1456,6 +1535,7 @@ export class CommandHandler {
                 state: '开始执行',
                 cliProvider: modelPick.cliProvider,
                 sandbox: 'workspace-write',
+                ...(issueEffort ? { effort: issueEffort } : {}),
               },
               transcript: [
                 { id: slugId('tr-user'), k: 'user', via: true, text: prompt },
@@ -1483,9 +1563,9 @@ export class CommandHandler {
 
         if (this.autoDispatchJobs) {
           if (asBoolean(payload.awaitTurn) === true) {
-            await this.runSessionTurn(sessionId, prompt, actor, issue.project, true);
+            await this.runSessionTurn(sessionId, prompt, actor, issue.project, true, issueEffort);
           } else {
-            this.scheduleBackgroundTurn(sessionId, prompt, actor, issue.project, true);
+            this.scheduleBackgroundTurn(sessionId, prompt, actor, issue.project, true, issueEffort);
           }
         }
 
@@ -1682,6 +1762,7 @@ export class CommandHandler {
         const prompt = asString(payload.prompt) ?? parsed?.prompt ?? rawText;
         if (!prompt) return { ok: false, error: '定时任务描述不能为空' };
 
+        const schedEffort = parseReasoningEffort(payload.effort);
         const schedule: ScheduleItem = {
           id,
           name: asString(payload.name) ?? parsed?.name ?? prompt.slice(0, 24),
@@ -1696,6 +1777,7 @@ export class CommandHandler {
           time: asString(payload.time) ?? parsed?.time ?? '09:00',
           channel: asString(payload.channel) ?? 'main',
           model: asString(payload.model) ?? snapshot.settings.mainModel,
+          ...(schedEffort ? { effort: schedEffort } : {}),
           device: resolveDefaultDeviceId(snapshot, asString(payload.device)),
           notify: (asString(payload.notify) as ScheduleItem['notify'] | undefined) ?? parsed?.notify ?? 'found',
           until: (asString(payload.until) as ScheduleItem['until'] | undefined) ?? parsed?.until ?? 'never',
@@ -1800,6 +1882,11 @@ export class CommandHandler {
           { dispatch: false },
         );
 
+        const schedRunEffort =
+          parseReasoningEffort(payload.effort) ??
+          schedule.effort ??
+          snapshot.settings.mainEffort;
+
         await this.kernel.commitEvent(
           {
             type: 'session.created',
@@ -1818,6 +1905,7 @@ export class CommandHandler {
                 state: '执行中',
                 cliProvider,
                 sandbox: 'workspace-write',
+                ...(schedRunEffort ? { effort: schedRunEffort } : {}),
               },
               transcript: [
                 { id: slugId('tr-user'), k: 'user', via: true, text: schedule.prompt },
@@ -1849,9 +1937,9 @@ export class CommandHandler {
 
         if (this.autoDispatchJobs) {
           if (asBoolean(payload.awaitTurn) === true) {
-            await this.runSessionTurn(sessionId, schedule.prompt, actor, undefined, true);
+            await this.runSessionTurn(sessionId, schedule.prompt, actor, undefined, true, schedRunEffort);
           } else {
-            this.scheduleBackgroundTurn(sessionId, schedule.prompt, actor, undefined, true);
+            this.scheduleBackgroundTurn(sessionId, schedule.prompt, actor, undefined, true, schedRunEffort);
           }
         }
 
@@ -2566,6 +2654,140 @@ export class CommandHandler {
         return { ok: true };
       }
 
+      case 'agent.update': {
+        const provider = parseCodingAgentProvider(payload.provider);
+        if (!provider) {
+          return {
+            ok: false,
+            error: '不支持的 Coding Agent（仅支持 claude / antigravity / codex）',
+          };
+        }
+
+        const updateRes = await this.updateAgentCliFn(provider);
+        if (this.syncLiveCatalogFn) {
+          try {
+            await this.syncLiveCatalogFn(true);
+          } catch {
+            // Keep update result even if live OpenRouter refresh is offline
+          }
+        }
+
+        const versionSummary =
+          updateRes.previousVersion &&
+          updateRes.newVersion &&
+          updateRes.previousVersion !== updateRes.newVersion
+            ? `${updateRes.previousVersion} → ${updateRes.newVersion}`
+            : updateRes.newVersion
+              ? `v${updateRes.newVersion}`
+              : '';
+        const toast = updateRes.ok
+          ? `${provider} 更新完成${versionSummary ? `（${versionSummary}）` : ''}`
+          : updateRes.error ?? `${provider} 更新失败`;
+
+        return {
+          ok: updateRes.ok,
+          toast,
+          message: toast,
+          data: updateRes,
+          ...(updateRes.ok ? {} : { error: updateRes.error ?? toast }),
+        };
+      }
+
+      case 'agent.visibility': {
+        const provider = asString(payload.provider);
+        const hidden = asBoolean(payload.hidden);
+        if (!provider || hidden === undefined) {
+          return { ok: false, error: '缺少 provider 或 hidden 参数' };
+        }
+        const snapshot = this.kernel.getSnapshot();
+        const current = new Set(snapshot.settings.hiddenAgents ?? []);
+        if (hidden) current.add(provider);
+        else current.delete(provider);
+        const hiddenAgents = Array.from(current);
+
+        await this.kernel.commitEvent(
+          {
+            type: 'setting.updated',
+            actor,
+            entityType: 'setting',
+            entityId: 'settings',
+            payload: { patch: { hiddenAgents } },
+          },
+          { dispatch: false },
+        );
+        return { ok: true, data: { hiddenAgents } };
+      }
+
+      case 'model.visibility': {
+        const modelId = asString(payload.modelId);
+        const hidden = asBoolean(payload.hidden);
+        if (!modelId || hidden === undefined) {
+          return { ok: false, error: '缺少 modelId 或 hidden 参数' };
+        }
+        const snapshot = this.kernel.getSnapshot();
+        const current = new Set(snapshot.settings.hiddenModels ?? []);
+        if (hidden) current.add(modelId);
+        else current.delete(modelId);
+        const hiddenModels = Array.from(current);
+
+        await this.kernel.commitEvent(
+          {
+            type: 'setting.updated',
+            actor,
+            entityType: 'setting',
+            entityId: 'settings',
+            payload: { patch: { hiddenModels } },
+          },
+          { dispatch: false },
+        );
+        return { ok: true, data: { hiddenModels } };
+      }
+
+      case 'benchmark.score.set': {
+        const modelId = asString(payload.modelId);
+        const benchmarkId = asString(payload.benchmarkId) ?? asString(payload.domain);
+        const domain = asString(payload.domain) ?? benchmarkId;
+        if (!modelId || !benchmarkId) {
+          return { ok: false, error: '缺少 modelId 或 domain/benchmarkId 参数' };
+        }
+
+        let score: number | null;
+        if (payload.score === null) {
+          score = null;
+        } else {
+          const num = asNumber(payload.score);
+          if (num === undefined || num < 0 || num > 100) {
+            return { ok: false, error: '分数必须是 0 到 100 之间的数字，或为 null 以清除' };
+          }
+          score = Math.round(num * 100) / 100;
+        }
+
+        const fetchedAt = new Date().toISOString();
+        await this.kernel.commitEvent(
+          {
+            type: 'benchmark.score.set',
+            actor,
+            entityType: 'benchmark',
+            entityId: benchmarkId,
+            payload: {
+              modelId,
+              benchmarkId,
+              domain,
+              score,
+              fetchedAt,
+              source: '手动录入',
+            },
+          },
+          { dispatch: false },
+        );
+
+        return {
+          ok: true,
+          toast: score === null ? '已清除该项评分' : `已保存手动评分 ${score}`,
+          data: { modelId, benchmarkId, domain, score, fetchedAt },
+        };
+      }
+
       case 'catalog.sync': {
         if (!this.syncLiveCatalogFn) {
           return { ok: false, error: 'Live catalog sync is not configured' };
@@ -2574,7 +2796,7 @@ export class CommandHandler {
         const toast =
           summary.modelsCount > 0
             ? `已同步 ${summary.authenticatedProviders.join(' / ')} 账号，加载 ${summary.modelsCount} 个真实模型`
-            : '已重新检测原生 CLI，当前尚无已登录的 AI CLI 账号';
+            : '已重新检测 Coding Agent，当前尚无已登录的 Coding Agent 账号';
         return { ok: true, toast, message: toast, data: summary };
       }
 
@@ -2582,12 +2804,41 @@ export class CommandHandler {
         const snapshot = this.kernel.getSnapshot();
         if (snapshot.models.length === 0) {
           const msg =
-            '尚未登录任何原生 CLI，无法拉取对应模型评测。请先在「设置 → 账号与原生 CLI」完成登录。';
+            '尚未登录任何 Coding Agent，无法拉取对应模型评测。请先在「设置 → Coding Agent」完成登录。';
           return { ok: false, error: msg, toast: msg };
         }
 
+        const useMainBot = asBoolean(payload.useMainBot) === true;
+        const mainBotResearcher = useMainBot
+          ? async (researchPrompt: string): Promise<string> => {
+              const targetModel = snapshot.settings.mainModel || snapshot.models[0].id;
+              const targetProvider = resolveProviderForModel(targetModel, snapshot.models);
+              const res = await this.gatewayRegistry.runTurn(
+                {
+                  sessionId: slugId('bench-research'),
+                  provider: targetProvider,
+                  model: targetModel,
+                  effort: 'medium',
+                  prompt: researchPrompt,
+                  cwd: process.cwd(),
+                  sandbox: 'read-only',
+                  timeoutMs: 90_000,
+                },
+                () => {
+                  // Research turn output collected from result.text
+                },
+              );
+              if (!res.ok) {
+                throw new Error(res.error ?? '主 Bot 联网查证失败');
+              }
+              return res.text;
+            }
+          : undefined;
+
         const fetched = await fetchLiveBenchmarks(snapshot.models, {
           fetchImpl: this.fetchImpl,
+          existingBenchmarks: snapshot.benchmarks,
+          mainBotResearcher,
         });
 
         if (fetched.sourcesSucceeded.length === 0) {
@@ -2913,9 +3164,11 @@ export class CommandHandler {
         const name = asString(payload.name)?.trim();
         if (!name) return { ok: false, error: '集成名称不能为空' };
         const id = asString(payload.id) ?? slugId('int');
+        const desc = asString(payload.desc);
         const integration = {
           id,
           name,
+          ...(desc ? { desc } : {}),
           cat: (asString(payload.cat) as 'cli' | 'mcp' | 'hook' | 'ci' | undefined) ?? 'mcp',
           icon: asString(payload.icon) ?? 'plug',
           where: asStringArray(payload.where) ?? [],
@@ -2934,6 +3187,23 @@ export class CommandHandler {
         );
         this.integrationsGateway.upsertIntegration(integration);
         return { ok: true, data: { id } };
+      }
+
+      case 'integration.remove': {
+        const id = asString(payload.id);
+        if (!id) return { ok: false, error: '缺少集成 ID' };
+
+        await this.kernel.commitEvent(
+          {
+            type: 'integration.toggled',
+            actor,
+            entityType: 'integration',
+            entityId: id,
+            payload: { deleted: true },
+          },
+          { dispatch: false },
+        );
+        return { ok: true };
       }
 
       case 'release.check': {
@@ -3263,6 +3533,7 @@ export class CommandHandler {
     actor: EventActor,
     projectOverride?: string,
     includeChatSummary = false,
+    effortOverride?: ReasoningEffort,
   ): Promise<{ ok: boolean; text?: string; error?: string }> {
     const snapshot = this.kernel.getSnapshot();
     const session = snapshot.sessions.find((s) => s.id === sessionId);
@@ -3280,6 +3551,12 @@ export class CommandHandler {
       activeThreadId: thread?.id,
     });
 
+    const modelDef = snapshot.models.find((m) => m.id === session.model);
+    const desiredEffort = effortOverride ?? session.effort ?? snapshot.settings.mainEffort;
+    const resolvedEffort = desiredEffort
+      ? resolveModelEffort(desiredEffort, modelDef?.supportedEfforts)
+      : undefined;
+
     const job: WorkerJob = {
       id: slugId(`job-${sessionId}`),
       kind: 'cli.turn',
@@ -3290,6 +3567,7 @@ export class CommandHandler {
       payload: {
         model: session.model,
         provider: session.cliProvider ?? resolveProviderForModel(session.model, snapshot.models),
+        ...(resolvedEffort ? { effort: resolvedEffort } : {}),
         prompt,
         systemPrompt: channelContext.systemPrompt,
       },
@@ -3297,7 +3575,12 @@ export class CommandHandler {
 
     const result = await this.workerHub.dispatchJob(session.device || 'auto', job);
     const dataRec = asRecord(result.data);
-    const chunks = extractChunksFromWorkerData(result.data);
+    const rawChunks = extractChunksFromWorkerData(result.data);
+    // Suppress empty/whitespace-only thinking chunks unless explicitly marked `redacted: true`
+    const chunks = rawChunks.filter((ch) => {
+      if (ch.kind !== 'thinking') return true;
+      return ch.text.trim().length > 0 || (ch as { redacted?: boolean }).redacted === true;
+    });
     if (!result.ok && result.error && chunks.length === 0) {
       chunks.push({ kind: 'error', message: result.error });
     }
@@ -3316,6 +3599,9 @@ export class CommandHandler {
       });
 
       for (const item of projected.transcriptItems) {
+        if (item.k === 'think' && item.text.trim().length === 0 && item.redacted !== true) {
+          continue;
+        }
         await this.kernel.commitEvent(
           {
             type: 'transcript.entry.appended',

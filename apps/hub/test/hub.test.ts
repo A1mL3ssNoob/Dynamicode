@@ -25,10 +25,10 @@ const MOCK_CLIS: CliDetectionResult[] = [
     platform: process.platform,
   },
   {
-    name: 'gemini',
+    name: 'antigravity',
     installed: false,
-    authHint: 'run gemini',
-    providerKind: 'gemini',
+    authHint: 'run agy login',
+    providerKind: 'antigravity',
     platform: process.platform,
   },
   {
@@ -59,8 +59,8 @@ const CLAUDE_AUTH_ACCOUNTS: CliAccountStatus[] = [
     checkedAt: '2026-12-21T00:00:00.000Z',
   },
   {
-    provider: 'gemini',
-    cliName: 'gemini',
+    provider: 'antigravity',
+    cliName: 'agy',
     installed: false,
     authenticated: false,
     checkedAt: '2026-12-21T00:00:00.000Z',
@@ -121,6 +121,7 @@ function createMockLiveFetch(options: { failBenchmarks?: boolean } = {}): typeof
           status: 503,
           statusText: 'Service Unavailable',
           json: async () => ({}),
+          text: async () => '{}',
         } as Response;
       }
       return {
@@ -128,6 +129,7 @@ function createMockLiveFetch(options: { failBenchmarks?: boolean } = {}): typeof
         status: 200,
         statusText: 'OK',
         json: async () => MOCK_OPENROUTER_PAYLOAD,
+        text: async () => JSON.stringify(MOCK_OPENROUTER_PAYLOAD),
       } as Response;
     }
     if (url.includes('swe-bench')) {
@@ -137,6 +139,7 @@ function createMockLiveFetch(options: { failBenchmarks?: boolean } = {}): typeof
           status: 502,
           statusText: 'Bad Gateway',
           json: async () => ({}),
+          text: async () => '{}',
         } as Response;
       }
       return {
@@ -144,6 +147,7 @@ function createMockLiveFetch(options: { failBenchmarks?: boolean } = {}): typeof
         status: 200,
         statusText: 'OK',
         json: async () => MOCK_SWEBENCH_PAYLOAD,
+        text: async () => JSON.stringify(MOCK_SWEBENCH_PAYLOAD),
       } as Response;
     }
     return {
@@ -151,6 +155,7 @@ function createMockLiveFetch(options: { failBenchmarks?: boolean } = {}): typeof
       status: 404,
       statusText: 'Not Found',
       json: async () => ({}),
+      text: async () => '{}',
     } as Response;
   }) as typeof fetch;
 }
@@ -310,7 +315,7 @@ describe('@dynamic/hub integration', () => {
       payload: {},
     });
     expect(benchNoCli.data.ok).toBe(false);
-    expect(benchNoCli.data.error).toContain('尚未登录任何原生 CLI');
+    expect(benchNoCli.data.error).toContain('尚未登录任何 Coding Agent');
   });
 
   it('serves /api/health, /api/snapshot, /api/events, /api/clis, static SPA fallback, and Tauri/localhost CORS', async () => {
@@ -400,7 +405,8 @@ describe('@dynamic/hub integration', () => {
     expect(snap.models.some((m) => m.id === 'anthropic/claude-opus-4.6')).toBe(true);
     expect(snap.models.some((m) => m.vendor === 'openai' || m.vendor === 'google')).toBe(false);
     expect(snap.settings.accounts.claude).toBe(true);
-    expect(snap.settings.accounts.chatgpt).toBe(false);
+    expect(snap.settings.accounts.codex).toBe(false);
+    expect(snap.settings.accounts.antigravity).toBe(false);
     expect(snap.settings.mainModel).toBe('anthropic/claude-opus-4.6');
 
     // Real benchmark refresh matches verified SWE-bench score & leaves unmatched models blank
@@ -1053,7 +1059,291 @@ describe('@dynamic/hub integration', () => {
       true,
     );
     expect(resetEmpty.data.snapshot.settings.accounts.claude).toBe(true);
-    expect(resetEmpty.data.snapshot.settings.accounts.chatgpt).toBe(false);
+    expect(resetEmpty.data.snapshot.settings.accounts.codex).toBe(false);
+
+    workerWs.close();
+  });
+
+  it('handles Wave 3 commands: agent.update, agent/model visibility, benchmark.score.set, effort forwarding, diskVolumes, integration.remove, and empty-thinking suppression', async () => {
+    const dispatchedJobs: Array<{ kind: string; payload: Record<string, unknown> }> = [];
+    const hub = await startTestHub({
+      autoDispatchJobs: true,
+      updateAgentCli: async (provider) => ({
+        ok: true,
+        provider,
+        command: provider === 'claude' ? 'claude update' : 'agy update',
+        previousVersion: '2.1.352',
+        newVersion: '2.1.353',
+        stdout: 'Updated successfully',
+        stderr: '',
+      }),
+    });
+
+    await hub.syncLiveCatalog(true);
+
+    // Health reports bumped version 0.1.1
+    const health = await getJson<{ version: string }>(hub.url, '/api/health');
+    expect(health.data.version).toBe('0.1.1');
+
+    // Connect Worker with multi-disk diskVolumes and inspect effort + thinking chunks
+    const workerDevice: DeviceNode = {
+      id: 'worker-w3',
+      name: 'Workstation',
+      role: 'Worker',
+      icon: 'monitor',
+      os: 'windows',
+      osVersion: 'Windows 11',
+      arch: 'x64',
+      status: 'online',
+      cpu: 10,
+      mem: [12, 64],
+      disk: [1250, 3072],
+      diskVolumes: [
+        { mount: 'C:', label: 'System', usedGb: 450, totalGb: 1024 },
+        { mount: 'D:', label: 'Data', usedGb: 800, totalGb: 2048 },
+      ],
+      uptime: '2h',
+      latency: '3ms',
+      capabilities: ['Git'],
+      tools: ['powershell', 'git', 'claude'],
+      cliProviders: ['claude'],
+      cliAccounts: CLAUDE_AUTH_ACCOUNTS,
+      repos: [],
+      tailscaleIp: '100.64.0.22',
+    };
+
+    const workerWs = new WebSocket(hub.workerWsUrl);
+    await waitForWsOpen(workerWs);
+
+    workerWs.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+      if (msg.type !== 'ws:worker.job') return;
+      const job = msg.job as {
+        id: string;
+        kind: string;
+        sessionId?: string;
+        payload: Record<string, unknown>;
+      };
+      dispatchedJobs.push({ kind: job.kind, payload: job.payload });
+      if (job.kind === 'cli.turn') {
+        // Send an empty thinking chunk (MUST be suppressed), a redacted thinking chunk (MUST be kept),
+        // a real thinking chunk, and a final text chunk
+        workerWs.send(
+          JSON.stringify({
+            type: 'ws:worker.chunk',
+            jobId: job.id,
+            sessionId: job.sessionId,
+            chunk: { kind: 'thinking', text: '   ' },
+          }),
+        );
+        workerWs.send(
+          JSON.stringify({
+            type: 'ws:worker.chunk',
+            jobId: job.id,
+            sessionId: job.sessionId,
+            chunk: { kind: 'thinking', text: '', redacted: true },
+          }),
+        );
+        workerWs.send(
+          JSON.stringify({
+            type: 'ws:worker.chunk',
+            jobId: job.id,
+            sessionId: job.sessionId,
+            chunk: { kind: 'text', text: 'Done with effort' },
+          }),
+        );
+        workerWs.send(
+          JSON.stringify({
+            type: 'ws:worker.result',
+            result: {
+              jobId: job.id,
+              deviceId: workerDevice.id,
+              ok: true,
+              data: { text: 'Done with effort' },
+              durationMs: 10,
+            },
+          }),
+        );
+      }
+    });
+
+    workerWs.send(JSON.stringify({ type: 'ws:worker.register', device: workerDevice }));
+    await new Promise<void>((resolve, reject) => {
+      const deadline = Date.now() + 3000;
+      const check = () => {
+        const dev = hub.kernel.getSnapshot().devices.find((d) => d.id === workerDevice.id);
+        if (dev?.diskVolumes?.length === 2) {
+          resolve();
+          return;
+        }
+        if (Date.now() > deadline) {
+          reject(new Error('Timed out waiting for diskVolumes registration'));
+          return;
+        }
+        setTimeout(check, 20);
+      };
+      check();
+    });
+
+    // Heartbeat updates diskVolumes cleanly
+    workerWs.send(
+      JSON.stringify({
+        type: 'ws:worker.heartbeat',
+        deviceId: workerDevice.id,
+        cpu: 25,
+        mem: [14, 64],
+        disk: [1260, 3072],
+        diskVolumes: [
+          { mount: 'C:', label: 'System', usedGb: 460, totalGb: 1024 },
+          { mount: 'D:', label: 'Data', usedGb: 800, totalGb: 2048 },
+        ],
+      }),
+    );
+    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    expect(
+      hub.kernel.getSnapshot().devices.find((d) => d.id === workerDevice.id)?.diskVolumes?.[0]
+        ?.usedGb,
+    ).toBe(460);
+
+    // 1. agent.update
+    const updRes = await postJson<{
+      ok: boolean;
+      data: { provider: string; newVersion: string };
+    }>(hub.url, '/api/commands', {
+      type: 'agent.update',
+      payload: { provider: 'claude' },
+    });
+    expect(updRes.data.ok).toBe(true);
+    expect(updRes.data.data.newVersion).toBe('2.1.353');
+
+    // 2. agent.visibility & model.visibility
+    const hideAgent = await postJson<{ ok: boolean; snapshot: WorkspaceSnapshot }>(
+      hub.url,
+      '/api/commands',
+      { type: 'agent.visibility', payload: { provider: 'codex', hidden: true } },
+    );
+    expect(hideAgent.data.snapshot.settings.hiddenAgents).toContain('codex');
+
+    const hideModel = await postJson<{ ok: boolean; snapshot: WorkspaceSnapshot }>(
+      hub.url,
+      '/api/commands',
+      {
+        type: 'model.visibility',
+        payload: { modelId: 'anthropic/claude-sonnet-4.5', hidden: true },
+      },
+    );
+    expect(hideModel.data.snapshot.settings.hiddenModels).toContain('anthropic/claude-sonnet-4.5');
+
+    // 3. benchmark.score.set (set + preserve across benchmark.refresh + clear with null)
+    const setScore = await postJson<{ ok: boolean; snapshot: WorkspaceSnapshot }>(
+      hub.url,
+      '/api/commands',
+      {
+        type: 'benchmark.score.set',
+        payload: {
+          modelId: 'anthropic/claude-opus-4.6',
+          domain: 'custom-code',
+          score: 88.5,
+        },
+      },
+    );
+    expect(setScore.data.ok).toBe(true);
+    expect(
+      setScore.data.snapshot.benchmarks['custom-code']?.scores['anthropic/claude-opus-4.6'],
+    ).toBe(88.5);
+
+    const refreshAfterManual = await postJson<{ ok: boolean; snapshot: WorkspaceSnapshot }>(
+      hub.url,
+      '/api/commands',
+      { type: 'benchmark.refresh', payload: { useMainBot: false } },
+    );
+    expect(refreshAfterManual.data.ok).toBe(true);
+    expect(
+      refreshAfterManual.data.snapshot.benchmarks['custom-code']?.scores[
+        'anthropic/claude-opus-4.6'
+      ],
+    ).toBe(88.5);
+
+    const clearScore = await postJson<{ ok: boolean; snapshot: WorkspaceSnapshot }>(
+      hub.url,
+      '/api/commands',
+      {
+        type: 'benchmark.score.set',
+        payload: {
+          modelId: 'anthropic/claude-opus-4.6',
+          domain: 'custom-code',
+          score: null,
+        },
+      },
+    );
+    expect(
+      clearScore.data.snapshot.benchmarks['custom-code']?.scores['anthropic/claude-opus-4.6'],
+    ).toBeUndefined();
+
+    // 4. Effort forwarding + empty thinking suppression + redacted thinking preservation
+    await postJson(hub.url, '/api/commands', {
+      type: 'route.update',
+      payload: { id: 'backend', effort: 'max' },
+    });
+    expect(hub.kernel.getSnapshot().routingRules.backend.effort).toBe('max');
+
+    const sessRes = await postJson<{
+      ok: boolean;
+      data: { id: string };
+      snapshot: WorkspaceSnapshot;
+    }>(hub.url, '/api/commands', {
+      type: 'session.create',
+      payload: {
+        prompt: '测试思考强度传递',
+        model: 'anthropic/claude-opus-4.6',
+        effort: 'high',
+        awaitTurn: true,
+      },
+    });
+    expect(sessRes.data.ok).toBe(true);
+    const sid = sessRes.data.data.id;
+    expect(dispatchedJobs[dispatchedJobs.length - 1]?.payload.effort).toBe('high');
+
+    // Verify empty non-redacted thinking chunk was suppressed while redacted thinking was preserved
+    const tr = sessRes.data.snapshot.transcripts[sid];
+    const thinkItems = tr.filter((it) => it.k === 'think');
+    expect(thinkItems).toHaveLength(1);
+    expect(thinkItems[0].k === 'think' && thinkItems[0].redacted).toBe(true);
+
+    // Effort-only session.switchModel updates effort cleanly without adding a handoff divider
+    const beforeHandoffs = tr.filter((it) => it.k === 'handoff').length;
+    const effortOnly = await postJson<{ ok: boolean; snapshot: WorkspaceSnapshot }>(
+      hub.url,
+      '/api/commands',
+      {
+        type: 'session.switchModel',
+        payload: {
+          sessionId: sid,
+          modelId: 'anthropic/claude-opus-4.6',
+          effort: 'medium',
+        },
+      },
+    );
+    expect(effortOnly.data.ok).toBe(true);
+    expect(effortOnly.data.snapshot.sessions.find((s) => s.id === sid)?.effort).toBe('medium');
+    expect(
+      effortOnly.data.snapshot.transcripts[sid].filter((it) => it.k === 'handoff').length,
+    ).toBe(beforeHandoffs);
+
+    // 5. integration.add + integration.remove
+    const addInt = await postJson<{ ok: boolean; data: { id: string } }>(
+      hub.url,
+      '/api/commands',
+      { type: 'integration.add', payload: { name: 'Custom MCP', cat: 'mcp', desc: 'Test MCP' } },
+    );
+    expect(addInt.data.ok).toBe(true);
+    const rmInt = await postJson<{ ok: boolean; snapshot: WorkspaceSnapshot }>(
+      hub.url,
+      '/api/commands',
+      { type: 'integration.remove', payload: { id: addInt.data.data.id } },
+    );
+    expect(rmInt.data.ok).toBe(true);
+    expect(rmInt.data.snapshot.integrations.some((i) => i.id === addInt.data.data.id)).toBe(false);
 
     workerWs.close();
   });

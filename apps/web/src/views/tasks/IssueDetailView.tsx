@@ -1,7 +1,15 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { Issue, IssuePriority, IssueStatus, WorkspaceSnapshot } from '@dynamic/protocol';
+import type {
+  Issue,
+  IssuePriority,
+  IssueStatus,
+  ReasoningEffort,
+  WorkspaceSnapshot,
+} from '@dynamic/protocol';
 import { Icon } from '../../components/Icons';
+import { MarkdownText } from '../../components/MarkdownText';
 import {
+  EffortPicker,
   MainHeader,
   PopoverMenuItem,
   StatusBadge,
@@ -31,6 +39,7 @@ interface ActivityEntry {
   who: string;
   what: string;
   when: string;
+  markdown?: boolean;
 }
 
 export interface IssueDetailViewProps {
@@ -57,7 +66,11 @@ export const IssueDetailView: React.FC<IssueDetailViewProps> = ({ issue, snapsho
   const [title, setTitle] = useState(issue.title);
   const [desc, setDesc] = useState(issue.desc ?? '');
   const [newSub, setNewSub] = useState('');
+  const [runEffort, setRunEffort] = useState<ReasoningEffort>('medium');
   const descRef = useRef<HTMLTextAreaElement>(null);
+
+  const assignedModelDef =
+    issue.who && issue.who !== 'me' ? models.find((m) => m.id === issue.who) : undefined;
 
   useEffect(() => {
     setTitle(issue.title);
@@ -113,8 +126,9 @@ export const IssueDetailView: React.FC<IssueDetailViewProps> = ({ issue, snapsho
       : []),
     ...(issue.comments ?? []).map((c) => ({
       who: c.author || '我',
-      what: `评论：${c.text}`,
+      what: c.text,
       when: c.time,
+      markdown: true,
     })),
   ];
 
@@ -159,10 +173,14 @@ export const IssueDetailView: React.FC<IssueDetailViewProps> = ({ issue, snapsho
   };
 
   const handleRunIssue = async () => {
-    const model = issue.who && issue.who !== 'me' ? issue.who : 'sonnet';
+    const defaultModel = models.some((m) => m.id === 'sonnet')
+      ? 'sonnet'
+      : (models[0]?.id ?? 'sonnet');
+    const model = issue.who && issue.who !== 'me' ? issue.who : defaultModel;
     const res = await dispatchAction<{ threadId?: string }>('issue.run', {
       id: issue.id,
       model,
+      effort: runEffort,
     });
     if (res.ok && !res.toast) {
       const tid = res.data?.threadId;
@@ -543,14 +561,28 @@ export const IssueDetailView: React.FC<IssueDetailViewProps> = ({ issue, snapsho
             <div className="issue-sec">
               <div className="issue-sec-h">动态</div>
               <div className="acts">
-                {baseActivity.map((act, idx) => (
-                  <div key={idx} className="act-row">
-                    <span className="act-dot" />
-                    <b>{act.who}</b>
-                    <span>{act.what}</span>
-                    <span className="muted">{act.when}</span>
-                  </div>
-                ))}
+                {baseActivity.map((act, idx) =>
+                  act.markdown ? (
+                    <div key={idx} className="col" style={{ gap: 4 }}>
+                      <div className="act-row">
+                        <span className="act-dot" />
+                        <b>{act.who}</b>
+                        <span className="muted">评论</span>
+                        <span className="muted">{act.when}</span>
+                      </div>
+                      <div style={{ paddingLeft: 19 }}>
+                        <MarkdownText text={act.what} />
+                      </div>
+                    </div>
+                  ) : (
+                    <div key={idx} className="act-row">
+                      <span className="act-dot" />
+                      <b>{act.who}</b>
+                      <span>{act.what}</span>
+                      <span className="muted">{act.when}</span>
+                    </div>
+                  ),
+                )}
               </div>
               <div style={{ marginTop: 12 }}>
                 <div className="composer-wrap">
@@ -651,6 +683,20 @@ export const IssueDetailView: React.FC<IssueDetailViewProps> = ({ issue, snapsho
               <span className="muted">创建于</span>
               <span className="prop-v">{issue.created}</span>
             </div>
+
+            {(!thread || thread.status === 'done') &&
+              issue.status !== 'done' &&
+              issue.status !== 'canceled' && (
+                <div className="prop" style={{ marginTop: 4 }}>
+                  <span className="muted">思考深度</span>
+                  <EffortPicker
+                    compact
+                    value={runEffort}
+                    supported={assignedModelDef?.supportedEfforts}
+                    onChange={setRunEffort}
+                  />
+                </div>
+              )}
 
             <div className="side-cta">
               {thread && thread.status !== 'done' ? (

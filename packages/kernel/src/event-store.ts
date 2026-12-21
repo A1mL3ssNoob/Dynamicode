@@ -57,6 +57,98 @@ interface RawMetaRow {
 const VAULT_PREFIX = 'secret:';
 const VAULT_KEY_META = 'vault_local_key';
 
+const VALID_CLI_PROVIDERS = new Set(['claude', 'codex', 'antigravity', 'acp']);
+const VALID_CLI_ACCOUNT_PROVIDERS = new Set([
+  'claude',
+  'codex',
+  'antigravity',
+  'github',
+  'acp',
+]);
+
+/**
+ * Normalizes legacy persisted WorkspaceSnapshot JSON (e.g. v0.1.0 SQLite snapshots)
+ * so existing user databases hydrate cleanly against the current `@dynamic/protocol` schema:
+ * - Drops legacy `gemini` / `chatgpt` account keys, ensuring `{ claude, codex, antigravity, github }`
+ * - Defaults `mainEffort: 'high'`, `hiddenAgents: []`, `hiddenModels: []`
+ * - Drops deprecated `settings.sandbox`, legacy `'prototype'` mode, and removed `'gemini'` providers
+ */
+export function migrateLegacySnapshot(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return raw;
+  }
+  const snap = structuredClone(raw) as Record<string, unknown>;
+
+  if (snap.mode === 'prototype') {
+    snap.mode = 'empty';
+  }
+
+  if (snap.settings && typeof snap.settings === 'object' && !Array.isArray(snap.settings)) {
+    const settings = snap.settings as Record<string, unknown>;
+    delete settings.sandbox;
+
+    if (settings.mainEffort === undefined) {
+      settings.mainEffort = 'high';
+    }
+    if (!Array.isArray(settings.hiddenAgents)) {
+      settings.hiddenAgents = [];
+    }
+    if (!Array.isArray(settings.hiddenModels)) {
+      settings.hiddenModels = [];
+    }
+
+    const rawAccounts =
+      settings.accounts && typeof settings.accounts === 'object' && !Array.isArray(settings.accounts)
+        ? (settings.accounts as Record<string, unknown>)
+        : {};
+    settings.accounts = {
+      claude: Boolean(rawAccounts.claude),
+      codex: Boolean(rawAccounts.codex),
+      antigravity: Boolean(rawAccounts.antigravity),
+      github: Boolean(rawAccounts.github),
+    };
+  }
+
+  if (Array.isArray(snap.cliAccounts)) {
+    snap.cliAccounts = snap.cliAccounts.filter(
+      (acc) =>
+        acc &&
+        typeof acc === 'object' &&
+        VALID_CLI_ACCOUNT_PROVIDERS.has(String((acc as Record<string, unknown>).provider)),
+    );
+  }
+
+  if (Array.isArray(snap.devices)) {
+    for (const dev of snap.devices) {
+      if (!dev || typeof dev !== 'object') continue;
+      const rec = dev as Record<string, unknown>;
+      if (Array.isArray(rec.cliProviders)) {
+        rec.cliProviders = rec.cliProviders.filter((p) => VALID_CLI_PROVIDERS.has(String(p)));
+      }
+      if (Array.isArray(rec.cliAccounts)) {
+        rec.cliAccounts = rec.cliAccounts.filter(
+          (acc) =>
+            acc &&
+            typeof acc === 'object' &&
+            VALID_CLI_ACCOUNT_PROVIDERS.has(String((acc as Record<string, unknown>).provider)),
+        );
+      }
+    }
+  }
+
+  if (Array.isArray(snap.sessions)) {
+    for (const sess of snap.sessions) {
+      if (!sess || typeof sess !== 'object') continue;
+      const rec = sess as Record<string, unknown>;
+      if (rec.cliProvider !== undefined && !VALID_CLI_PROVIDERS.has(String(rec.cliProvider))) {
+        delete rec.cliProvider;
+      }
+    }
+  }
+
+  return snap;
+}
+
 /**
  * Append-only SQLite Event Ledger backed by Node.js 24 native `node:sqlite` (`DatabaseSync`).
  *
@@ -304,7 +396,8 @@ export class EventStore {
     if (!row) {
       return null;
     }
-    const state = WorkspaceSnapshotSchema.parse(JSON.parse(row.state_json));
+    const rawJson: unknown = JSON.parse(row.state_json);
+    const state = WorkspaceSnapshotSchema.parse(migrateLegacySnapshot(rawJson));
     return {
       id: row.id,
       seq: Number(row.seq),

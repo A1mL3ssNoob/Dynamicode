@@ -11,7 +11,7 @@ import {
 export const KNOWN_CLIS = [
   'claude',
   'codex',
-  'gemini',
+  'antigravity',
   'opencode',
   'gh',
   'git',
@@ -22,6 +22,8 @@ export const KNOWN_CLIS = [
 ] as const;
 
 export type KnownCliName = (typeof KNOWN_CLIS)[number];
+export type CodingAgentProvider = 'claude' | 'codex' | 'antigravity';
+export type DetectableAuthProvider = 'claude' | 'codex' | 'antigravity' | 'github';
 
 export interface CliDetectionResult {
   name: string;
@@ -39,12 +41,31 @@ export interface CliDetectOptions {
   env?: NodeJS.ProcessEnv;
 }
 
+export interface CodingAgentUpdateOptions extends CliDetectOptions {
+  /** Override update command timeout in ms (default: 120_000) */
+  updateTimeoutMs?: number;
+}
+
+export interface CodingAgentUpdateResult {
+  ok: boolean;
+  provider: CodingAgentProvider;
+  command: string;
+  previousVersion?: string;
+  newVersion?: string;
+  stdout: string;
+  stderr: string;
+  error?: string;
+  accountStatus?: CliAccountStatus;
+}
+
 interface CliSpec {
+  binaryAlias?: string;
   providerKind?: CliProviderKind;
   versionArgs: string[];
   authHint: string;
   configPaths?: (home: string) => string[];
   configuredHint?: string;
+  windowsFallbackPaths?: (home: string) => string[];
 }
 
 const CLI_SPECS: Record<string, CliSpec> = {
@@ -62,18 +83,38 @@ const CLI_SPECS: Record<string, CliSpec> = {
     configPaths: (home) => [path.join(home, '.codex')],
     configuredHint: '已检测到本地 Codex 配置目录（使用本机官方订阅鉴权）',
   },
-  gemini: {
-    providerKind: 'gemini',
+  antigravity: {
+    binaryAlias: 'agy',
+    providerKind: 'antigravity',
     versionArgs: ['--version'],
-    authHint: '运行 `gemini` 并按提示登录 Google 账号',
-    configPaths: (home) => [path.join(home, '.gemini')],
-    configuredHint: '已检测到本地 Gemini 配置目录（使用本机官方账号鉴权）',
+    authHint: '运行 `agy login` 登录官方 Antigravity（反重力）账号',
+    configPaths: (home) => [path.join(home, '.mirasim', 'agents', 'antigravity')],
+    configuredHint: '已检测到本地 Antigravity CLI 目录（使用本机官方账号鉴权）',
+    windowsFallbackPaths: (home) => [
+      path.join(home, '.mirasim', 'agents', 'antigravity', 'current', 'bin', 'agy.EXE'),
+      path.join(home, '.mirasim', 'agents', 'antigravity', 'current', 'bin', 'agy.exe'),
+    ],
+  },
+  agy: {
+    binaryAlias: 'agy',
+    providerKind: 'antigravity',
+    versionArgs: ['--version'],
+    authHint: '运行 `agy login` 登录官方 Antigravity（反重力）账号',
+    configPaths: (home) => [path.join(home, '.mirasim', 'agents', 'antigravity')],
+    configuredHint: '已检测到本地 Antigravity CLI 目录（使用本机官方账号鉴权）',
+    windowsFallbackPaths: (home) => [
+      path.join(home, '.mirasim', 'agents', 'antigravity', 'current', 'bin', 'agy.EXE'),
+      path.join(home, '.mirasim', 'agents', 'antigravity', 'current', 'bin', 'agy.exe'),
+    ],
   },
   opencode: {
     providerKind: 'acp',
     versionArgs: ['--version'],
     authHint: '运行 `opencode auth login` 配置官方模型提供方（通过标准 ACP 协议通信）',
-    configPaths: (home) => [path.join(home, '.config', 'opencode'), path.join(home, '.local', 'share', 'opencode')],
+    configPaths: (home) => [
+      path.join(home, '.config', 'opencode'),
+      path.join(home, '.local', 'share', 'opencode'),
+    ],
     configuredHint: '已检测到本地 OpenCode 配置目录（支持标准 ACP 协议）',
   },
   gh: {
@@ -123,7 +164,7 @@ function runExecFileSafe(
         {
           timeout: timeoutMs,
           windowsHide: true,
-          maxBuffer: 256 * 1024,
+          maxBuffer: 1024 * 1024,
           env: env ?? process.env,
         },
         (error, stdout, stderr) => {
@@ -175,14 +216,29 @@ export async function resolveBinaryPath(
     return fs.existsSync(name) ? name : undefined;
   }
 
+  const spec = CLI_SPECS[name];
+  const lookupName = spec?.binaryAlias ?? name;
+
   if (platform === 'win32') {
-    const res = await runExecFileSafe('where.exe', [name], timeoutMs, options.env);
-    if (!res.ok || !res.stdout.trim()) return undefined;
-    const lines = res.stdout.split(/\r?\n/);
-    return pickPreferredWindowsBinary(lines);
+    const res = await runExecFileSafe('where.exe', [lookupName], timeoutMs, options.env);
+    if (res.ok && res.stdout.trim()) {
+      const lines = res.stdout.split(/\r?\n/);
+      const found = pickPreferredWindowsBinary(lines);
+      if (found) return found;
+    }
+
+    if (spec?.windowsFallbackPaths) {
+      const home = options.env?.USERPROFILE ?? os.homedir();
+      for (const candidate of spec.windowsFallbackPaths(home)) {
+        if (fs.existsSync(candidate)) {
+          return candidate;
+        }
+      }
+    }
+    return undefined;
   }
 
-  const res = await runExecFileSafe('which', [name], timeoutMs, options.env);
+  const res = await runExecFileSafe('which', [lookupName], timeoutMs, options.env);
   if (!res.ok || !res.stdout.trim()) return undefined;
   const first = res.stdout
     .split(/\r?\n/)
@@ -311,7 +367,7 @@ export async function detectAllClis(
 export async function detectProviderClis(
   options: CliDetectOptions = {},
 ): Promise<CliDetectionResult[]> {
-  const providers: KnownCliName[] = ['claude', 'codex', 'gemini', 'opencode'];
+  const providers: KnownCliName[] = ['claude', 'codex', 'antigravity', 'opencode'];
   return Promise.all(providers.map((name) => detectCli(name, options)));
 }
 
@@ -346,11 +402,16 @@ export function parseClaudeAuthStatusOutput(stdout: string, stderr = ''): Parsed
   try {
     const parsed = JSON.parse(raw.slice(start, end + 1)) as Record<string, unknown>;
     const loggedIn = Boolean(parsed.loggedIn);
-    const email = typeof parsed.email === 'string' && parsed.email.trim() ? parsed.email.trim() : undefined;
+    const email =
+      typeof parsed.email === 'string' && parsed.email.trim() ? parsed.email.trim() : undefined;
     const orgName =
-      typeof parsed.orgName === 'string' && parsed.orgName.trim() ? parsed.orgName.trim() : undefined;
+      typeof parsed.orgName === 'string' && parsed.orgName.trim()
+        ? parsed.orgName.trim()
+        : undefined;
     const planTier =
-      (typeof parsed.planTier === 'string' && parsed.planTier.trim() ? parsed.planTier.trim() : undefined) ??
+      (typeof parsed.planTier === 'string' && parsed.planTier.trim()
+        ? parsed.planTier.trim()
+        : undefined) ??
       (typeof parsed.subscriptionType === 'string' && parsed.subscriptionType.trim()
         ? parsed.subscriptionType.trim()
         : undefined);
@@ -391,7 +452,9 @@ export function parseGhAuthStatusOutput(
   return {
     authenticated: false,
     accountLabel,
-    error: combined ? combined.split(/\r?\n/)[0].slice(0, 160) : 'GitHub CLI 未登录（请运行 gh auth login）',
+    error: combined
+      ? combined.split(/\r?\n/)[0].slice(0, 160)
+      : 'GitHub CLI 未登录（请运行 gh auth login）',
   };
 }
 
@@ -461,33 +524,39 @@ export function parseCodexAuthStatusOutput(
 }
 
 /**
- * Pure parser for `gemini` auth status probe output.
+ * Pure parser for `agy login --status` output.
+ * Official `agy login --status` exits 0 when signed in and 1 otherwise.
  */
-export function parseGeminiAuthStatusOutput(
+export function parseAntigravityAuthStatusOutput(
   stdout: string,
   stderr: string,
   ok: boolean,
 ): ParsedAuthProbe {
   const combined = `${stdout}\n${stderr}`.trim();
-  if (!combined) {
-    return {
-      authenticated: false,
-      error: 'Gemini CLI 未登录（请运行 gemini 登录 Google 账号）',
-    };
-  }
 
   const start = combined.indexOf('{');
   const end = combined.lastIndexOf('}');
   if (start !== -1 && end > start) {
     try {
       const parsed = JSON.parse(combined.slice(start, end + 1)) as Record<string, unknown>;
-      const loggedIn = Boolean(parsed.loggedIn ?? parsed.authenticated);
-      const accountLabel =
-        typeof parsed.email === 'string' && parsed.email.trim() ? parsed.email.trim() : undefined;
+      const loggedIn = Boolean(parsed.loggedIn ?? parsed.authenticated ?? parsed.signedIn ?? ok);
+      const email =
+        typeof parsed.email === 'string' && parsed.email.trim()
+          ? parsed.email.trim()
+          : typeof parsed.account === 'string' && parsed.account.trim()
+            ? parsed.account.trim()
+            : undefined;
+      const planTier =
+        typeof parsed.plan === 'string' && parsed.plan.trim()
+          ? parsed.plan.trim()
+          : typeof parsed.tier === 'string' && parsed.tier.trim()
+            ? parsed.tier.trim()
+            : undefined;
       return {
         authenticated: loggedIn,
-        accountLabel,
-        error: loggedIn ? undefined : 'Gemini CLI 未登录',
+        accountLabel: email,
+        planTier,
+        error: loggedIn ? undefined : 'Antigravity CLI 未登录（请运行 agy login）',
       };
     } catch {
       // Fall through to text parsing
@@ -495,18 +564,25 @@ export function parseGeminiAuthStatusOutput(
   }
 
   const lower = combined.toLowerCase();
-  const notLoggedIn =
+  const explicitlyNotSignedIn =
+    lower.includes('not signed in') ||
     lower.includes('not logged in') ||
-    lower.includes('unauthenticated') ||
-    lower.includes('unknown command') ||
-    lower.includes('unknown argument');
-  const loggedIn = ok && !notLoggedIn && (lower.includes('logged in') || lower.includes('authenticated'));
+    lower.includes('please sign in') ||
+    lower.includes('unauthenticated');
+
   const emailMatch = combined.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
+  const signedInAsMatch = combined.match(/(?:signed in|logged in)\s+(?:as\s+)?([^\s(,;]+)/i);
+  const accountLabel = emailMatch?.[0] ?? signedInAsMatch?.[1];
+  const authenticated = ok && !explicitlyNotSignedIn;
 
   return {
-    authenticated: loggedIn,
-    accountLabel: emailMatch?.[0],
-    error: loggedIn ? undefined : combined.split(/\r?\n/)[0].slice(0, 160),
+    authenticated,
+    accountLabel,
+    error: authenticated
+      ? undefined
+      : combined
+        ? combined.split(/\r?\n/)[0].slice(0, 160)
+        : 'Antigravity CLI 未登录（请运行 agy login）',
   };
 }
 
@@ -526,8 +602,14 @@ async function probeClaudeAccount(
     });
   }
 
-  const authTimeout = Math.max(options.timeoutMs ?? 0, 5000);
-  const res = await runBinarySafe(detected.binaryPath, ['auth', 'status'], authTimeout, platform, options.env);
+  const authTimeout = Math.min(5000, Math.max(options.timeoutMs ?? 0, 4500));
+  const res = await runBinarySafe(
+    detected.binaryPath,
+    ['auth', 'status'],
+    authTimeout,
+    platform,
+    options.env,
+  );
   const parsed = parseClaudeAuthStatusOutput(res.stdout, res.stderr);
 
   return CliAccountStatusSchema.parse({
@@ -560,8 +642,14 @@ async function probeGhAccount(
     });
   }
 
-  const authTimeout = Math.max(options.timeoutMs ?? 0, 5000);
-  const res = await runBinarySafe(detected.binaryPath, ['auth', 'status'], authTimeout, platform, options.env);
+  const authTimeout = Math.min(5000, Math.max(options.timeoutMs ?? 0, 4500));
+  const res = await runBinarySafe(
+    detected.binaryPath,
+    ['auth', 'status'],
+    authTimeout,
+    platform,
+    options.env,
+  );
   const parsed = parseGhAuthStatusOutput(res.stdout, res.stderr, res.ok);
 
   return CliAccountStatusSchema.parse({
@@ -593,10 +681,22 @@ async function probeCodexAccount(
     });
   }
 
-  const authTimeout = Math.max(options.timeoutMs ?? 0, 4000);
-  let res = await runBinarySafe(detected.binaryPath, ['login', 'status'], authTimeout, platform, options.env);
+  const authTimeout = Math.min(5000, Math.max(options.timeoutMs ?? 0, 4000));
+  let res = await runBinarySafe(
+    detected.binaryPath,
+    ['login', 'status'],
+    authTimeout,
+    platform,
+    options.env,
+  );
   if (!res.ok && /unknown|unrecognized|invalid/i.test(`${res.stdout}\n${res.stderr}`)) {
-    res = await runBinarySafe(detected.binaryPath, ['auth', 'status'], authTimeout, platform, options.env);
+    res = await runBinarySafe(
+      detected.binaryPath,
+      ['auth', 'status'],
+      authTimeout,
+      platform,
+      options.env,
+    );
   }
   const parsed = parseCodexAuthStatusOutput(res.stdout, res.stderr, res.ok);
 
@@ -614,32 +714,39 @@ async function probeCodexAccount(
   });
 }
 
-async function probeGeminiAccount(
+async function probeAntigravityAccount(
   options: CliDetectOptions,
   checkedAt: string,
 ): Promise<CliAccountStatus> {
   const platform = options.platform ?? process.platform;
-  const detected = await detectCli('gemini', options);
+  const detected = await detectCli('antigravity', options);
   if (!detected.installed || !detected.binaryPath) {
     return CliAccountStatusSchema.parse({
-      provider: 'gemini',
-      cliName: 'gemini',
+      provider: 'antigravity',
+      cliName: 'agy',
       installed: false,
       authenticated: false,
       checkedAt,
     });
   }
 
-  const authTimeout = Math.max(options.timeoutMs ?? 0, 4000);
-  const res = await runBinarySafe(detected.binaryPath, ['auth', 'status'], authTimeout, platform, options.env);
-  const parsed = parseGeminiAuthStatusOutput(res.stdout, res.stderr, res.ok);
+  const authTimeout = Math.min(5000, Math.max(options.timeoutMs ?? 0, 4000));
+  const res = await runBinarySafe(
+    detected.binaryPath,
+    ['login', '--status'],
+    authTimeout,
+    platform,
+    options.env,
+  );
+  const parsed = parseAntigravityAuthStatusOutput(res.stdout, res.stderr, res.ok);
 
   return CliAccountStatusSchema.parse({
-    provider: 'gemini',
-    cliName: 'gemini',
+    provider: 'antigravity',
+    cliName: 'agy',
     installed: true,
     authenticated: parsed.authenticated,
     accountLabel: parsed.accountLabel,
+    planTier: parsed.planTier,
     version: detected.version,
     binaryPath: detected.binaryPath,
     checkedAt,
@@ -648,7 +755,27 @@ async function probeGeminiAccount(
 }
 
 /**
- * Probe real local authentication status for official CLIs (`claude`, `codex`, `gemini`, `gh`).
+ * Probe real authentication status for a single official CLI provider.
+ */
+export async function detectCliAuth(
+  provider: DetectableAuthProvider,
+  options: CliDetectOptions = {},
+): Promise<CliAccountStatus> {
+  const checkedAt = new Date().toISOString();
+  switch (provider) {
+    case 'claude':
+      return probeClaudeAccount(options, checkedAt);
+    case 'codex':
+      return probeCodexAccount(options, checkedAt);
+    case 'antigravity':
+      return probeAntigravityAccount(options, checkedAt);
+    case 'github':
+      return probeGhAccount(options, checkedAt);
+  }
+}
+
+/**
+ * Probe real local authentication status for official CLIs (`claude`, `codex`, `antigravity`, `gh`).
  * Never throws; always returns honest, live-probed CliAccountStatus entries.
  */
 export async function detectCliAccounts(
@@ -658,7 +785,72 @@ export async function detectCliAccounts(
   return Promise.all([
     probeClaudeAccount(options, checkedAt),
     probeCodexAccount(options, checkedAt),
-    probeGeminiAccount(options, checkedAt),
+    probeAntigravityAccount(options, checkedAt),
     probeGhAccount(options, checkedAt),
   ]);
+}
+
+/**
+ * Run the official in-app CLI update command for a supported Coding Agent CLI
+ * (`claude update`, `npm update -g @openai/codex`, `agy update`) with a 120s timeout,
+ * then re-probe `detectCliAuth(provider)` to return real previous vs new version.
+ */
+export async function updateCodingAgentCli(
+  provider: CodingAgentProvider,
+  options: CodingAgentUpdateOptions = {},
+): Promise<CodingAgentUpdateResult> {
+  const platform = options.platform ?? process.platform;
+  const updateTimeoutMs = options.updateTimeoutMs ?? 120_000;
+  const before = await detectCliAuth(provider, options);
+  const previousVersion = before.version;
+
+  let binaryToRun: string | undefined;
+  let args: string[];
+  let command: string;
+
+  if (provider === 'claude') {
+    command = 'claude update';
+    binaryToRun = before.binaryPath ?? (await resolveBinaryPath('claude', options));
+    args = ['update'];
+  } else if (provider === 'antigravity') {
+    command = 'agy update';
+    binaryToRun = before.binaryPath ?? (await resolveBinaryPath('antigravity', options));
+    args = ['update'];
+  } else {
+    command = 'npm update -g @openai/codex';
+    binaryToRun = await resolveBinaryPath('npm', options);
+    args = ['update', '-g', '@openai/codex'];
+  }
+
+  if (!binaryToRun) {
+    const label = provider === 'codex' ? 'npm' : provider === 'antigravity' ? 'agy' : 'claude';
+    return {
+      ok: false,
+      provider,
+      command,
+      previousVersion,
+      newVersion: previousVersion,
+      stdout: '',
+      stderr: '',
+      error: `未找到 ${label} 可执行文件，请先在系统 PATH 中安装`,
+      accountStatus: before,
+    };
+  }
+
+  const run = await runBinarySafe(binaryToRun, args, updateTimeoutMs, platform, options.env);
+  const after = await detectCliAuth(provider, options);
+
+  return {
+    ok: run.ok,
+    provider,
+    command,
+    previousVersion,
+    newVersion: after.version,
+    stdout: run.stdout.trim(),
+    stderr: run.stderr.trim(),
+    error: run.ok
+      ? undefined
+      : (run.stderr.trim() || run.stdout.trim() || `${command} 执行失败`),
+    accountStatus: after,
+  };
 }

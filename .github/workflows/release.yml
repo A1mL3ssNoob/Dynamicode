@@ -15,7 +15,7 @@ on:
           - stable
           - beta
       tag:
-        description: Version tag (e.g. v0.1.0)
+        description: Version tag (e.g. v0.1.1)
         required: false
         type: string
 

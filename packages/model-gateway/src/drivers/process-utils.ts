@@ -30,7 +30,7 @@ const DEFAULT_MODEL_ALIASES: Record<CliProviderKind, Record<string, string>> = {
     haiku: 'haiku',
   },
   codex: {},
-  gemini: {},
+  antigravity: {},
   acp: {},
 };
 
@@ -57,7 +57,7 @@ export function mapModelAliasToCliModel(provider: CliProviderKind, model: string
     return bare.replace(/(?<=\d)\.(?=\d)/g, '-');
   }
 
-  if (provider === 'codex' || provider === 'gemini') {
+  if (provider === 'codex' || provider === 'antigravity') {
     return bare;
   }
 

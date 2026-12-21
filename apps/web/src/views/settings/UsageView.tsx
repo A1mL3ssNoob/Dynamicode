@@ -87,7 +87,7 @@ export const UsageQuotaRightPanel: React.FC<{ snapshot: WorkspaceSnapshot }> = (
         {snapshot.quotas.length === 0 ? (
           <div className="card pad">
             <div className="muted" style={{ fontSize: 13, lineHeight: 1.55 }}>
-              暂无订阅额度追踪数据。使用已登录的原生 CLI 发起对话或会话后，将自动汇总真实用量。
+              暂无订阅额度追踪数据。使用已登录的 Coding Agent 发起对话或会话后，将自动汇总真实用量。
             </div>
           </div>
         ) : (
@@ -634,7 +634,7 @@ export const UsageView: React.FC<UsageViewProps> = ({ snapshot, tab }) => {
                 onClick={() => navigate('#/settings/account')}
               >
                 <Icon name="settings" size="sm" />
-                管理账号与 CLI
+                管理 Coding Agent
               </button>
             </>
           }
@@ -653,7 +653,7 @@ export const UsageView: React.FC<UsageViewProps> = ({ snapshot, tab }) => {
                       {val.count.toLocaleString()} 次请求 · {formatUsd(val.recordedCost)}
                     </span>
                     <span className="muted" style={{ fontSize: 13 }}>
-                      当前无预填假额度。通过已登录的原生 CLI 运行真实会话后，请求计数、Token 与折合费用会实时记录在此。
+                      当前无预填假额度。通过已登录的 Coding Agent 运行真实会话后，请求计数、Token 与折合费用会实时记录在此。
                     </span>
                   </div>
                   <button
@@ -661,7 +661,7 @@ export const UsageView: React.FC<UsageViewProps> = ({ snapshot, tab }) => {
                     className="btn"
                     onClick={() => navigate('#/settings/account')}
                   >
-                    查看已登录 CLI
+                    查看 Coding Agent
                   </button>
                 </div>
               </div>

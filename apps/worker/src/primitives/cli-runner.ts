@@ -35,7 +35,7 @@ export interface RunCliTurnOptions {
 /**
  * Worker-side AI CLI Turn Runner.
  *
- * Strictly enforces T3 Code BYOS native CLI / ACP execution (`claude`, `codex`, `gemini`, `acp`)
+ * Strictly enforces T3 Code BYOS native CLI / ACP execution (`claude`, `codex`, `antigravity`, `acp`)
  * via `@dynamic/model-gateway`'s `ModelGatewayRegistry`.
  * - ZERO reverse-proxying, ZERO credential spoofing.
  * - Sandbox mode is completely isolated and ONLY invoked when `sandboxMode: true` is explicitly

@@ -124,6 +124,7 @@ export const CanonicalEventTypeSchema = z.enum([
   'catalog.synced',
   'benchmark.refreshed',
   'benchmark.updated',
+  'benchmark.score.set',
   'route.updated',
   'guide.updated',
   // Release & Workspace

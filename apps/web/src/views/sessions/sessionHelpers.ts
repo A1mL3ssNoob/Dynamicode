@@ -1,11 +1,45 @@
 import { useSyncExternalStore } from 'react';
 import type {
+  ModelDefinition,
+  ReasoningEffort,
   Session,
   SessionViewMode,
   TranscriptItem,
   WorkspaceSnapshot,
 } from '@dynamic/protocol';
 import { getAsksOf } from '../chat/chatHelpers';
+
+const DEFAULT_EFFORT_LEVELS: ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh'];
+
+const VENDOR_TO_AGENT: Record<string, string> = {
+  anthropic: 'claude',
+  openai: 'codex',
+  google: 'antigravity',
+  antigravity: 'antigravity',
+};
+
+export function getVisibleModels(snapshot: WorkspaceSnapshot): ModelDefinition[] {
+  const hiddenAgents = new Set(snapshot.settings.hiddenAgents ?? []);
+  const hiddenModels = new Set(snapshot.settings.hiddenModels ?? []);
+  return snapshot.models.filter((m) => {
+    if (hiddenModels.has(m.id)) return false;
+    const agent =
+      (m as ModelDefinition & { cliProvider?: string }).cliProvider ??
+      VENDOR_TO_AGENT[m.vendor] ??
+      m.vendor;
+    return !hiddenAgents.has(agent);
+  });
+}
+
+export function clampEffort(
+  effort: ReasoningEffort | null | undefined,
+  supported?: ReasoningEffort[],
+): ReasoningEffort {
+  const levels = supported && supported.length > 0 ? supported : DEFAULT_EFFORT_LEVELS;
+  if (effort && levels.includes(effort)) return effort;
+  if (levels.includes('high')) return 'high';
+  return levels[Math.min(2, levels.length - 1)];
+}
 
 /* ---------------------------------------------------------- constants */
 
@@ -39,6 +73,7 @@ export interface SessionUiState {
   typingSessionId: string | null;
   /** Direct new-session launcher selections */
   newSessionModel: string;
+  newSessionEffort: ReasoningEffort | null;
   newSessionDevice: string;
   newSessionProject: string;
   /** Bumped on view-mode selection so hand-toggled rounds reset cleanly */
@@ -53,6 +88,7 @@ let sessionUiState: SessionUiState = {
   showArchivedSessions: false,
   typingSessionId: null,
   newSessionModel: '',
+  newSessionEffort: null,
   newSessionDevice: '',
   newSessionProject: '',
   viewEpoch: 0,
@@ -193,11 +229,15 @@ export function groupTranscriptIntoBlocks(
     const body = seg.rest.filter((e) => e.item.k !== 'brief');
 
     // Final assistant reply and any "ask" cards are NEVER folded.
+    // Filter out empty, non-redacted thinking entries before counting or building workSteps
+    // so simple replies with zero actual thinking never show an empty "工作过程 · 思考" bar.
     const lastAssistant = [...body].reverse().find((e) => e.item.k === 'assistant');
     const isOutput = (e: TranscriptEntry) =>
       e.item.k === 'ask' || (lastAssistant !== undefined && e.index === lastAssistant.index);
+    const isEmptyThink = (e: TranscriptEntry) =>
+      e.item.k === 'think' && (!e.item.text || !e.item.text.trim()) && !e.item.redacted;
 
-    const workSteps = body.filter((e) => !isOutput(e));
+    const workSteps = body.filter((e) => !isOutput(e) && !isEmptyThink(e));
     const outputs = body.filter(isOutput);
 
     const isLiveRunning =
@@ -243,7 +283,11 @@ export function summarizeWorkSteps(
   steps: TranscriptEntry[],
   isLive: boolean,
 ): WorkSummaryInfo {
-  const thinkCount = steps.filter((e) => e.item.k === 'think').length;
+  const thinkCount = steps.filter(
+    (e) =>
+      e.item.k === 'think' &&
+      (Boolean(e.item.text && e.item.text.trim()) || Boolean(e.item.redacted)),
+  ).length;
   const toolCount = steps.filter((e) => e.item.k === 'tool' || e.item.k === 'cmd').length;
   const editedFiles = new Set<string>();
   for (const { item } of steps) {

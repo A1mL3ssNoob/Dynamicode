@@ -9,9 +9,9 @@ import type {
   ModelPrice,
 } from '@dynamic/protocol';
 import { AcpCliDriver } from './acp-cli.js';
+import { AntigravityCliDriver } from './antigravity-cli.js';
 import { ClaudeCliDriver } from './claude-cli.js';
 import { CodexCliDriver } from './codex-cli.js';
-import { GeminiCliDriver } from './gemini-cli.js';
 import { SandboxCliDriver } from './sandbox-driver.js';
 
 export interface ModelGatewayRegistryOptions {
@@ -28,7 +28,7 @@ export interface ModelGatewayRegistryOptions {
 const PROVIDER_DISPLAY_CLI: Record<CliProviderKind, string> = {
   claude: 'claude',
   codex: 'codex',
-  gemini: 'gemini',
+  antigravity: 'agy',
   acp: 'acp (opencode)',
 };
 
@@ -43,9 +43,18 @@ export function resolveProviderForModel(
 
   const known = models?.find((m) => m.id.toLowerCase() === lowered);
   if (known) {
+    if (known.vendor === 'antigravity' || known.vendor === 'google') return 'antigravity';
     if (known.vendor === 'anthropic') return 'claude';
     if (known.vendor === 'openai') return 'codex';
-    if (known.vendor === 'google') return 'gemini';
+  }
+
+  if (
+    lowered.startsWith('antigravity/') ||
+    lowered.startsWith('google/') ||
+    lowered.startsWith('gemini') ||
+    lowered === 'agy'
+  ) {
+    return 'antigravity';
   }
 
   if (
@@ -67,14 +76,6 @@ export function resolveProviderForModel(
     lowered.startsWith('o4')
   ) {
     return 'codex';
-  }
-
-  if (
-    lowered.startsWith('google/') ||
-    lowered === 'gemini' ||
-    lowered.startsWith('gemini')
-  ) {
-    return 'gemini';
   }
 
   return 'acp';
@@ -101,7 +102,10 @@ export class ModelGatewayRegistry {
     this.drivers = new Map<CliProviderKind, CliProviderAdapter>([
       ['claude', options.drivers?.claude ?? new ClaudeCliDriver({ prices: options.prices })],
       ['codex', options.drivers?.codex ?? new CodexCliDriver({ prices: options.prices })],
-      ['gemini', options.drivers?.gemini ?? new GeminiCliDriver({ prices: options.prices })],
+      [
+        'antigravity',
+        options.drivers?.antigravity ?? new AntigravityCliDriver({ prices: options.prices }),
+      ],
       ['acp', options.drivers?.acp ?? new AcpCliDriver({ prices: options.prices })],
     ]);
   }
@@ -153,7 +157,7 @@ export class ModelGatewayRegistry {
   }
 
   async probeAll(): Promise<Record<CliProviderKind, CliProviderCapabilities>> {
-    const kinds: CliProviderKind[] = ['claude', 'codex', 'gemini', 'acp'];
+    const kinds: CliProviderKind[] = ['claude', 'codex', 'antigravity', 'acp'];
     const entries = await Promise.all(
       kinds.map(async (k) => [k, await this.probeProvider(k)] as const),
     );

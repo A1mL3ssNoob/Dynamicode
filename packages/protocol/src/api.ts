@@ -7,9 +7,11 @@ import {
   BotToneSchema,
   DesignTokensSchema,
   DeviceNodeSchema,
+  DiskVolumeSchema,
   IssuePrioritySchema,
   IssueStatusSchema,
   ProtoNodeSchema,
+  ReasoningEffortSchema,
   RoutingStrategySchema,
   ScheduleFreqSchema,
   ScheduleNotifySchema,
@@ -121,6 +123,7 @@ export const CreateSessionRequestSchema = z.object({
   thread: z.string().optional(),
   cliProvider: CliProviderKindSchema.optional(),
   sandbox: SandboxModeSchema.optional(),
+  effort: ReasoningEffortSchema.optional(),
 });
 export type CreateSessionRequest = z.infer<typeof CreateSessionRequestSchema>;
 
@@ -202,6 +205,7 @@ export const CreateScheduleRequestSchema = z.object({
   time: z.string().optional(),
   channel: z.string().optional(),
   model: z.string().optional(),
+  effort: ReasoningEffortSchema.optional(),
   device: z.string().optional(),
   notify: ScheduleNotifySchema.optional(),
   until: ScheduleUntilSchema.optional(),
@@ -217,6 +221,7 @@ export const UpdateScheduleRequestSchema = z.object({
   time: z.string().optional(),
   channel: z.string().optional(),
   model: z.string().optional(),
+  effort: ReasoningEffortSchema.optional(),
   device: z.string().optional(),
   notify: ScheduleNotifySchema.optional(),
   until: ScheduleUntilSchema.optional(),
@@ -251,6 +256,7 @@ export const UpdateRoutingRuleRequestSchema = z.object({
   strategy: RoutingStrategySchema.optional(),
   tolerancePct: z.number().min(0).max(100).optional(),
   manualModel: z.string().min(1).optional(),
+  effort: ReasoningEffortSchema.optional(),
   weights: z.record(z.string(), z.number().nonnegative()).optional(),
   typicalTokensK: z.tuple([z.number().positive(), z.number().positive()]).optional(),
 });
@@ -275,7 +281,8 @@ export type ResetWorkspaceRequest = z.infer<typeof ResetWorkspaceRequestSchema>;
 
 export const AddIntegrationRequestSchema = z.object({
   name: z.string().min(1),
-  cat: z.enum(['cli', 'mcp', 'hook', 'ci']).optional(),
+  cat: z.enum(['code', 'ci', 'mcp', 'hook', 'cli']).optional(),
+  desc: z.string().optional(),
   where: z.array(z.string()).optional(),
 });
 export type AddIntegrationRequest = z.infer<typeof AddIntegrationRequestSchema>;
@@ -350,6 +357,7 @@ export const WsClientMessageSchema = z.discriminatedUnion('type', [
     cpu: z.number().min(0).max(100),
     mem: z.tuple([z.number().nonnegative(), z.number().positive()]),
     disk: z.tuple([z.number().nonnegative(), z.number().positive()]),
+    diskVolumes: z.array(DiskVolumeSchema).optional(),
     latency: z.string().optional(),
   }),
   z.object({

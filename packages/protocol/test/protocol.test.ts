@@ -4,12 +4,16 @@ import {
   CliAccountStatusSchema,
   CliStreamChunkSchema,
   CliTurnRequestSchema,
+  DeviceNodeSchema,
+  DiskVolumeSchema,
   IssueCommentSchema,
   IssueSchema,
   ModelBenchmarkSchema,
   ModelDefinitionSchema,
+  ReasoningEffortSchema,
   ReleaseStateSchema,
   ResolveAskRequestSchema,
+  TranscriptItemSchema,
   UpdateSettingsRequestSchema,
   WorkerRpcMessageSchema,
   WorkspaceSnapshotSchema,
@@ -33,7 +37,32 @@ describe('@dynamic/protocol', () => {
     expect(parsed.quotas).toHaveLength(0);
     expect(Object.keys(parsed.benchmarks)).toHaveLength(0);
     expect(parsed.benchmarkDomains).toHaveLength(8);
-    expect(parsed.benchmarkSources.map((s) => s.id)).toEqual(['swebench', 'openrouter']);
+    const allWiredBenchIds = parsed.benchmarkDomains.flatMap((d) => d.benchmarks);
+    for (const id of [
+      'swe',
+      'swe-bash',
+      'swe-multilingual',
+      'swe-multimodal',
+      'lcb',
+      'livebench-reasoning',
+      'livebench-math',
+      'livebench-language',
+      'livebench-agent',
+      'livebench-data',
+      'livebench-design',
+      'livebench-research',
+    ]) {
+      expect(allWiredBenchIds).toContain(id);
+    }
+    expect(parsed.benchmarkSources.map((s) => s.id)).toEqual([
+      'swebench',
+      'livebench',
+      'openrouter',
+      'mainbot',
+    ]);
+
+    expect(parsed.integrations.map((i) => i.id)).toEqual(['github', 'gh-actions']);
+    expect(parsed.integrations.every((i) => !i.on)).toBe(true);
 
     expect(parsed.channels).toHaveLength(1);
     expect(parsed.channels[0].id).toBe('main');
@@ -72,18 +101,21 @@ describe('@dynamic/protocol', () => {
     }
 
     expect(parsed.settings.mainModel).toBe('');
+    expect(parsed.settings.mainEffort).toBe('high');
+    expect(parsed.settings.hiddenAgents).toEqual([]);
+    expect(parsed.settings.hiddenModels).toEqual([]);
     expect(parsed.settings.review.model).toBe('');
     expect(parsed.settings.benchmarks.updatedAt).toBe('');
     expect(parsed.settings.accounts).toEqual({
       claude: false,
-      chatgpt: false,
-      gemini: false,
+      codex: false,
+      antigravity: false,
       github: false,
     });
     expect('sandbox' in parsed.settings).toBe(false);
     expect(parsed.release.repo).toBe('A1mL3ssNoob/Dynamicode');
-    expect(parsed.release.currentVersion).toBe('0.1.0');
-    expect(parsed.release.releases[0].notes).toContain('Dynamicode v1 初始版本');
+    expect(parsed.release.currentVersion).toBe('0.1.1');
+    expect(parsed.release.releases[0].notes).toContain('Dynamicode v0.1.1');
 
     const liveRelease = ReleaseStateSchema.parse({
       ...parsed.release,
@@ -114,18 +146,50 @@ describe('@dynamic/protocol', () => {
     expect(b.settings.mainModel).toBe('');
   });
 
-  it('validates CliAccountStatus, live ModelDefinition, verified ModelBenchmark, and calculateRequestCost', () => {
+  it('validates antigravity provider, ReasoningEffort, DiskVolume, redacted thinking, and calculateRequestCost', () => {
+    expect(ReasoningEffortSchema.options).toEqual(['none', 'low', 'medium', 'high', 'xhigh', 'max']);
+
     const acct = CliAccountStatusSchema.parse({
-      provider: 'claude',
-      cliName: 'Claude Code',
+      provider: 'antigravity',
+      cliName: 'Antigravity CLI',
       installed: true,
       authenticated: true,
       accountLabel: 'user@example.com',
-      planTier: 'max_5x',
-      version: '2.1.0',
-      checkedAt: '2026-12-21T08:00:00.000Z',
+      planTier: 'ultra',
+      version: '1.2.0',
+      checkedAt: '2026-12-21T09:00:00.000Z',
     });
-    expect(acct.authenticated).toBe(true);
+    expect(acct.provider).toBe('antigravity');
+
+    const vol = DiskVolumeSchema.parse({
+      mount: 'D:\\',
+      label: 'Data',
+      usedGb: 320.5,
+      totalGb: 1000,
+    });
+    const device = DeviceNodeSchema.parse({
+      id: 'dev-1',
+      name: 't9er-laptop',
+      role: 'Worker',
+      icon: 'laptop',
+      os: 'windows',
+      osVersion: 'Windows 11',
+      arch: 'x64',
+      status: 'online',
+      tailscaleIp: '100.64.0.10',
+      latency: '1 ms',
+      cpu: 18,
+      mem: [12, 32],
+      disk: [320.5, 1000],
+      diskVolumes: [vol],
+      capabilities: ['claude', 'antigravity'],
+      tools: ['gh', 'git'],
+      cliProviders: ['claude', 'antigravity'],
+      cliAccounts: [acct],
+      repos: [],
+      uptime: '2h',
+    });
+    expect(device.diskVolumes).toHaveLength(1);
 
     const model = ModelDefinitionSchema.parse({
       id: 'anthropic/claude-sonnet-4',
@@ -135,8 +199,9 @@ describe('@dynamic/protocol', () => {
       cliModelId: 'claude-sonnet-4-20250514',
       contextWindow: 200000,
       source: 'openrouter',
+      supportedEfforts: ['low', 'medium', 'high', 'max'],
     });
-    expect(model.contextWindow).toBe(200000);
+    expect(model.supportedEfforts).toContain('max');
 
     const bench = ModelBenchmarkSchema.parse({
       id: 'swe',
@@ -146,10 +211,19 @@ describe('@dynamic/protocol', () => {
       unit: '%',
       scores: { 'anthropic/claude-sonnet-4': 72.7 },
       sourceUrl: 'https://www.swebench.com/',
-      fetchedAt: '2026-12-21T08:00:00.000Z',
+      fetchedAt: '2026-12-21T09:00:00.000Z',
       verified: true,
     });
     expect(bench.verified).toBe(true);
+
+    const redactedThink = TranscriptItemSchema.parse({
+      id: 'th-1',
+      k: 'think',
+      secs: 4,
+      text: '',
+      redacted: true,
+    });
+    expect(redactedThink.k === 'think' && redactedThink.redacted).toBe(true);
 
     const cost = calculateRequestCost(
       'anthropic/claude-sonnet-4',
@@ -169,11 +243,11 @@ describe('@dynamic/protocol', () => {
     expect(calculateRequestCost('unknown', 1000, 0, 100)).toBe(0);
   });
 
-  it('validates CanonicalEvent (including catalog.synced), CLI, Worker RPC, IssueComment, and WS envelopes', () => {
+  it('validates CanonicalEvent, CLI with effort & redacted thinking, Worker RPC, IssueComment, and WS envelopes', () => {
     const event = CanonicalEventSchema.parse({
       id: 'evt_1',
       seq: 1,
-      ts: '2026-12-21T08:10:00.000Z',
+      ts: '2026-12-21T09:10:00.000Z',
       type: 'catalog.synced',
       actor: { kind: 'system', id: 'hub' },
       entityType: 'catalog',
@@ -184,13 +258,22 @@ describe('@dynamic/protocol', () => {
 
     const cliReq = CliTurnRequestSchema.parse({
       sessionId: 'S-1',
-      provider: 'claude',
-      model: 'claude-sonnet-4',
+      provider: 'antigravity',
+      model: 'google/gemini-2.5-pro',
+      effort: 'xhigh',
       prompt: 'Fix lint errors',
       cwd: 'D:/Dynamic',
       sandbox: 'workspace-write',
     });
-    expect(cliReq.sandbox).toBe('workspace-write');
+    expect(cliReq.effort).toBe('xhigh');
+
+    const thinkingChunk = CliStreamChunkSchema.parse({
+      kind: 'thinking',
+      text: '',
+      secs: 3,
+      redacted: true,
+    });
+    expect(thinkingChunk.kind === 'thinking' && thinkingChunk.redacted).toBe(true);
 
     const chunk = CliStreamChunkSchema.parse({
       kind: 'tool_start',
@@ -226,8 +309,13 @@ describe('@dynamic/protocol', () => {
     });
     expect(resolveAsk.decision).toBe('approve');
 
-    const patch = UpdateSettingsRequestSchema.parse({ mainModel: 'anthropic/claude-sonnet-4' });
-    expect(patch.mainModel).toBe('anthropic/claude-sonnet-4');
+    const patch = UpdateSettingsRequestSchema.parse({
+      mainModel: 'anthropic/claude-sonnet-4',
+      mainEffort: 'max',
+      hiddenAgents: ['codex'],
+      hiddenModels: ['anthropic/claude-haiku-3.5'],
+    });
+    expect(patch.mainEffort).toBe('max');
 
     const comment = IssueCommentSchema.parse({
       id: 'cmt-1',

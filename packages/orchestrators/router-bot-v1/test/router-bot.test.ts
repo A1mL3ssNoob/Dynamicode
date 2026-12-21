@@ -26,6 +26,7 @@ import {
   PolicyGate,
   projectWorkerStream,
   resolveChannelContext,
+  resolveModelEffort,
   rewriteRoutingRuleFromGuide,
   ScheduleRunner,
   selectModelForTask,
@@ -34,7 +35,7 @@ import {
 
 /**
  * Clean inline real-model fixture built purely on top of `createEmptySeedState()`.
- * Uses real model catalogs (Anthropic Claude, OpenAI GPT/o3, Google Gemini) and real `cliAccounts`.
+ * Uses real model catalogs (Anthropic Claude, OpenAI GPT/o3, Antigravity) and real `cliAccounts`.
  */
 function createRealWorkspaceFixture(): WorkspaceSnapshot {
   const snap = createEmptySeedState();
@@ -55,6 +56,7 @@ function createRealWorkspaceFixture(): WorkspaceSnapshot {
       cliModelId: 'claude-opus-4-6',
       contextWindow: 200000,
       source: 'openrouter',
+      supportedEfforts: ['low', 'medium', 'high', 'max'],
     },
     {
       id: 'anthropic/claude-sonnet-4.6',
@@ -64,6 +66,7 @@ function createRealWorkspaceFixture(): WorkspaceSnapshot {
       cliModelId: 'claude-sonnet-4-6',
       contextWindow: 200000,
       source: 'openrouter',
+      supportedEfforts: ['low', 'medium', 'high'],
     },
     {
       id: 'openai/o3',
@@ -73,6 +76,7 @@ function createRealWorkspaceFixture(): WorkspaceSnapshot {
       cliModelId: 'o3',
       contextWindow: 200000,
       source: 'openrouter',
+      supportedEfforts: ['low', 'medium', 'high', 'xhigh'],
     },
     {
       id: 'openai/gpt-4.1',
@@ -313,8 +317,8 @@ function createRealWorkspaceFixture(): WorkspaceSnapshot {
   snap.settings.androidDevice = 'win-desk';
   snap.settings.accounts = {
     claude: true,
-    chatgpt: true,
-    gemini: true,
+    codex: true,
+    antigravity: true,
     github: true,
   };
 
@@ -337,8 +341,8 @@ function createRealWorkspaceFixture(): WorkspaceSnapshot {
       checkedAt,
     },
     {
-      provider: 'gemini',
-      cliName: 'gemini',
+      provider: 'antigravity',
+      cliName: 'agy',
       installed: true,
       authenticated: true,
       accountLabel: 'dev@example.com',
@@ -399,7 +403,7 @@ function createRealWorkspaceFixture(): WorkspaceSnapshot {
       disk: [604, 1024],
       capabilities: ['Android Studio', 'adb', 'Docker', 'Node 22', 'Playwright'],
       tools: ['android-studio', 'adb', 'docker', 'node', 'gh', 'git', 'playwright'],
-      cliProviders: ['gemini', 'codex', 'claude'],
+      cliProviders: ['antigravity', 'codex', 'claude'],
       cliAccounts: [
         {
           provider: 'claude',
@@ -416,8 +420,8 @@ function createRealWorkspaceFixture(): WorkspaceSnapshot {
           checkedAt,
         },
         {
-          provider: 'gemini',
-          cliName: 'gemini',
+          provider: 'antigravity',
+          cliName: 'agy',
           installed: true,
           authenticated: true,
           checkedAt,
@@ -660,7 +664,7 @@ function createRealWorkspaceFixture(): WorkspaceSnapshot {
       status: 'run',
       time: '10:24',
       state: '改前端列表',
-      cliProvider: 'gemini',
+      cliProvider: 'antigravity',
       sandbox: 'workspace-write',
     },
   ];
@@ -1219,6 +1223,48 @@ describe('3. Planner & Node Scheduler (Honest Empty / Authenticated-CLI Routing)
     expect(fallbackPick.filteredByInstalledClis).toBe(false);
     expect(fallbackPick.modelId).toBe('openai/o3');
   });
+
+  it('skips hiddenAgents & hiddenModels and resolves/clamps reasoning effort cleanly', () => {
+    const snap = createRealWorkspaceFixture();
+
+    // 1. Hide a single top model (`anthropic/claude-opus-4.6`) -> backend falls to next visible model
+    snap.settings.hiddenModels = ['anthropic/claude-opus-4.6'];
+    const hideOneModel = selectModelForTask({ snapshot: snap, ruleId: 'backend' });
+    expect(hideOneModel.modelId).not.toBe('anthropic/claude-opus-4.6');
+    expect(hideOneModel.modelId).toBeTruthy();
+
+    // 2. Hide entire `codex` & `antigravity` agents -> vision must pick a visible Claude model (never openai/o3)
+    snap.settings.hiddenModels = [];
+    snap.settings.hiddenAgents = ['codex', 'antigravity'];
+    const hideAgentsPick = selectModelForTask({ snapshot: snap, ruleId: 'vision' });
+    expect(hideAgentsPick.cliProvider).toBe('claude');
+    expect(hideAgentsPick.modelId).toBe('anthropic/claude-opus-4.6');
+
+    // 3. Hide all agents -> honest empty selection without crashing
+    snap.settings.hiddenAgents = ['claude', 'codex', 'antigravity', 'acp'];
+    const allHidden = selectModelForTask({ snapshot: snap, ruleId: 'backend' });
+    expect(allHidden.modelId).toBe('');
+    expect(allHidden.ranking).toBeNull();
+    expect(allHidden.reason).toContain('隐藏');
+
+    // 4. Effort resolution & clamping: rule.effort ?? settings.mainEffort ?? 'high'
+    const effortSnap = createRealWorkspaceFixture();
+    effortSnap.settings.mainEffort = 'medium';
+    const fromMain = selectModelForTask({ snapshot: effortSnap, ruleId: 'backend' });
+    expect(fromMain.effort).toBe('medium');
+
+    // Rule effort overrides mainEffort and clamps `xhigh` -> `high` on sonnet (supported: low/medium/high)
+    effortSnap.routingRules.backend.effort = 'xhigh';
+    effortSnap.routingRules.backend.manualModel = 'anthropic/claude-sonnet-4.6';
+    const clampedSonnet = selectModelForTask({ snapshot: effortSnap, ruleId: 'backend' });
+    expect(clampedSonnet.modelId).toBe('anthropic/claude-sonnet-4.6');
+    expect(clampedSonnet.effort).toBe('high');
+
+    // Direct helper checks
+    expect(resolveModelEffort('max', ['low', 'medium', 'high'])).toBe('high');
+    expect(resolveModelEffort('none', ['low', 'medium', 'high'])).toBe('low');
+    expect(resolveModelEffort(undefined, ['low', 'medium', 'high', 'max'])).toBe('high');
+  });
 });
 
 describe('4. Policy & Approval Gate', () => {
@@ -1328,6 +1374,40 @@ describe('5. Output Projection & Noise Filter (docs/00 §1.1 & docs/03 §4.2)', 
       expect(chatMsg.text).not.toContain('RAW_TOOL_STDOUT');
       expect(chatMsg.text).not.toContain('Internal chain of thought');
       expect(chatMsg.text).not.toContain('Grep');
+    }
+  });
+
+  it('drops empty non-redacted thinking chunks while keeping redacted thinking items cleanly', () => {
+    const chunks: CliStreamChunk[] = [
+      { kind: 'thinking', text: '', secs: 1 },
+      { kind: 'thinking', text: '   \n\t  ', secs: 2 },
+      { kind: 'thinking', text: '', secs: 4, redacted: true },
+      { kind: 'thinking', text: 'Checking pagination edge cases', secs: 3 },
+      { kind: 'text', text: '已完成检查。' },
+    ];
+
+    const projected = projectWorkerStream(chunks, {
+      threadId: 'T-140',
+      sessionId: 'S-196',
+      time: '10:35',
+    });
+
+    const thinkItems = projected.transcriptItems.filter((it) => it.k === 'think');
+    expect(thinkItems.length).toBe(2);
+
+    const redactedItem = thinkItems[0];
+    expect(redactedItem.k).toBe('think');
+    if (redactedItem.k === 'think') {
+      expect(redactedItem.text).toBe('');
+      expect(redactedItem.redacted).toBe(true);
+      expect(redactedItem.secs).toBe(4);
+    }
+
+    const normalItem = thinkItems[1];
+    expect(normalItem.k).toBe('think');
+    if (normalItem.k === 'think') {
+      expect(normalItem.text).toBe('Checking pagination edge cases');
+      expect(normalItem.redacted).toBeUndefined();
     }
   });
 });
@@ -1802,5 +1882,34 @@ describe('8. RouterBotV1Engine End-to-End Orchestration', () => {
     const threadFail = mockFail.emittedEvents.find((e) => e.type === 'thread.updated');
     expect(threadFail).toBeDefined();
     expect(threadFail?.payload.status).toBe('fail');
+  });
+
+  it('forwards resolved & clamped reasoning effort onto session.created and dispatched cli.turn jobs', async () => {
+    const engine = createRouterBotV1Engine();
+    const snap = createRealWorkspaceFixture();
+    snap.settings.mainEffort = 'medium';
+    snap.routingRules.backend.effort = 'xhigh'; // opus supports ['low','medium','high','max'] -> clamps to 'high'
+
+    const mock = createMockKernelContext(snap);
+    await engine.onEvent(
+      {
+        id: 'evt-effort-1',
+        seq: 20,
+        ts: '2026-12-21T17:40:00.000Z',
+        type: 'chat.message.created',
+        actor: { kind: 'user', id: 'u1', name: '你' },
+        entityType: 'chat',
+        entityId: 'main',
+        payload: { channelId: 'main', k: 'user', text: '给移动商城新增一个退款回调接口' },
+      },
+      mock.ctx,
+    );
+
+    expect(mock.dispatchedJobs.length).toBe(1);
+    expect(mock.dispatchedJobs[0].job.payload.effort).toBe('high');
+
+    const sessCreated = mock.emittedEvents.find((e) => e.type === 'session.created');
+    const sessObj = sessCreated?.payload.session as { effort?: string } | undefined;
+    expect(sessObj?.effort).toBe('high');
   });
 });
