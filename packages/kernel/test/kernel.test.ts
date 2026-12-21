@@ -533,6 +533,13 @@ describe('Projection Determinism & Full Domain Coverage', () => {
       expect(liveState.threads.find((t) => t.id === 'T-139')?.status).toBe('done');
       expect(liveState.sessions.find((s) => s.id === 'S-201')?.status).toBe('done');
       expect(liveState.issues.find((i) => i.id === 'DYN-129')?.status).toBe('done');
+      const dyn131 = liveState.issues.find((i) => i.id === 'DYN-131');
+      expect(dyn131?.desc).toBeUndefined();
+      expect(dyn131?.comments).toHaveLength(1);
+      expect(dyn131?.comments?.[0]).toMatchObject({
+        author: '你',
+        text: '已完成初版脚本',
+      });
       expect(liveState.reviews['128'].state).toBe('merged');
 
       // Proto drift fixed & login confirmed
@@ -575,6 +582,176 @@ describe('Projection Determinism & Full Domain Coverage', () => {
       expect(before).toEqual(beforeCopy);
       expect(after.projects).toHaveLength(1);
       expect(rebuildProjection(before, [evt])).toEqual(after);
+    } finally {
+      host.close();
+    }
+  });
+
+  it('stores structured issue.comments[] without corrupting issue.desc and replays deterministically', async () => {
+    const host = new KernelHost({ config: { dbPath: ':memory:', seedMode: 'empty' } });
+    try {
+      await host.commitEvent({
+        type: 'issue.created',
+        actor: USER_ACTOR,
+        entityType: 'issue',
+        entityId: 'DYN-1',
+        payload: {
+          title: '结构化评论测试',
+          project: 'p1',
+          desc: '原始描述必须保持干净',
+        },
+      });
+      await host.commitEvent({
+        type: 'issue.updated',
+        actor: USER_ACTOR,
+        entityType: 'issue',
+        entityId: 'DYN-1',
+        payload: { comment: '第一条评论' },
+      });
+      await host.commitEvent({
+        type: 'issue.updated',
+        actor: BOT_ACTOR,
+        entityType: 'issue',
+        entityId: 'DYN-1',
+        payload: { comment: { author: '审核 Bot', text: '第二条结构化评论' } },
+      });
+
+      const snap = host.getSnapshot();
+      expect(() => WorkspaceSnapshotSchema.parse(snap)).not.toThrow();
+      const issue = snap.issues.find((i) => i.id === 'DYN-1');
+      expect(issue?.desc).toBe('原始描述必须保持干净');
+      expect(issue?.comments).toHaveLength(2);
+      expect(issue?.comments?.[0]).toMatchObject({
+        author: '你',
+        text: '第一条评论',
+      });
+      expect(issue?.comments?.[1]).toMatchObject({
+        author: '审核 Bot',
+        text: '第二条结构化评论',
+      });
+      expect(host.rebuildFromEventLog()).toEqual(snap);
+    } finally {
+      host.close();
+    }
+  });
+
+  it('truthfully syncs settings.accounts from live online devices without faking uninstalled CLIs', async () => {
+    const host = new KernelHost({ config: { dbPath: ':memory:', seedMode: 'empty' } });
+    try {
+      // Clean empty workspace starts with all accounts false
+      expect(host.getSnapshot().settings.accounts).toEqual({
+        claude: false,
+        chatgpt: false,
+        gemini: false,
+        github: false,
+      });
+
+      // Register a Windows worker with only claude + gh installed
+      await host.commitEvent({
+        type: 'device.registered',
+        actor: SYSTEM_ACTOR,
+        entityType: 'device',
+        entityId: 'win-local',
+        payload: {
+          device: {
+            id: 'win-local',
+            name: 'win-local',
+            role: 'Worker',
+            icon: 'monitor',
+            os: 'windows',
+            osVersion: 'Windows 11',
+            arch: 'x64',
+            status: 'online',
+            tailscaleIp: '127.0.0.1',
+            latency: '1 ms',
+            cpu: 10,
+            mem: [8, 32],
+            disk: [100, 512],
+            capabilities: ['Node 24', 'Claude Code', 'GitHub CLI'],
+            tools: ['node', 'git', 'gh'],
+            cliProviders: ['claude'],
+            repos: [],
+            uptime: '刚刚',
+          },
+        },
+      });
+
+      expect(host.getSnapshot().settings.accounts).toEqual({
+        claude: true,
+        chatgpt: false,
+        gemini: false,
+        github: true,
+      });
+
+      // User explicitly toggles claude off; a plain CPU heartbeat must respect that toggle
+      await host.commitEvent({
+        type: 'setting.updated',
+        actor: USER_ACTOR,
+        entityType: 'setting',
+        entityId: 'settings',
+        payload: { accounts: { claude: false } },
+      });
+      await host.commitEvent({
+        type: 'device.status.updated',
+        actor: SYSTEM_ACTOR,
+        entityType: 'device',
+        entityId: 'win-local',
+        payload: { cpu: 42, latency: '3 ms' },
+      });
+      expect(host.getSnapshot().settings.accounts).toEqual({
+        claude: false,
+        chatgpt: false,
+        gemini: false,
+        github: true,
+      });
+
+      // Device gains codex CLI -> chatgpt flips to true while explicit claude:false is preserved
+      await host.commitEvent({
+        type: 'device.status.updated',
+        actor: SYSTEM_ACTOR,
+        entityType: 'device',
+        entityId: 'win-local',
+        payload: { cliProviders: ['claude', 'codex'] },
+      });
+      expect(host.getSnapshot().settings.accounts).toEqual({
+        claude: false,
+        chatgpt: true,
+        gemini: false,
+        github: true,
+      });
+
+      // Device goes offline -> all accounts flip back to false
+      await host.commitEvent({
+        type: 'device.status.updated',
+        actor: SYSTEM_ACTOR,
+        entityType: 'device',
+        entityId: 'win-local',
+        payload: { status: 'offline' },
+      });
+      expect(host.getSnapshot().settings.accounts).toEqual({
+        claude: false,
+        chatgpt: false,
+        gemini: false,
+        github: false,
+      });
+
+      // Device comes back online -> installed CLIs flip back to true
+      await host.commitEvent({
+        type: 'device.status.updated',
+        actor: SYSTEM_ACTOR,
+        entityType: 'device',
+        entityId: 'win-local',
+        payload: { status: 'online' },
+      });
+      expect(host.getSnapshot().settings.accounts).toEqual({
+        claude: true,
+        chatgpt: true,
+        gemini: false,
+        github: true,
+      });
+
+      // Replay determinism check
+      expect(host.rebuildFromEventLog()).toEqual(host.getSnapshot());
     } finally {
       host.close();
     }

@@ -4,7 +4,7 @@ import { ProtoSidebar } from './ProtoSidebar';
 import { ProtoCanvasView } from './ProtoCanvasView';
 import { ProtoFocusMain, ProtoFocusRight } from './ProtoFocusView';
 import { DsDetailMain, DsDetailRight, DsLibraryView } from './DesignSystemViews';
-import { NewDsModal } from './ProtoModals';
+import { NewDsModal, NewProtoPageModal } from './ProtoModals';
 import './proto.css';
 
 const protoView: RegisteredView = {
@@ -56,5 +56,6 @@ const protoView: RegisteredView = {
 
 registerView('proto', protoView);
 registerModal('newDs', (modal, ctx) => <NewDsModal modal={modal} ctx={ctx} />);
+registerModal('newProtoPage', (modal, ctx) => <NewProtoPageModal modal={modal} ctx={ctx} />);
 
 export default protoView;

@@ -325,9 +325,59 @@ export const UsageView: React.FC<UsageViewProps> = ({ snapshot, tab }) => {
                 type="button"
                 className="icon-btn"
                 data-tip="导出 CSV"
-                onClick={() =>
-                  showToast(`已导出 ${filteredLogs.length} 条请求为 CSV`)
-                }
+                onClick={() => {
+                  const csvCell = (val: string | number) => {
+                    const s = String(val ?? '');
+                    return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+                  };
+                  const header = [
+                    '请求ID',
+                    '时间',
+                    '会话',
+                    '模型',
+                    '输入Token',
+                    '缓存读Token',
+                    '输出Token',
+                    '首字延迟(s)',
+                    '输出速度(tok/s)',
+                    '折合美元',
+                    '状态',
+                    '错误信息',
+                  ];
+                  const csvRows = [
+                    header.map(csvCell).join(','),
+                    ...filteredLogs.map((x) =>
+                      [
+                        x.id,
+                        x.time,
+                        sessionTitle(x.session),
+                        getModelName(x.model),
+                        x.input,
+                        x.cache,
+                        x.output,
+                        x.ttft ? x.ttft.toFixed(2) : '',
+                        x.tps ? Math.round(x.tps) : '',
+                        x.ok ? x.cost.toFixed(4) : '',
+                        x.ok ? '200' : '429',
+                        x.err || '',
+                      ]
+                        .map(csvCell)
+                        .join(','),
+                    ),
+                  ];
+                  const blob = new Blob([`\uFEFF${csvRows.join('\r\n')}`], {
+                    type: 'text/csv;charset=utf-8;',
+                  });
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement('a');
+                  a.href = url;
+                  a.download = 'dynamicode-usage.csv';
+                  document.body.appendChild(a);
+                  a.click();
+                  document.body.removeChild(a);
+                  URL.revokeObjectURL(url);
+                  showToast(`已导出 ${filteredLogs.length} 条请求为 dynamicode-usage.csv`);
+                }}
               >
                 <Icon name="download" />
               </button>

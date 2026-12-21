@@ -43,6 +43,7 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
     dispatchAction,
     showToast,
     sessionViewOverrides,
+    streamingChunks,
     getModelName,
     mobileListOpen,
     setMobileListOpen,
@@ -104,14 +105,20 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
     }
   }, [chatUi.jumpToId, session]);
 
-  // Stick scroll to bottom when switching sessions (unless jumping to a specific anchor)
+  const liveStream = session ? streamingChunks?.[session.id] : undefined;
+  const liveStreamLen =
+    (liveStream?.text?.length ?? 0) +
+    (liveStream?.thinking?.length ?? 0) +
+    (liveStream?.activeTool?.length ?? 0);
+
+  // Stick scroll to bottom when switching sessions or receiving streamed chunks (unless jumping to a specific anchor)
   useEffect(() => {
     if (chatUi.jumpToId) return;
     const sc = scrollRef.current;
     if (sc) {
       sc.scrollTop = sc.scrollHeight;
     }
-  }, [session?.id, transcript.length, ui.typingSessionId, chatUi.jumpToId]);
+  }, [session?.id, transcript.length, ui.typingSessionId, chatUi.jumpToId, liveStreamLen]);
 
   if (!session) {
     return (

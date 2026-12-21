@@ -493,6 +493,13 @@ const SettingsNewProjectModalBody: React.FC<{ ctx: AppContextValue }> = ({ ctx }
 };
 
 /* ------------------------------------------- Interactive Worker Terminal */
+interface TerminalEntry {
+  cmd: string;
+  stdout: string;
+  stderr: string;
+  exitCode?: number;
+}
+
 const WorkerTerminalModalBody: React.FC<{ modal: ModalState; ctx: AppContextValue }> = ({
   modal,
   ctx,
@@ -501,25 +508,9 @@ const WorkerTerminalModalBody: React.FC<{ modal: ModalState; ctx: AppContextValu
   const device = ctx.snapshot?.devices.find((d) => d.id === deviceId);
   const deviceLabel = device?.name ?? deviceId;
   const isWin = device?.os === 'windows';
-  const prompt = isWin ? `PS C:\\Users\\dev>` : `${deviceLabel} ~ %`;
+  const prompt = isWin ? `${deviceLabel} >` : `${deviceLabel} $`;
 
-  const [lines, setLines] = useState<Array<{ cmd: string; out: string; ok?: boolean }>>(() =>
-    ctx.snapshot?.mode === 'prototype'
-      ? [
-          {
-            cmd: 'git worktree list',
-            out: isWin
-              ? 'D:/Dynamic                a41c9e2 [main]\nD:/wt/t-140               3f19d0a [agent/t-140-paging]'
-              : '/Users/dev/app            a41c9e2 [main]\n/Users/dev/wt/t-139       8c2d1f0 [agent/t-139-login]',
-          },
-          {
-            cmd: 'claude --version',
-            out: '2.1.0 (Claude Code)',
-            ok: true,
-          },
-        ]
-      : [],
-  );
+  const [lines, setLines] = useState<TerminalEntry[]>([]);
   const [input, setInput] = useState('');
   const [running, setRunning] = useState(false);
 
@@ -527,7 +518,7 @@ const WorkerTerminalModalBody: React.FC<{ modal: ModalState; ctx: AppContextValu
     const cmd = input.trim();
     setInput('');
     if (!cmd) {
-      setLines((prev) => [...prev, { cmd: '', out: '' }]);
+      setLines((prev) => [...prev, { cmd: '', stdout: '', stderr: '' }]);
       return;
     }
     if (cmd === 'clear' || cmd === 'cls') {
@@ -535,34 +526,42 @@ const WorkerTerminalModalBody: React.FC<{ modal: ModalState; ctx: AppContextValu
       return;
     }
     setRunning(true);
-    let out = '';
+    let stdout = '';
+    let stderr = '';
+    let exitCode: number | undefined;
     try {
-      const res = await ctx.dispatchAction<{ stdout?: string; output?: string }>('device.exec', {
+      const res = await ctx.dispatchAction<{
+        stdout?: string;
+        stderr?: string;
+        exitCode?: number;
+        output?: string;
+      }>('device.exec', {
         deviceId,
         command: cmd,
       });
-      if (res.ok && res.data && (res.data.stdout || res.data.output)) {
-        out = res.data.stdout ?? res.data.output ?? '';
+      if (res.data) {
+        stdout = typeof res.data.stdout === 'string' ? res.data.stdout : '';
+        stderr = typeof res.data.stderr === 'string' ? res.data.stderr : '';
+        exitCode = typeof res.data.exitCode === 'number' ? res.data.exitCode : undefined;
+        if (!stdout && !stderr && typeof res.data.output === 'string' && res.data.output) {
+          if (res.ok) stdout = res.data.output;
+          else stderr = res.data.output;
+        }
       }
-    } catch {
-      // fallback below
-    }
-    if (!out) {
-      const canned: Record<string, string> = {
-        ls: 'app  wt  .claude  .codex',
-        dir: 'app  wt  .claude  .codex',
-        pwd: isWin ? 'D:\\Dynamic' : '/Users/dev/app',
-        whoami: `${deviceLabel}\\dev`,
-        'git status': 'On branch main\nnothing to commit, working tree clean',
-        'codex --version': '0.28.0 (Codex CLI)',
-        'gemini --version': '0.4.1 (Gemini CLI)',
-        'gh --version': 'gh version 2.68.1',
-        'claude --version': '2.1.0 (Claude Code)',
-      };
-      out = canned[cmd] ?? `已通过 Hub 派发至 ${deviceLabel} Worker：${cmd}`;
+      if (!res.ok) {
+        if (!stderr && res.error) {
+          stderr = res.error;
+        }
+        if (exitCode === undefined) {
+          exitCode = 1;
+        }
+      }
+    } catch (err) {
+      stderr = err instanceof Error ? err.message : '命令执行失败';
+      exitCode = 1;
     }
     setRunning(false);
-    setLines((prev) => [...prev, { cmd, out }]);
+    setLines((prev) => [...prev, { cmd, stdout, stderr, exitCode }]);
   };
 
   return (
@@ -575,10 +574,19 @@ const WorkerTerminalModalBody: React.FC<{ modal: ModalState; ctx: AppContextValu
           <React.Fragment key={idx}>
             <span className="p">{prompt}</span> {line.cmd}
             {'\n'}
-            {line.out ? (
-              <span className={line.ok ? 'g' : ''}>
-                {line.out}
-                {'\n'}
+            {line.stdout ? (
+              <span>
+                {line.stdout.endsWith('\n') ? line.stdout : `${line.stdout}\n`}
+              </span>
+            ) : null}
+            {line.stderr ? (
+              <span style={{ color: '#ff6961' }}>
+                {line.stderr.endsWith('\n') ? line.stderr : `${line.stderr}\n`}
+              </span>
+            ) : null}
+            {typeof line.exitCode === 'number' && line.exitCode !== 0 ? (
+              <span style={{ color: '#ff9f0a' }}>
+                [exit code {line.exitCode}]{'\n'}
               </span>
             ) : null}
           </React.Fragment>
@@ -590,7 +598,7 @@ const WorkerTerminalModalBody: React.FC<{ modal: ModalState; ctx: AppContextValu
           spellCheck={false}
           value={input}
           onChange={(e) => setInput(e.target.value)}
-          placeholder="输入命令后按 Enter（如 ls、git status、claude --version）"
+          placeholder="输入命令后按 Enter（在 Worker 上真实执行）"
           onKeyDown={(e) => {
             if (e.key === 'Enter') {
               e.preventDefault();

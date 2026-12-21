@@ -11,7 +11,7 @@ import { useApp } from '../../store/AppContext';
 import { AskCardView } from '../chat/AskCardView';
 import { getAskById, useChatUiState } from '../chat/chatHelpers';
 import {
-  groupTranscriptIntoRounds,
+  groupTranscriptIntoBlocks,
   summarizeWorkSteps,
   useSessionUiState,
 } from './sessionHelpers';
@@ -272,20 +272,43 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
   typing,
   snapshot,
 }) => {
-  const { openKeys, toggleOpenKey } = useApp();
+  const { openKeys, toggleOpenKey, streamingChunks } = useApp();
   const chatUi = useChatUiState();
   const sessUi = useSessionUiState();
-  const rounds = groupTranscriptIntoRounds(items, session);
+  const blocks = groupTranscriptIntoBlocks(items, session);
+
+  const liveStream = streamingChunks?.[session.id];
+  const hasLiveStream = Boolean(
+    liveStream &&
+      ((liveStream.thinking && liveStream.thinking.length > 0) ||
+        (liveStream.activeTool && liveStream.activeTool.length > 0) ||
+        (liveStream.text && liveStream.text.length > 0)),
+  );
 
   return (
     <div className="transcript">
-      {items.length === 0 && !typing && (
+      {items.length === 0 && !typing && !hasLiveStream && (
         <div className="empty" style={{ padding: '56px 20px' }}>
           <div className="serif">{session.title}</div>
           <p>当前会话还没有对话记录。在下方输入指令即可直接开始。</p>
         </div>
       )}
-      {rounds.map((round) => {
+      {blocks.map((block) => {
+        if (block.kind === 'handoff') {
+          return (
+            <TranscriptItemNode
+              key={block.entry.item.id}
+              item={block.entry.item}
+              index={block.entry.index}
+              sessionId={session.id}
+              mode={mode}
+              paused={paused}
+              snapshot={snapshot}
+            />
+          );
+        }
+
+        const { round } = block;
         const briefKey = `brief-${session.id}-${mode}-${sessUi.viewEpoch}-${round.roundIndex}`;
         const briefDefaultOpen = mode === 'full';
         const briefOpen = openKeys[briefKey] ?? briefDefaultOpen;
@@ -300,7 +323,7 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
         const summary = summarizeWorkSteps(round.workSteps, round.isLiveRunning);
 
         return (
-          <React.Fragment key={round.roundIndex}>
+          <React.Fragment key={`round-${round.roundIndex}`}>
             {/* User input */}
             {round.userEntry && round.userEntry.item.k === 'user' && (
               <>
@@ -416,7 +439,38 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
         );
       })}
 
-      {typing && (
+      {/* Live incremental streaming output from active CLI turn */}
+      {hasLiveStream && liveStream && (
+        <>
+          {liveStream.thinking && (
+            <div className="tr-think open">
+              <div className="tr-think-head live">
+                <span className="spinner" />
+                <span>正在思考</span>
+              </div>
+              <div className="tr-think-body">{liveStream.thinking}</div>
+            </div>
+          )}
+          {liveStream.activeTool && (
+            <div className="tr-tool">
+              <div className="tr-tool-head">
+                <span className="bullet run" />
+                <span className="verb">Tool</span>
+                <span className="grow ellipsis">{liveStream.activeTool}</span>
+                <span className="spinner" />
+                <span className="muted">运行中</span>
+              </div>
+            </div>
+          )}
+          {liveStream.text && (
+            <div className="tr-text" style={{ whiteSpace: 'pre-wrap' }}>
+              {liveStream.text}
+            </div>
+          )}
+        </>
+      )}
+
+      {typing && !hasLiveStream && (
         <div className="tr-think">
           <div className="tr-think-head live">
             <span className="spinner" />

@@ -1,15 +1,12 @@
 import { z } from 'zod';
-import {
-  rankModelsForRule,
-  type RouteRankingResult,
-} from '@dynamic/model-gateway';
+import type { RouteRankingResult } from '@dynamic/model-gateway';
 import type {
   IssuePriority,
   Project,
   Thread,
   WorkspaceSnapshot,
 } from '@dynamic/protocol';
-import type { WorkCategory } from './planner-scheduler.js';
+import { selectModelForTask, type WorkCategory } from './planner-scheduler.js';
 import { parseNaturalSchedule, type ParsedScheduleSpec } from './schedule-runner.js';
 
 export const IntentKindSchema = z.enum([
@@ -559,29 +556,19 @@ export function classifyIntent(
   // 4. New work demand -> infer project, work category, and deterministic model pick via model-gateway
   const { project, inferredFrom } = inferTargetProject(trimmed, channelId, snapshot);
   const workCategory = inferWorkCategory(trimmed, project);
-  const rule =
-    snapshot.routingRules[workCategory] ??
-    snapshot.routingRules.backend ??
-    Object.values(snapshot.routingRules)[0];
-
-  if (!rule) {
-    throw new Error('Workspace has no routing rules configured for model selection');
-  }
-
-  const ranking = rankModelsForRule({
-    rule,
-    models: snapshot.models,
-    benchmarks: snapshot.benchmarks,
-    prices: snapshot.modelPrices,
+  const modelSelection = selectModelForTask({
+    snapshot,
+    ruleId: workCategory,
   });
 
-  const modelId = ranking.selectedModelId;
-  const modelDef = snapshot.models.find((m) => m.id === modelId);
-  const modelName = modelDef?.name ?? modelId;
-  const strategyLabel = rule.strategy === 'strongest' ? '要最强' : '兼顾成本';
-  const modelRationale = ranking.isManualOverride
-    ? `${rule.name}：你在设置里指定了 ${modelName}`
-    : `${rule.name}（${strategyLabel}）：选 ${modelName} · ${ranking.reason}`;
+  const {
+    ruleId,
+    ruleName,
+    modelId,
+    modelName,
+    rationale: modelRationale,
+    ranking,
+  } = modelSelection;
 
   const projectBadge = project ? `项目：${project.name}` : '未归属项目（点击指定）';
   const requiresSession = !/(?:过审了告诉我|审核状态|盯.*审核|查一下状态)/.test(trimmed);
@@ -590,13 +577,13 @@ export function classifyIntent(
   return {
     kind: 'new_demand',
     confidence: 0.88,
-    reason: `识别为新的「${rule.name}」需求，归入「${project?.name ?? '默认'}」，按评测分配给 ${modelName}`,
+    reason: `识别为新的「${ruleName}」需求，归入「${project?.name ?? '默认'}」，按评测分配给 ${modelName}`,
     projectId: project?.id ?? null,
     projectName: project?.name ?? null,
     projectBadge,
     projectInferredFrom: inferredFrom,
     workCategory,
-    ruleId: rule.id,
+    ruleId,
     modelId,
     modelName,
     modelRationale,

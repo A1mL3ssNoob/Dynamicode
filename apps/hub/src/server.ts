@@ -330,9 +330,12 @@ export async function createHubServer(
 
   kernel.setJobDispatcher((deviceId, job) => workerHub.dispatchJob(deviceId, job));
 
+  // Keep RouterBot's synchronous orchestration fast (Thread/Session/Issue/Dispatch Card);
+  // CommandHandler dispatches the long-running CLI turn asynchronously so HTTP returns
+  // immediately and Web clients receive real-time `ws:session.chunk` streaming!
   const routerBot: RouterBotV1Engine = createRouterBotV1Engine({
     gatewayRegistry,
-    autoDispatchJobs: options.autoDispatchJobs ?? true,
+    autoDispatchJobs: false,
   });
   kernel.registerOrchestrator(routerBot, { activate: true });
 
@@ -342,6 +345,7 @@ export async function createHubServer(
     gatewayRegistry,
     integrationsGateway,
     routerBot,
+    autoDispatchJobs: options.autoDispatchJobs ?? true,
   });
 
   // Subscribe Kernel EventBus -> Web `/ws` realtime broadcast
@@ -470,10 +474,12 @@ export async function createHubServer(
 
     if (pathname === '/api/workspace/seed' && method === 'POST') {
       await kernel.resetWorkspace('prototype');
+      await workerHub.reannounceConnectedWorkers();
       const snapshot = kernel.getSnapshot();
       const headSeq = kernel.eventStore.getHeadSeq();
       gatewayRegistry.setSandboxMode(isSandboxEnabled(snapshot.settings));
       integrationsGateway.updateSettings(snapshot.settings);
+      broadcastToWeb({ type: 'ws:snapshot', snapshot });
       sendJson(req, res, 200, { ok: true, mode: 'prototype', snapshot, headSeq });
       return;
     }
@@ -490,10 +496,12 @@ export async function createHubServer(
       }
 
       await kernel.resetWorkspace(mode);
+      await workerHub.reannounceConnectedWorkers();
       const snapshot = kernel.getSnapshot();
       const headSeq = kernel.eventStore.getHeadSeq();
       gatewayRegistry.setSandboxMode(isSandboxEnabled(snapshot.settings));
       integrationsGateway.updateSettings(snapshot.settings);
+      broadcastToWeb({ type: 'ws:snapshot', snapshot });
       sendJson(req, res, 200, { ok: true, mode, snapshot, headSeq });
       return;
     }
@@ -759,6 +767,7 @@ export async function createHubServer(
     unsubSnapshot();
     unsubChunk();
     unsubUi();
+    commandHandler.dispose();
 
     for (const client of webClients) {
       try {

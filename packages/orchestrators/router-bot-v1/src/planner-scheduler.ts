@@ -56,6 +56,8 @@ export interface ModelSelectionResult {
   cliProvider: CliProviderKind;
   strategy: RoutingStrategy;
   isManualOverride: boolean;
+  filteredByInstalledClis: boolean;
+  installedCliProviders: CliProviderKind[];
   ranking: RouteRankingResult;
   rationale: string;
 }
@@ -262,8 +264,25 @@ export function selectWorkerDevice(
 }
 
 /**
+ * Collect the unique set of CLI providers installed on currently online Worker devices.
+ */
+export function getOnlineInstalledCliProviders(
+  snapshot: WorkspaceSnapshot,
+): CliProviderKind[] {
+  const providers = new Set<CliProviderKind>();
+  for (const device of snapshot.devices) {
+    if (device.status !== 'online') continue;
+    for (const provider of device.cliProviders) {
+      providers.add(provider);
+    }
+  }
+  return Array.from(providers);
+}
+
+/**
  * Deterministic model selection using `@dynamic/model-gateway`'s `rankModelsForRule`,
- * honoring `strongest` vs `balanced` strategy and manual overrides.
+ * honoring `strongest` vs `balanced` strategy, manual overrides, and online Worker
+ * installed native CLI availability (when auto-routing and not in sandbox mode).
  */
 export function selectModelForTask(input: ModelSelectionInput): ModelSelectionResult {
   const { snapshot, ruleId, manualOverrideModelId } = input;
@@ -281,9 +300,30 @@ export function selectModelForTask(input: ModelSelectionInput): ModelSelectionRe
       ? { ...baseRule, manualModel: manualOverrideModelId }
       : baseRule;
 
+  const isAuto = !effectiveRule.manualModel || effectiveRule.manualModel === 'auto';
+  const sandboxEnabled = snapshot.settings.sandbox?.enabled === true;
+
+  let candidateModels = snapshot.models;
+  let filteredByInstalledClis = false;
+  let installedCliProviders: CliProviderKind[] = [];
+
+  if (isAuto && !sandboxEnabled) {
+    installedCliProviders = getOnlineInstalledCliProviders(snapshot);
+    if (installedCliProviders.length > 0) {
+      const installedSet = new Set<CliProviderKind>(installedCliProviders);
+      const matchingModels = snapshot.models.filter((m) =>
+        installedSet.has(resolveProviderForModel(m.id, snapshot.models)),
+      );
+      if (matchingModels.length > 0) {
+        candidateModels = matchingModels;
+        filteredByInstalledClis = true;
+      }
+    }
+  }
+
   const ranking = rankModelsForRule({
     rule: effectiveRule,
-    models: snapshot.models,
+    models: candidateModels,
     benchmarks: snapshot.benchmarks,
     prices: snapshot.modelPrices,
   });
@@ -294,9 +334,13 @@ export function selectModelForTask(input: ModelSelectionInput): ModelSelectionRe
   const cliProvider = resolveProviderForModel(modelId, snapshot.models);
 
   const strategyLabel = effectiveRule.strategy === 'strongest' ? '要最强' : '兼顾成本';
+  const cliNote =
+    filteredByInstalledClis && installedCliProviders.length > 0
+      ? ` · 已结合本机已安装的 ${installedCliProviders.join(' / ')} CLI 按评测择优`
+      : '';
   const rationale = ranking.isManualOverride
     ? `${effectiveRule.name}：按指定使用 ${modelName}（${ranking.reason}）`
-    : `${effectiveRule.name}（${strategyLabel}）：选 ${modelName}，${ranking.reason}`;
+    : `${effectiveRule.name}（${strategyLabel}）：选 ${modelName}，${ranking.reason}${cliNote}`;
 
   return {
     ruleId: effectiveRule.id,
@@ -306,6 +350,8 @@ export function selectModelForTask(input: ModelSelectionInput): ModelSelectionRe
     cliProvider,
     strategy: effectiveRule.strategy,
     isManualOverride: ranking.isManualOverride,
+    filteredByInstalledClis,
+    installedCliProviders,
     ranking,
     rationale,
   };

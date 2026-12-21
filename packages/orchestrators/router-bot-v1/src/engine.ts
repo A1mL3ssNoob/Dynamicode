@@ -1,5 +1,9 @@
 import crypto from 'node:crypto';
-import type { ModelGatewayRegistry } from '@dynamic/model-gateway';
+import {
+  calculateUsageCost,
+  formatTokenCount,
+  type ModelGatewayRegistry,
+} from '@dynamic/model-gateway';
 import type {
   CanonicalEvent,
   CliStreamChunk,
@@ -76,6 +80,66 @@ function extractUserMessageText(event: CanonicalEvent): string {
   }
   if (typeof payload.text === 'string') return payload.text;
   return '';
+}
+
+interface ExtractedTurnUsage {
+  input: number;
+  cache: number;
+  output: number;
+  ttft: number;
+  tps: number;
+  dur: number;
+  cost?: number;
+}
+
+function readNonNegativeNum(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function extractUsageFromWorkerResult(
+  data: unknown,
+  chunks: CliStreamChunk[],
+  durationMs?: number,
+): ExtractedTurnUsage | null {
+  if (data && typeof data === 'object') {
+    const rec = data as Record<string, unknown>;
+    if (rec.usage && typeof rec.usage === 'object') {
+      const u = rec.usage as Record<string, unknown>;
+      const input = readNonNegativeNum(u.input);
+      const output = readNonNegativeNum(u.output);
+      const cache = readNonNegativeNum(u.cache) ?? 0;
+      if (input !== undefined || output !== undefined || cache > 0) {
+        return {
+          input: Math.floor(input ?? 0),
+          cache: Math.floor(cache),
+          output: Math.floor(output ?? 0),
+          ttft: readNonNegativeNum(u.ttft) ?? 0,
+          tps: readNonNegativeNum(u.tps) ?? 0,
+          dur:
+            readNonNegativeNum(u.dur) ??
+            (durationMs !== undefined ? Math.round((durationMs / 1000) * 100) / 100 : 0),
+          cost: readNonNegativeNum(u.cost),
+        };
+      }
+    }
+  }
+
+  for (let i = chunks.length - 1; i >= 0; i -= 1) {
+    const c = chunks[i];
+    if (c.kind === 'usage') {
+      return {
+        input: Math.max(0, Math.floor(c.input)),
+        cache: Math.max(0, Math.floor(c.cache)),
+        output: Math.max(0, Math.floor(c.output)),
+        ttft: readNonNegativeNum(c.ttft) ?? 0,
+        tps: readNonNegativeNum(c.tps) ?? 0,
+        dur: durationMs !== undefined ? Math.round((durationMs / 1000) * 100) / 100 : 0,
+        cost: readNonNegativeNum(c.cost),
+      };
+    }
+  }
+
+  return null;
 }
 
 function extractChunksFromWorkerResult(data: unknown): CliStreamChunk[] {
@@ -523,46 +587,131 @@ export class RouterBotV1Engine implements OrchestratorEngine {
     if (!result.ok && result.error && chunks.length === 0) {
       chunks.push({ kind: 'error', message: result.error });
     }
-    if (chunks.length === 0) return;
 
-    const projected = projectWorkerStream(chunks, {
-      threadId: params.threadId,
-      sessionId: params.sessionId,
-      time: params.time,
+    let hasError = !result.ok;
+    let errorMessage = result.error ?? '';
+
+    if (chunks.length > 0) {
+      const projected = projectWorkerStream(chunks, {
+        threadId: params.threadId,
+        sessionId: params.sessionId,
+        time: params.time,
+      });
+
+      if (projected.stats.hasError) {
+        hasError = true;
+        if (!errorMessage) {
+          const errChunk = chunks.find((c) => c.kind === 'error');
+          if (errChunk && errChunk.kind === 'error') {
+            errorMessage = errChunk.message;
+          }
+        }
+      }
+
+      // 1) Raw developer entries -> session transcript ONLY
+      for (const item of projected.transcriptItems) {
+        await params.ctx.contextStore.appendEvent({
+          type: 'transcript.entry.appended',
+          actor: BOT_ACTOR,
+          entityType: 'transcript',
+          entityId: params.sessionId,
+          payload: { sessionId: params.sessionId, item },
+        });
+      }
+
+      // 2) Clean plain-language milestones -> thread timeline
+      for (const tl of projected.timelineItems) {
+        await params.ctx.contextStore.appendEvent({
+          type: 'thread.timeline.appended',
+          actor: BOT_ACTOR,
+          entityType: 'thread',
+          entityId: params.threadId,
+          payload: { threadId: params.threadId, item: tl },
+        });
+      }
+
+      // 3) Compact noise-free summary -> chat (NEVER raw tool/think/diff logs)
+      for (const msg of projected.chatMessages) {
+        await params.ctx.contextStore.appendEvent({
+          type: 'chat.message.created',
+          actor: BOT_ACTOR,
+          entityType: 'chat',
+          entityId: params.channelId,
+          payload: { channelId: params.channelId, message: msg },
+        });
+      }
+    }
+
+    const turnOk = !hasError;
+    const latestSnapshot = params.ctx.contextStore.getSnapshot();
+    const usage = extractUsageFromWorkerResult(result.data, chunks, result.durationMs);
+    let formattedTokens: string | undefined;
+    let formattedCache: string | undefined;
+
+    if (usage) {
+      const modelPrice = latestSnapshot.modelPrices[params.modelId];
+      const computedCost =
+        usage.cost ??
+        (turnOk
+          ? calculateUsageCost(usage.input, usage.cache, usage.output, modelPrice)
+          : 0);
+
+      formattedTokens = formatTokenCount(usage.input + usage.output);
+      if (usage.input > 0) {
+        const pct = Math.max(0, Math.min(100, Math.round((usage.cache / usage.input) * 100)));
+        formattedCache = `${pct}%`;
+      }
+
+      await params.ctx.contextStore.appendEvent({
+        type: 'usage.logged',
+        actor: BOT_ACTOR,
+        entityType: 'usage',
+        entityId: `req-${crypto.randomBytes(3).toString('hex')}`,
+        payload: {
+          session: params.sessionId,
+          model: params.modelId,
+          input: usage.input,
+          cache: usage.cache,
+          output: usage.output,
+          ok: turnOk,
+          err: turnOk ? '' : errorMessage || '执行失败',
+          ttft: usage.ttft,
+          tps: usage.tps,
+          dur: usage.dur,
+          cost: computedCost,
+        },
+      });
+    }
+
+    // Transition session out of `run` into terminal `done` / `fail`
+    await params.ctx.contextStore.appendEvent({
+      type: 'session.updated',
+      actor: BOT_ACTOR,
+      entityType: 'session',
+      entityId: params.sessionId,
+      payload: {
+        status: turnOk ? 'done' : 'fail',
+        state: turnOk ? '已完成' : '执行失败',
+        time: params.time,
+        ...(formattedTokens ? { tokens: formattedTokens } : {}),
+      },
     });
 
-    // 1) Raw developer entries -> session transcript ONLY
-    for (const item of projected.transcriptItems) {
-      await params.ctx.contextStore.appendEvent({
-        type: 'transcript.entry.appended',
-        actor: BOT_ACTOR,
-        entityType: 'transcript',
-        entityId: params.sessionId,
-        payload: { sessionId: params.sessionId, item },
-      });
-    }
-
-    // 2) Clean plain-language milestones -> thread timeline
-    for (const tl of projected.timelineItems) {
-      await params.ctx.contextStore.appendEvent({
-        type: 'thread.timeline.appended',
-        actor: BOT_ACTOR,
-        entityType: 'thread',
-        entityId: params.threadId,
-        payload: { threadId: params.threadId, item: tl },
-      });
-    }
-
-    // 3) Compact noise-free summary -> chat (NEVER raw tool/think/diff logs)
-    for (const msg of projected.chatMessages) {
-      await params.ctx.contextStore.appendEvent({
-        type: 'chat.message.created',
-        actor: BOT_ACTOR,
-        entityType: 'chat',
-        entityId: params.channelId,
-        payload: { channelId: params.channelId, message: msg },
-      });
-    }
+    // Transition thread out of `run` (preserving `wait` if an AskCard paused it)
+    const latestThread = latestSnapshot.threads.find((t) => t.id === params.threadId);
+    const shouldUpdateThreadStatus = latestThread?.status !== 'wait';
+    await params.ctx.contextStore.appendEvent({
+      type: 'thread.updated',
+      actor: BOT_ACTOR,
+      entityType: 'thread',
+      entityId: params.threadId,
+      payload: {
+        ...(shouldUpdateThreadStatus ? { status: turnOk ? 'done' : 'fail' } : {}),
+        progress: turnOk ? 1 : (latestThread?.progress ?? 0.05),
+        ...(formattedTokens ? { tokens: formattedTokens } : {}),
+        ...(formattedCache ? { cache: formattedCache } : {}),
+      },
+    });
   }
 
   private async handleSessionModelSwitched(

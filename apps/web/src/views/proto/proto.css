@@ -82,3 +82,68 @@
   background: var(--bg-300);
   color: var(--text-0);
 }
+
+/* Generated & revised prototype node blocks (nav, h, sub, notice) */
+.p-nav {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 2px 10px;
+  border-bottom: 0.5px solid rgba(0, 0, 0, 0.08);
+  color: var(--pt);
+  font-size: 14px;
+  font-weight: 600;
+  flex: none;
+}
+.p-nav-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--pp);
+  opacity: 0.85;
+}
+.p-h {
+  position: relative;
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--pt);
+  line-height: 1.25;
+  flex: none;
+}
+.p-sub {
+  position: relative;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--pm);
+  margin-top: -4px;
+  flex: none;
+}
+.p-notice {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--pr);
+  background: color-mix(in srgb, var(--pp) 10%, var(--pbg));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--pp) 28%, transparent);
+  color: var(--pt);
+  font-size: 13.5px;
+  line-height: 1.45;
+  flex: none;
+}
+.p-notice-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--pp);
+  margin-top: 6px;
+  flex: none;
+}
+.p-notice-text {
+  flex: 1;
+  min-width: 0;
+}
+

@@ -357,6 +357,9 @@ export const ChatView: React.FC<ChatViewProps> = ({ channelId, snapshot }) => {
   const channel = getChannelById(channelId, snapshot) ?? snapshot.channels[0];
   const activeId = channel?.id ?? 'main';
   const bot = getBotConfig(activeId, snapshot);
+  const botDisplayName = snapshot.bots[activeId]?.name || channel?.name || '主 Bot';
+  const headerDisplayName =
+    channel?.kind === 'bot' ? botDisplayName : (channel?.name ?? '对话');
   const project = getChannelProject(channel, snapshot);
   const messages = snapshot.chatMessages[activeId] ?? [];
 
@@ -410,8 +413,8 @@ export const ChatView: React.FC<ChatViewProps> = ({ channelId, snapshot }) => {
               className="head-title-btn"
               onClick={(e) => openMenu('chatTitle', e.currentTarget, { id: channel.id })}
             >
-              <Avatar kind={channel.kind} name={channel.name} color={bot.color} small />
-              <span className="head-title">{channel.name}</span>
+              <Avatar kind={channel.kind} name={headerDisplayName} color={bot.color} small />
+              <span className="head-title">{headerDisplayName}</span>
               <Icon name="down" size="xs" />
             </button>
             {project && (
@@ -473,11 +476,11 @@ export const ChatView: React.FC<ChatViewProps> = ({ channelId, snapshot }) => {
                     <div className="msg-meta">
                       <Avatar
                         kind={channel.kind === 'bot' ? 'bot' : 'ch'}
-                        name={bot.name}
+                        name={botDisplayName}
                         color={bot.color}
                         small
                       />
-                      <b>{channel.kind === 'bot' ? '主 Bot' : bot.name}</b>
+                      <b>{botDisplayName}</b>
                       <span className="faint num">{msg.time}</span>
                     </div>
                     <div className="msg-text">{msg.text}</div>
@@ -512,8 +515,13 @@ export const ChatView: React.FC<ChatViewProps> = ({ channelId, snapshot }) => {
           {ui.typingChannelId === activeId && (
             <div className="msg-bot">
               <div className="msg-meta">
-                <Avatar kind="bot" name="主 Bot" color={bot.color} small />
-                <b>{channel.kind === 'bot' ? '主 Bot' : bot.name}</b>
+                <Avatar
+                  kind={channel.kind === 'bot' ? 'bot' : 'ch'}
+                  name={botDisplayName}
+                  color={bot.color}
+                  small
+                />
+                <b>{botDisplayName}</b>
               </div>
               <div className="typing">
                 <i />
@@ -531,7 +539,9 @@ export const ChatView: React.FC<ChatViewProps> = ({ channelId, snapshot }) => {
       <ChatComposer
         draftKey={`chat-${activeId}`}
         placeholder={
-          activeId === 'main' ? '给主 Bot 发消息' : `在「${channel.name}」里发消息`
+          channel.kind === 'bot'
+            ? `给 ${botDisplayName} 发消息`
+            : `在「${channel.name}」里发消息`
         }
         onSend={handleSend}
         barLeft={

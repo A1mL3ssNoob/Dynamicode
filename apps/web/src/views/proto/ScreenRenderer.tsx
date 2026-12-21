@@ -20,6 +20,10 @@ export interface ComponentTreeEntry {
 }
 
 const NODE_DISPLAY_NAME: Record<string, string> = {
+  nav: 'NavBar',
+  h: 'Heading',
+  sub: 'Subtitle',
+  notice: 'NoticeBanner',
   title: 'Title',
   text: 'Text',
   field: 'TextField',
@@ -132,6 +136,40 @@ const RenderBlock: React.FC<BlockProps> = ({
     ) : null;
 
   switch (type) {
+    case 'nav':
+      return (
+        <div className={`p-nav${goneCls}${hlCls}`} {...hoverProps}>
+          <span className="p-nav-title">{String(arg ?? '')}</span>
+          <span className="p-nav-dot" />
+          {marker}
+        </div>
+      );
+
+    case 'h':
+      return (
+        <div className={`p-h${goneCls}${hlCls}`} {...hoverProps}>
+          {String(arg ?? '')}
+          {marker}
+        </div>
+      );
+
+    case 'sub':
+      return (
+        <div className={`p-sub${goneCls}${hlCls}`} {...hoverProps}>
+          {String(arg ?? '')}
+          {marker}
+        </div>
+      );
+
+    case 'notice':
+      return (
+        <div className={`p-notice${goneCls}${hlCls}`} {...hoverProps}>
+          <span className="p-notice-dot" />
+          <span className="p-notice-text">{String(arg ?? '')}</span>
+          {marker}
+        </div>
+      );
+
     case 'title':
       return (
         <div className={`p-title${goneCls}${hlCls}`} {...hoverProps}>

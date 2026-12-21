@@ -12,19 +12,6 @@ import {
 } from '../../components/Primitives';
 import { useApp } from '../../store/AppContext';
 
-const SANDBOX_STORAGE_KEY = 'dade-sandbox-enabled';
-
-function readInitialSandbox(snapshot: WorkspaceSnapshot): boolean {
-  try {
-    const raw = window.localStorage.getItem(SANDBOX_STORAGE_KEY);
-    if (raw === 'true') return true;
-    if (raw === 'false') return false;
-  } catch {
-    // ignore
-  }
-  return snapshot.mode === 'prototype';
-}
-
 /* ==========================================================================
  * 1. 项目 (#/settings/projects)
  * ========================================================================== */
@@ -86,6 +73,15 @@ export const ProjectsView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
         ) : (
           <div className="menu-label">暂无可用设计规范</div>
         )}
+        <div className="menu-sep" />
+        <PopoverMenuItem
+          icon="plus"
+          label="新建设计规范"
+          onClick={() => {
+            close();
+            openModal('newDs');
+          }}
+        />
       </>
     ));
   };
@@ -1020,19 +1016,11 @@ export const AppearanceView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
     mobileListOpen,
   } = useApp();
 
-  const [sandboxEnabled, setSandboxEnabled] = useState<boolean>(() =>
-    readInitialSandbox(snapshot),
-  );
+  const sandboxEnabled = Boolean(snapshot.settings?.sandbox?.enabled);
   const [confirmReset, setConfirmReset] = useState(false);
   const [wsBusy, setWsBusy] = useState<'seed' | 'reset' | null>(null);
 
   const handleSandboxToggle = async (next: boolean) => {
-    setSandboxEnabled(next);
-    try {
-      window.localStorage.setItem(SANDBOX_STORAGE_KEY, String(next));
-    } catch {
-      // ignore
-    }
     const res = await dispatchAction('settings.update', {
       sandbox: { enabled: next },
     });
@@ -1440,17 +1428,34 @@ export const AccountView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
                     </div>
 
                     <div className="row" style={{ gap: 10 }}>
-                      <StatusBadge
-                        status={enabled ? 'done' : 'idle'}
-                        label={enabled ? '已连接' : '未启用'}
-                      />
-                      <ToggleSwitch
-                        checked={enabled}
-                        ariaLabel={`切换 ${spec.name}`}
-                        onChange={(next) =>
-                          void toggleAccount(spec.accountKey, next)
-                        }
-                      />
+                      {installed ? (
+                        <>
+                          <StatusBadge
+                            status={enabled ? 'done' : 'idle'}
+                            label={enabled ? '已就绪' : '已停用'}
+                          />
+                          <ToggleSwitch
+                            checked={enabled}
+                            ariaLabel={`切换 ${spec.name}`}
+                            onChange={(next) =>
+                              void toggleAccount(spec.accountKey, next)
+                            }
+                          />
+                        </>
+                      ) : (
+                        <>
+                          <StatusBadge status="idle" label="未安装" />
+                          <span className="tag" style={{ fontSize: 12 }}>
+                            安装并登录后自动识别
+                          </span>
+                          <ToggleSwitch
+                            checked={false}
+                            disabled
+                            ariaLabel={`${spec.name}（未安装）`}
+                            onChange={() => {}}
+                          />
+                        </>
+                      )}
                     </div>
                   </div>
                 );

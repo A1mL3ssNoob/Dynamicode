@@ -212,31 +212,43 @@ export const ProtoCanvasView: React.FC<ProtoCanvasViewProps> = ({ snapshot }) =>
           </>
         }
         right={
-          <div className="zoom">
-            <button
-              type="button"
-              className="icon-btn"
-              data-tip="缩小"
-              onClick={() => handleStepZoom(-1)}
-            >
-              <Icon name="zoomOut" size="sm" />
-            </button>
-            <button
-              type="button"
-              className="zoom-v num"
-              data-tip="恢复 100%"
-              onClick={() => handleStepZoom(0)}
-            >
-              {Math.round(zoom * 100)}%
-            </button>
-            <button
-              type="button"
-              className="icon-btn"
-              data-tip="放大"
-              onClick={() => handleStepZoom(1)}
-            >
-              <Icon name="zoomIn" size="sm" />
-            </button>
+          <div className="row" style={{ gap: 8 }}>
+            <div className="zoom">
+              <button
+                type="button"
+                className="icon-btn"
+                data-tip="缩小"
+                onClick={() => handleStepZoom(-1)}
+              >
+                <Icon name="zoomOut" size="sm" />
+              </button>
+              <button
+                type="button"
+                className="zoom-v num"
+                data-tip="恢复 100%"
+                onClick={() => handleStepZoom(0)}
+              >
+                {Math.round(zoom * 100)}%
+              </button>
+              <button
+                type="button"
+                className="icon-btn"
+                data-tip="放大"
+                onClick={() => handleStepZoom(1)}
+              >
+                <Icon name="zoomIn" size="sm" />
+              </button>
+            </div>
+            {proj && (
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => openModal('newProtoPage', { project: projId })}
+              >
+                <Icon name="plus" size="sm" />
+                新建页面
+              </button>
+            )}
           </div>
         }
       />

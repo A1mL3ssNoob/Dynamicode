@@ -28,6 +28,7 @@ import {
   type IntegrationCategory,
   type IntegrationItem,
   type Issue,
+  type IssueComment,
   type IssuePriority,
   type IssueStatus,
   type IssueSubtask,
@@ -302,6 +303,39 @@ function cleanNodeDiffTags(node: ProtoNode): ProtoNode {
     }
   }
   return cloned;
+}
+
+interface DetectedAccounts {
+  claude: boolean;
+  chatgpt: boolean;
+  gemini: boolean;
+  github: boolean;
+}
+
+function detectOnlineAccounts(devices: readonly DeviceNode[]): DetectedAccounts {
+  const online = devices.filter((d) => d.status === 'online');
+  return {
+    claude: online.some((d) => Array.isArray(d.cliProviders) && d.cliProviders.includes('claude')),
+    chatgpt: online.some((d) => Array.isArray(d.cliProviders) && d.cliProviders.includes('codex')),
+    gemini: online.some((d) => Array.isArray(d.cliProviders) && d.cliProviders.includes('gemini')),
+    github: online.some((d) => Array.isArray(d.tools) && d.tools.includes('gh')),
+  };
+}
+
+function syncAccountsFromDevices(
+  state: WorkspaceSnapshot,
+  before: DetectedAccounts,
+  forceEnableInstalled: boolean,
+): void {
+  const after = detectOnlineAccounts(state.devices);
+  const keys: Array<keyof DetectedAccounts> = ['claude', 'chatgpt', 'gemini', 'github'];
+  for (const key of keys) {
+    if (!after[key]) {
+      state.settings.accounts[key] = false;
+    } else if (forceEnableInstalled || !before[key]) {
+      state.settings.accounts[key] = true;
+    }
+  }
 }
 
 function applyEventInPlace(
@@ -1103,6 +1137,9 @@ function applyEventInPlace(
         proto: asString(raw.proto),
         desc: asString(raw.desc),
         subs,
+        comments: Array.isArray(raw.comments)
+          ? structuredClone(raw.comments as IssueComment[])
+          : undefined,
       };
 
       const idx = state.issues.findIndex((it) => it.id === id);
@@ -1182,11 +1219,35 @@ function applyEventInPlace(
           issue.subs.splice(removeSubIdx, 1);
         }
 
-        const comment = asString(payload.comment);
-        if (comment !== undefined && comment.trim() !== '') {
-          const author = event.actor.name ?? event.actor.id;
-          const line = `[${shortTime} · ${author}] ${comment}`;
-          issue.desc = issue.desc ? `${issue.desc}\n\n${line}` : line;
+        if (Array.isArray(payload.comments)) {
+          issue.comments = structuredClone(payload.comments as IssueComment[]);
+        }
+
+        if (payload.comment !== undefined) {
+          if (typeof payload.comment === 'string') {
+            const text = payload.comment.trim();
+            if (text !== '') {
+              if (!issue.comments) issue.comments = [];
+              issue.comments.push({
+                id: `cmt-${issue.id}-${event.seq}`,
+                author: event.actor.name ?? event.actor.id,
+                time: shortTime,
+                text,
+              });
+            }
+          } else if (payload.comment && typeof payload.comment === 'object') {
+            const rawComment = asRecord(payload.comment);
+            const text = asString(rawComment.text)?.trim();
+            if (text) {
+              if (!issue.comments) issue.comments = [];
+              issue.comments.push({
+                id: asString(rawComment.id) ?? `cmt-${issue.id}-${event.seq}`,
+                author: asString(rawComment.author) ?? event.actor.name ?? event.actor.id,
+                time: asString(rawComment.time) ?? shortTime,
+                text,
+              });
+            }
+          }
         }
 
         issue.updated = asString(payload.updated) ?? shortTime;
@@ -1787,6 +1848,7 @@ function applyEventInPlace(
      * Devices, Integrations & Settings
      * ====================================================================== */
     case 'device.registered': {
+      const beforeAccounts = detectOnlineAccounts(state.devices);
       const raw =
         payload.device && typeof payload.device === 'object'
           ? asRecord(payload.device)
@@ -1801,14 +1863,20 @@ function applyEventInPlace(
       } else {
         state.devices.push(device);
       }
+      syncAccountsFromDevices(state, beforeAccounts, false);
       break;
     }
 
     case 'device.status.updated': {
+      const beforeAccounts = detectOnlineAccounts(state.devices);
       const device = state.devices.find((d) => d.id === event.entityId);
+      let affectsAccounts = false;
       if (device) {
         const status = asString(payload.status) as DeviceNode['status'] | undefined;
-        if (status !== undefined) device.status = status;
+        if (status !== undefined) {
+          device.status = status;
+          affectsAccounts = true;
+        }
         const cpu = asNumber(payload.cpu);
         if (cpu !== undefined) device.cpu = Math.max(0, Math.min(100, cpu));
         if (Array.isArray(payload.mem) && payload.mem.length === 2) {
@@ -1826,19 +1894,30 @@ function applyEventInPlace(
         const capabilities = asStringArray(payload.capabilities);
         if (capabilities !== undefined) device.capabilities = capabilities;
         const tools = asStringArray(payload.tools);
-        if (tools !== undefined) device.tools = tools;
+        if (tools !== undefined) {
+          device.tools = tools;
+          affectsAccounts = true;
+        }
         const cliProviders = asStringArray(payload.cliProviders) as
           | DeviceNode['cliProviders']
           | undefined;
-        if (cliProviders !== undefined) device.cliProviders = cliProviders;
+        if (cliProviders !== undefined) {
+          device.cliProviders = cliProviders;
+          affectsAccounts = true;
+        }
         const repos = asStringArray(payload.repos);
         if (repos !== undefined) device.repos = repos;
+      }
+      if (affectsAccounts) {
+        syncAccountsFromDevices(state, beforeAccounts, false);
       }
       break;
     }
 
     case 'device.removed': {
+      const beforeAccounts = detectOnlineAccounts(state.devices);
       state.devices = state.devices.filter((d) => d.id !== event.entityId);
+      syncAccountsFromDevices(state, beforeAccounts, false);
       break;
     }
 

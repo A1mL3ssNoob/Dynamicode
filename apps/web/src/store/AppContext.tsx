@@ -7,7 +7,7 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import { createEmptySeedState } from '@dynamic/protocol';
+import { createEmptySeedState, type CliStreamChunk } from '@dynamic/protocol';
 import {
   apiClient,
   fetchDesktopRuntimeConfig,
@@ -36,6 +36,7 @@ import type {
   RightPanelState,
   RouteState,
   SessionViewMode,
+  StreamingChunkState,
   ThemeMode,
   ToastAction,
   ToastState,
@@ -109,6 +110,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [desktopConfig, setDesktopConfig] = useState<DesktopRuntimeConfig | null>(() =>
     getDesktopRuntimeConfig(),
   );
+  const [streamingChunks, setStreamingChunks] = useState<Record<string, StreamingChunkState>>({});
 
   // Routing & in-app history stack (matches Prototype NAV stack + Alt+Left/Right + mouse side buttons)
   const [route, setRoute] = useState<RouteState>(() => parseHashRoute(window.location.hash || '#/chat'));
@@ -396,7 +398,84 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           offlineFallbackNotifiedRef.current = false;
         },
         onMessage: (env: WsEnvelope) => {
-          if (env.type === 'ws:event' || env.type === 'ws:session.chunk') {
+          if (env.type === 'ws:session.chunk') {
+            const sessionId =
+              'sessionId' in env && typeof env.sessionId === 'string' ? env.sessionId : null;
+            const chunk =
+              'chunk' in env && env.chunk && typeof env.chunk === 'object'
+                ? (env.chunk as CliStreamChunk)
+                : null;
+            if (!sessionId || !chunk) return;
+
+            setStreamingChunks((prev) => {
+              if (chunk.kind === 'done' || chunk.kind === 'error') {
+                if (!(sessionId in prev)) return prev;
+                const next = { ...prev };
+                delete next[sessionId];
+                return next;
+              }
+
+              const cur = prev[sessionId] ?? { thinking: '', text: '' };
+              if (chunk.kind === 'thinking') {
+                return {
+                  ...prev,
+                  [sessionId]: { ...cur, thinking: cur.thinking + chunk.text },
+                };
+              }
+              if (chunk.kind === 'text') {
+                return {
+                  ...prev,
+                  [sessionId]: {
+                    ...cur,
+                    text: chunk.delta === false ? chunk.text : cur.text + chunk.text,
+                  },
+                };
+              }
+              if (chunk.kind === 'tool_start') {
+                const label = `${chunk.verb} ${chunk.arg}`.trim();
+                return {
+                  ...prev,
+                  [sessionId]: { ...cur, activeTool: label },
+                };
+              }
+              if (chunk.kind === 'tool_end') {
+                return {
+                  ...prev,
+                  [sessionId]: { ...cur, activeTool: undefined },
+                };
+              }
+              return prev;
+            });
+            return;
+          }
+
+          if (env.type === 'ws:event') {
+            const eventObj =
+              'event' in env && env.event && typeof env.event === 'object'
+                ? (env.event as {
+                    type?: string;
+                    entityId?: string;
+                    payload?: Record<string, unknown>;
+                  })
+                : null;
+            if (
+              eventObj &&
+              (eventObj.type === 'transcript.entry.appended' ||
+                eventObj.type === 'session.updated')
+            ) {
+              const sid =
+                typeof eventObj.payload?.sessionId === 'string'
+                  ? eventObj.payload.sessionId
+                  : eventObj.entityId;
+              if (sid) {
+                setStreamingChunks((prev) => {
+                  if (!(sid in prev)) return prev;
+                  const next = { ...prev };
+                  delete next[sid];
+                  return next;
+                });
+              }
+            }
             if ('snapshot' in env && env.snapshot) {
               setSnapshot(env.snapshot as WorkspaceSnapshot);
             } else {
@@ -645,6 +724,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setBoardView,
       mobileListOpen,
       setMobileListOpen,
+      streamingChunks,
       desktopConfig,
       refreshDesktopConfig,
       updateDesktopMode,
@@ -694,6 +774,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       updateProtoCanvasState,
       boardView,
       mobileListOpen,
+      streamingChunks,
       desktopConfig,
       refreshDesktopConfig,
       updateDesktopMode,

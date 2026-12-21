@@ -504,6 +504,7 @@ describe('@dynamic/hub integration', () => {
         prompt: '检查分页查询性能',
         model: 'sonnet',
         device: 'win-desk',
+        awaitTurn: true,
       },
     });
     expect(sessCreate.data.ok).toBe(true);
@@ -780,7 +781,7 @@ describe('@dynamic/hub integration', () => {
       uptime: '1h',
       latency: '2ms',
       capabilities: ['Git', 'Node.js'],
-      tools: ['git', 'claude'],
+      tools: ['powershell', 'git', 'claude'],
       cliProviders: ['claude'],
       repos: [],
       tailscaleIp: '100.64.0.10',
@@ -911,6 +912,26 @@ describe('@dynamic/hub integration', () => {
     expect(firstDemand.snapshot.threads[0].device).toBe(localDevice.id);
     expect(firstDemand.snapshot.issues).toHaveLength(1);
 
+    // Wait for non-blocking background turn triggered by chat.send to transition thread & session to done
+    await new Promise<void>((resolve, reject) => {
+      const deadline = Date.now() + 3000;
+      const check = () => {
+        const snap = hub.kernel.getSnapshot();
+        const th = snap.threads[0];
+        const sess = snap.sessions.find((s) => s.id === th?.sessions[0]);
+        if (th?.status === 'done' && sess?.status === 'done') {
+          resolve();
+          return;
+        }
+        if (Date.now() > deadline) {
+          reject(new Error(`Background chat.send turn did not complete (thread=${th?.status}, sess=${sess?.status})`));
+          return;
+        }
+        setTimeout(check, 20);
+      };
+      check();
+    });
+
     // 2. Project, Channel, Bot CRUD
     const proj = await cmd<{ id: string; channelId: string }>('project.create', {
       name: '账单系统',
@@ -938,17 +959,24 @@ describe('@dynamic/hub integration', () => {
     expect((await cmd('bot.memory.remove', { id: ch.data!.id, memoryId: memId })).ok).toBe(true);
     expect((await cmd('channel.delete', { id: ch.data!.id })).ok).toBe(true);
 
-    // 3. Issue CRUD + run
+    // 3. Issue CRUD + structured comments (keeps desc clean) + run
     const iss = await cmd<{ id: string }>('issue.create', {
       title: '支持导出 PDF 账单',
+      desc: '原始任务描述内容',
       project: proj.data!.id,
       pri: 2,
     });
     expect(iss.ok).toBe(true);
     expect((await cmd('issue.update', { id: iss.data!.id, status: 'progress' })).ok).toBe(true);
-    expect((await cmd('issue.comment', { id: iss.data!.id, text: '先从月度账单开始' })).ok).toBe(true);
+    const cmtRes = await cmd('issue.comment', { id: iss.data!.id, text: '先从月度账单开始' });
+    expect(cmtRes.ok).toBe(true);
+    const commentedIssue = cmtRes.snapshot.issues.find((i) => i.id === iss.data!.id);
+    expect(commentedIssue?.desc).toBe('原始任务描述内容');
+    expect(commentedIssue?.comments).toHaveLength(1);
+    expect(commentedIssue?.comments?.[0]?.text).toBe('先从月度账单开始');
     const issRun = await cmd<{ threadId: string; sessionId: string }>('issue.run', {
       id: iss.data!.id,
+      awaitTurn: true,
     });
     expect(issRun.ok).toBe(true);
     expect(issRun.data?.threadId).toBeTruthy();
@@ -981,8 +1009,26 @@ describe('@dynamic/hub integration', () => {
     const dsDup = await cmd<{ id: string }>('design-system.duplicate', { id: ds.data!.id });
     expect((await cmd('design-system.delete', { id: dsDup.data!.id })).ok).toBe(true);
 
-    const pg = await cmd<{ id: string }>('proto.page.generate', { project: proj.data!.id });
+    const pg = await cmd<{ id: string }>('proto.page.generate', {
+      projectId: proj.data!.id,
+      title: '账单列表页',
+      feature: '账单管理',
+      prompt: '支持按月筛选和导出按钮',
+    });
     expect(pg.ok).toBe(true);
+    const pg2 = await cmd<{ id: string }>('proto.page.generate', {
+      projectId: proj.data!.id,
+      title: '发票设置页',
+      feature: '发票中心',
+      prompt: '填写抬头与税号',
+    });
+    expect(pg2.ok).toBe(true);
+    expect(
+      pg2.snapshot.protoPages.filter((p) => p.project === proj.data!.id).length,
+    ).toBe(2);
+    expect(
+      pg2.snapshot.projects.find((p) => p.id === proj.data!.id)?.features.map((f) => f.name),
+    ).toEqual(expect.arrayContaining(['账单管理', '发票中心']));
     expect(
       (await cmd('proto.page.revise', { id: pg.data!.id, instruction: '增加筛选栏' })).ok,
     ).toBe(true);
@@ -993,6 +1039,7 @@ describe('@dynamic/hub integration', () => {
       prompt: '检查数据库连接池配置',
       model: 'sonnet',
       project: proj.data!.id,
+      awaitTurn: true,
     });
     expect(s1.ok).toBe(true);
     expect(
@@ -1009,6 +1056,7 @@ describe('@dynamic/hub integration', () => {
     const missingCli = await cmd<{ ok: boolean; error?: string }>('session.send', {
       id: s1.data!.id,
       text: '用 codex 重构这段代码',
+      awaitTurn: true,
     });
     expect(missingCli.ok).toBe(true);
     expect(missingCli.toast).toContain('CLI codex 未安装或未登录');
@@ -1022,8 +1070,11 @@ describe('@dynamic/hub integration', () => {
     expect((await cmd('session.stop', { id: s1.data!.id })).ok).toBe(true);
     expect((await cmd('session.delete', { id: s1.data!.id })).ok).toBe(true);
 
-    // 8. Device rescan & exec against live connected local Worker
-    expect((await cmd('device.rescan', { id: 'local' })).ok).toBe(true);
+    // 8. Device rescan (preserves non-CLI shell tools like powershell) & exec against live connected local Worker
+    const rescanRes = await cmd('device.rescan', { id: 'local' });
+    expect(rescanRes.ok).toBe(true);
+    const rescannedDev = rescanRes.snapshot.devices.find((d) => d.id === localDevice.id);
+    expect(rescannedDev?.tools).toContain('powershell');
     const execRes = await cmd<{ stdout: string; deviceId: string }>('device.exec', {
       deviceId: 'local',
       command: 'git status',
@@ -1053,6 +1104,25 @@ describe('@dynamic/hub integration', () => {
     expect(finalSnap.data.headSeq).toBeGreaterThan(25);
     expect(finalSnap.data.snapshot.projects.some((p) => p.name === '账单系统')).toBe(true);
     expect(finalSnap.data.snapshot.settings.theme).toBe('dark');
+
+    // 10. Workspace reset & seed MUST preserve live connected Worker in snapshot.devices & truthful accounts
+    const resetEmpty = await postJson<{ ok: boolean; snapshot: WorkspaceSnapshot }>(
+      hub.url,
+      '/api/workspace/reset',
+      { mode: 'empty' },
+    );
+    expect(resetEmpty.status).toBe(200);
+    expect(resetEmpty.data.snapshot.devices.some((d) => d.id === localDevice.id && d.status === 'online')).toBe(true);
+    expect(resetEmpty.data.snapshot.settings.defaultDevice).toBe(localDevice.id);
+    expect(resetEmpty.data.snapshot.settings.accounts.claude).toBe(true);
+    expect(resetEmpty.data.snapshot.settings.accounts.chatgpt).toBe(false);
+
+    const seedProto = await postJson<{ ok: boolean; snapshot: WorkspaceSnapshot }>(
+      hub.url,
+      '/api/workspace/seed',
+    );
+    expect(seedProto.status).toBe(200);
+    expect(seedProto.data.snapshot.devices.some((d) => d.id === localDevice.id && d.status === 'online')).toBe(true);
 
     workerWs.close();
   });

@@ -37,6 +37,8 @@ const ChannelRow: React.FC<{
   }, [isRenaming, channel.name]);
 
   const bot = getBotConfig(channel.id, snapshot);
+  const displayName =
+    channel.kind === 'bot' ? snapshot.bots[channel.id]?.name || channel.name : channel.name;
 
   const commitRename = async (save: boolean) => {
     patchChatUiState({ renamingChannelId: null });
@@ -69,7 +71,7 @@ const ChannelRow: React.FC<{
         openMenu('chMenu', { x: e.clientX, y: e.clientY }, { id: channel.id });
       }}
     >
-      <Avatar kind={channel.kind} name={channel.name} color={bot.color} />
+      <Avatar kind={channel.kind} name={displayName} color={bot.color} />
       <div className="col grow" style={{ gap: 1 }}>
         <div className="row">
           {isRenaming ? (
@@ -100,7 +102,7 @@ const ChannelRow: React.FC<{
                 color: 'var(--text-0)',
               }}
             >
-              {channel.name}
+              {displayName}
               {channel.muted ? (
                 <span className="faint" style={{ marginLeft: 4, fontSize: 12 }}>
                   (静音)
@@ -139,12 +141,10 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({ activeChannelId, snaps
 
   const liveChannels = snapshot.channels.filter((c) => !c.archived);
   const mainChannel = liveChannels.find((c) => c.kind === 'bot');
-  const projectGroups = snapshot.projects
-    .map((p) => ({
-      project: p,
-      channels: liveChannels.filter((c) => c.project === p.id),
-    }))
-    .filter((g) => g.channels.length > 0);
+  const projectGroups = snapshot.projects.map((p) => ({
+    project: p,
+    channels: liveChannels.filter((c) => c.project === p.id),
+  }));
   const looseChannels = liveChannels.filter(
     (c) => c.kind !== 'bot' && !getChannelProject(c, snapshot),
   );

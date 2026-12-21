@@ -138,25 +138,59 @@ export interface TranscriptRound {
   isLiveRunning: boolean;
 }
 
-export function groupTranscriptIntoRounds(
+export type TranscriptBlock =
+  | { kind: 'handoff'; entry: TranscriptEntry }
+  | { kind: 'round'; round: TranscriptRound };
+
+/**
+ * Splits a transcript into chronological blocks where `handoff` dividers are ALWAYS standalone
+ * milestone entries at their exact chronological position (never folded into `.tr-proc` and never
+ * reordered above preceding assistant replies).
+ */
+export function groupTranscriptIntoBlocks(
   items: TranscriptItem[],
   session: Session | undefined,
-): TranscriptRound[] {
-  const raw: Array<{ input: TranscriptEntry | null; rest: TranscriptEntry[] }> = [];
+): TranscriptBlock[] {
+  const segments: Array<
+    | { kind: 'handoff'; entry: TranscriptEntry }
+    | { kind: 'raw'; input: TranscriptEntry | null; rest: TranscriptEntry[] }
+  > = [];
+
   items.forEach((item, index) => {
-    if (item.k === 'user' || raw.length === 0) {
-      raw.push({ input: item.k === 'user' ? { item, index } : null, rest: [] });
+    if (item.k === 'handoff') {
+      segments.push({ kind: 'handoff', entry: { item, index } });
+      return;
     }
-    if (item.k !== 'user') {
-      raw[raw.length - 1].rest.push({ item, index });
+    const prev = segments[segments.length - 1];
+    if (item.k === 'user' || !prev || prev.kind !== 'raw') {
+      segments.push({
+        kind: 'raw',
+        input: item.k === 'user' ? { item, index } : null,
+        rest: item.k === 'user' ? [] : [{ item, index }],
+      });
+      return;
     }
+    prev.rest.push({ item, index });
+  });
+
+  // Identify the last round segment so `isLiveRunning` marks only the active trailing turn.
+  let lastRawSegIdx = -1;
+  segments.forEach((seg, idx) => {
+    if (seg.kind === 'raw') lastRawSegIdx = idx;
   });
 
   let userCounter = 0;
-  return raw.map((r, ri) => {
-    const userOrdinal = r.input ? userCounter++ : null;
-    const briefEntry = r.rest.find((e) => e.item.k === 'brief') ?? null;
-    const body = r.rest.filter((e) => e.item.k !== 'brief');
+  let roundCounter = 0;
+  const blocks: TranscriptBlock[] = [];
+
+  segments.forEach((seg, segIdx) => {
+    if (seg.kind === 'handoff') {
+      blocks.push(seg);
+      return;
+    }
+    const userOrdinal = seg.input ? userCounter++ : null;
+    const briefEntry = seg.rest.find((e) => e.item.k === 'brief') ?? null;
+    const body = seg.rest.filter((e) => e.item.k !== 'brief');
 
     // Final assistant reply and any "ask" cards are NEVER folded.
     const lastAssistant = [...body].reverse().find((e) => e.item.k === 'assistant');
@@ -167,23 +201,37 @@ export function groupTranscriptIntoRounds(
     const outputs = body.filter(isOutput);
 
     const isLiveRunning =
-      ri === raw.length - 1 &&
+      segIdx === lastRawSegIdx &&
       session?.status !== 'done' &&
       workSteps.some(
         (e) =>
           (e.item.k === 'tool' && e.item.running) || (e.item.k === 'cmd' && e.item.running),
       );
 
-    return {
-      roundIndex: ri,
-      userEntry: r.input,
-      userOrdinal,
-      briefEntry,
-      workSteps,
-      outputs,
-      isLiveRunning,
-    };
+    blocks.push({
+      kind: 'round',
+      round: {
+        roundIndex: roundCounter++,
+        userEntry: seg.input,
+        userOrdinal,
+        briefEntry,
+        workSteps,
+        outputs,
+        isLiveRunning,
+      },
+    });
   });
+
+  return blocks;
+}
+
+export function groupTranscriptIntoRounds(
+  items: TranscriptItem[],
+  session: Session | undefined,
+): TranscriptRound[] {
+  return groupTranscriptIntoBlocks(items, session)
+    .filter((b): b is Extract<TranscriptBlock, { kind: 'round' }> => b.kind === 'round')
+    .map((b) => b.round);
 }
 
 export interface WorkSummaryInfo {

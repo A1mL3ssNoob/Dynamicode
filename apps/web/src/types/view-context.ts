@@ -140,6 +140,12 @@ export interface ToastState {
   fresh?: boolean;
 }
 
+export interface StreamingChunkState {
+  thinking: string;
+  text: string;
+  activeTool?: string;
+}
+
 export interface CommandResult<T = unknown> {
   ok: boolean;
   snapshot?: WorkspaceSnapshot;
@@ -235,6 +241,9 @@ export interface AppContextValue {
   // Mobile PWA drawer
   mobileListOpen: boolean;
   setMobileListOpen: (open: boolean) => void;
+
+  // Live incremental CLI stream state per session (updated from ws:session.chunk)
+  streamingChunks: Record<string, StreamingChunkState>;
 
   // Desktop runtime mode & daemon management (Tauri v2)
   desktopConfig: DesktopRuntimeConfig | null;

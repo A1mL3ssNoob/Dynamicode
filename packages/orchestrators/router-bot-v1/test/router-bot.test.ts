@@ -28,6 +28,7 @@ import {
   resolveChannelContext,
   rewriteRoutingRuleFromGuide,
   ScheduleRunner,
+  selectModelForTask,
   selectWorkerDevice,
 } from '../src/index.js';
 
@@ -822,5 +823,159 @@ describe('8. RouterBotV1Engine End-to-End Orchestration', () => {
         (e) => e.type === 'schedule.updated' && e.payload.on === false,
       ),
     ).toBe(true);
+  });
+
+  it('filters auto-routing candidates by online Worker installed CLIs and falls back cleanly', () => {
+    const claudeOnlySnap = createPrototypeSeedState();
+    // Simulate a Windows workstation where ONLY claude CLI is installed on online workers
+    claudeOnlySnap.devices = [
+      {
+        ...claudeOnlySnap.devices[1],
+        id: 'win-only-claude',
+        name: 'win-only-claude',
+        status: 'online',
+        cliProviders: ['claude'],
+      },
+      {
+        ...claudeOnlySnap.devices[0],
+        status: 'offline',
+        cliProviders: ['claude', 'codex'],
+      },
+    ];
+    claudeOnlySnap.settings.sandbox = { enabled: false };
+
+    // Normally `debug` picks `codex` and `vision` picks `astra` (codex CLI),
+    // but with only `claude` installed online, selectModelForTask MUST pick a Claude model!
+    const debugPick = selectModelForTask({ snapshot: claudeOnlySnap, ruleId: 'debug' });
+    expect(debugPick.cliProvider).toBe('claude');
+    expect(['opus', 'sonnet', 'haiku']).toContain(debugPick.modelId);
+    expect(debugPick.filteredByInstalledClis).toBe(true);
+    expect(debugPick.installedCliProviders).toEqual(['claude']);
+    expect(debugPick.rationale).toContain('已结合本机已安装的 claude CLI 按评测择优');
+
+    const visionPick = selectModelForTask({ snapshot: claudeOnlySnap, ruleId: 'vision' });
+    expect(visionPick.cliProvider).toBe('claude');
+    expect(['opus', 'sonnet', 'haiku']).toContain(visionPick.modelId);
+
+    // classifyIntent must also pick Claude on a Claude-only machine
+    const intent = classifyIntent('帮我排查一个崩溃报错的 bug', 'main', claudeOnlySnap);
+    expect(intent.kind).toBe('new_demand');
+    if (intent.kind === 'new_demand') {
+      expect(['opus', 'sonnet', 'haiku']).toContain(intent.modelId);
+      expect(intent.modelRationale).toContain('已结合本机已安装的 claude CLI');
+    }
+
+    // When sandbox.enabled === true, global ranking is used without filtering out uninstalled CLIs
+    const sandboxSnap = structuredClone(claudeOnlySnap);
+    sandboxSnap.settings.sandbox = { enabled: true };
+    const sandboxDebug = selectModelForTask({ snapshot: sandboxSnap, ruleId: 'debug' });
+    expect(sandboxDebug.filteredByInstalledClis).toBe(false);
+    expect(sandboxDebug.modelId).toBe('codex');
+
+    // When NO online device has any matching CLI installed, fall back cleanly to global ranking
+    const noCliSnap = structuredClone(claudeOnlySnap);
+    noCliSnap.devices[0].cliProviders = [];
+    const fallbackDebug = selectModelForTask({ snapshot: noCliSnap, ruleId: 'debug' });
+    expect(fallbackDebug.filteredByInstalledClis).toBe(false);
+    expect(fallbackDebug.modelId).toBe('codex');
+  });
+
+  it('emits terminal session.updated, thread.updated, and usage.logged after dispatchSessionTurn (success & fail)', async () => {
+    const engine = createRouterBotV1Engine();
+
+    // 1) Success turn with usage payload
+    const mockOk = createMockKernelContext(createPrototypeSeedState());
+    mockOk.setJobResult({
+      jobId: 'job-ok',
+      deviceId: 'win-desk',
+      ok: true,
+      durationMs: 2450,
+      data: {
+        chunks: [
+          { kind: 'tool_start', callId: 'c1', verb: 'Read', arg: 'src/order.ts' },
+          { kind: 'tool_end', callId: 'c1', ok: true },
+          { kind: 'text', text: '接口已实现并验证通过。' },
+          { kind: 'usage', input: 12000, cache: 9000, output: 800, ttft: 0.7, tps: 65 },
+        ],
+        text: '接口已实现并验证通过。',
+        usage: {
+          input: 12000,
+          cache: 9000,
+          output: 800,
+          ttft: 0.7,
+          tps: 65,
+          dur: 2.45,
+        },
+      },
+    });
+
+    await engine.onEvent(
+      {
+        id: 'evt-term-ok',
+        seq: 10,
+        ts: '2026-12-21T15:35:00.000Z',
+        type: 'chat.message.created',
+        actor: { kind: 'user', id: 'u1', name: '你' },
+        entityType: 'chat',
+        entityId: 'main',
+        payload: { channelId: 'main', k: 'user', text: '给移动商城加一个发票下载接口' },
+      },
+      mockOk.ctx,
+    );
+
+    const sessionDone = mockOk.emittedEvents.find((e) => e.type === 'session.updated');
+    expect(sessionDone).toBeDefined();
+    expect(sessionDone?.payload.status).toBe('done');
+    expect(sessionDone?.payload.state).toBe('已完成');
+    expect(sessionDone?.payload.tokens).toBe('12.8K');
+
+    const threadDone = mockOk.emittedEvents.find((e) => e.type === 'thread.updated');
+    expect(threadDone).toBeDefined();
+    expect(threadDone?.payload.status).toBe('done');
+    expect(threadDone?.payload.progress).toBe(1);
+    expect(threadDone?.payload.tokens).toBe('12.8K');
+    expect(threadDone?.payload.cache).toBe('75%');
+
+    const usageEvt = mockOk.emittedEvents.find((e) => e.type === 'usage.logged');
+    expect(usageEvt).toBeDefined();
+    expect(usageEvt?.payload.input).toBe(12000);
+    expect(usageEvt?.payload.cache).toBe(9000);
+    expect(usageEvt?.payload.output).toBe(800);
+    expect(usageEvt?.payload.ok).toBe(true);
+    expect(typeof usageEvt?.payload.cost).toBe('number');
+    expect((usageEvt?.payload.cost as number)).toBeGreaterThan(0);
+
+    // 2) Failed turn must NOT leave session/thread stuck in `run`
+    const mockFail = createMockKernelContext(createPrototypeSeedState());
+    mockFail.setJobResult({
+      jobId: 'job-fail',
+      deviceId: 'win-desk',
+      ok: false,
+      error: 'CLI claude 执行超时',
+      data: { chunks: [] },
+    });
+
+    await engine.onEvent(
+      {
+        id: 'evt-term-fail',
+        seq: 11,
+        ts: '2026-12-21T15:36:00.000Z',
+        type: 'chat.message.created',
+        actor: { kind: 'user', id: 'u1', name: '你' },
+        entityType: 'chat',
+        entityId: 'main',
+        payload: { channelId: 'main', k: 'user', text: '给移动商城加一个积分兑换接口' },
+      },
+      mockFail.ctx,
+    );
+
+    const sessionFail = mockFail.emittedEvents.find((e) => e.type === 'session.updated');
+    expect(sessionFail).toBeDefined();
+    expect(sessionFail?.payload.status).toBe('fail');
+    expect(sessionFail?.payload.state).toBe('执行失败');
+
+    const threadFail = mockFail.emittedEvents.find((e) => e.type === 'thread.updated');
+    expect(threadFail).toBeDefined();
+    expect(threadFail?.payload.status).toBe('fail');
   });
 });

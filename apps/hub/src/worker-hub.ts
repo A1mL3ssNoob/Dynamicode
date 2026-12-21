@@ -251,6 +251,84 @@ export class WorkerHub {
   }
 
   /**
+   * Re-commits `device.registered` and default-device bindings for every live connected Worker
+   * socket (used after `/api/workspace/reset` or `/api/workspace/seed` so connected Workers stay
+   * online in `snapshot.devices` and truthful `settings.accounts` stay synced).
+   */
+  async reannounceConnectedWorkers(): Promise<void> {
+    for (const entry of this.workers.values()) {
+      if (entry.socket.readyState !== 1) continue;
+      const liveDevice: DeviceNode = {
+        ...entry.device,
+        status: 'online',
+      };
+      entry.device = liveDevice;
+      await this.announceWorkerDevice(liveDevice);
+    }
+  }
+
+  private async announceWorkerDevice(device: DeviceNode): Promise<void> {
+    await this.kernel.commitEvent(
+      {
+        type: 'device.registered',
+        actor: {
+          kind: 'worker',
+          id: device.id,
+          name: device.name,
+        },
+        entityType: 'device',
+        entityId: device.id,
+        payload: { device },
+      },
+      { dispatch: false },
+    );
+
+    // Auto-bind default routing devices when starting from an empty workspace
+    const snap = this.kernel.getSnapshot();
+    const settingsPatch: Record<string, unknown> = {};
+    if (!snap.settings.defaultDevice || snap.settings.defaultDevice === 'local') {
+      settingsPatch.defaultDevice = device.id;
+    }
+    if (
+      !snap.settings.xcodeDevice &&
+      (device.os === 'macos' || device.tools.some((t) => /xcode|xcrun/i.test(t)))
+    ) {
+      settingsPatch.xcodeDevice = device.id;
+    }
+    if (
+      !snap.settings.androidDevice &&
+      device.tools.some((t) => /adb|android/i.test(t))
+    ) {
+      settingsPatch.androidDevice = device.id;
+    }
+    if (Object.keys(settingsPatch).length > 0) {
+      await this.kernel.commitEvent(
+        {
+          type: 'setting.updated',
+          actor: WORKER_ACTOR,
+          entityType: 'setting',
+          entityId: 'settings',
+          payload: { patch: settingsPatch },
+        },
+        { dispatch: false },
+      );
+    }
+    const mainSession = snap.sessions.find((s) => s.id === 'main');
+    if (mainSession && mainSession.device === 'local') {
+      await this.kernel.commitEvent(
+        {
+          type: 'session.updated',
+          actor: WORKER_ACTOR,
+          entityType: 'session',
+          entityId: 'main',
+          payload: { device: device.id },
+        },
+        { dispatch: false },
+      );
+    }
+  }
+
+  /**
    * Dispatch a `WorkerJob` to a connected remote Worker or fall back to local host execution.
    */
   async dispatchJob(
@@ -739,64 +817,7 @@ export class WorkerHub {
         });
         this.socketToDeviceId.set(socket, device.id);
 
-        await this.kernel.commitEvent(
-          {
-            type: 'device.registered',
-            actor: {
-              kind: 'worker',
-              id: device.id,
-              name: device.name,
-            },
-            entityType: 'device',
-            entityId: device.id,
-            payload: { device },
-          },
-          { dispatch: false },
-        );
-
-        // Auto-bind default routing devices when starting from an empty workspace
-        const snap = this.kernel.getSnapshot();
-        const settingsPatch: Record<string, unknown> = {};
-        if (!snap.settings.defaultDevice || snap.settings.defaultDevice === 'local') {
-          settingsPatch.defaultDevice = device.id;
-        }
-        if (
-          !snap.settings.xcodeDevice &&
-          (device.os === 'macos' || device.tools.some((t) => /xcode|xcrun/i.test(t)))
-        ) {
-          settingsPatch.xcodeDevice = device.id;
-        }
-        if (
-          !snap.settings.androidDevice &&
-          device.tools.some((t) => /adb|android/i.test(t))
-        ) {
-          settingsPatch.androidDevice = device.id;
-        }
-        if (Object.keys(settingsPatch).length > 0) {
-          await this.kernel.commitEvent(
-            {
-              type: 'setting.updated',
-              actor: WORKER_ACTOR,
-              entityType: 'setting',
-              entityId: 'settings',
-              payload: { patch: settingsPatch },
-            },
-            { dispatch: false },
-          );
-        }
-        const mainSession = snap.sessions.find((s) => s.id === 'main');
-        if (mainSession && mainSession.device === 'local') {
-          await this.kernel.commitEvent(
-            {
-              type: 'session.updated',
-              actor: WORKER_ACTOR,
-              entityType: 'session',
-              entityId: 'main',
-              payload: { device: device.id },
-            },
-            { dispatch: false },
-          );
-        }
+        await this.announceWorkerDevice(device);
         return;
       }
 

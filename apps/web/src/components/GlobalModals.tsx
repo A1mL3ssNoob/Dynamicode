@@ -195,10 +195,18 @@ export const GlobalModals: React.FC = () => {
       const id = String(modal.data?.id ?? '');
       const sess = snapshot?.sessions?.find((s) => s.id === id);
       const threadId = sess?.thread ?? id;
+      const handoffMap = snapshot?.handoffs ?? {};
+      const handoffList = Object.values(handoffMap);
       const storedPacket =
-        snapshot?.handoffs?.[id] ??
-        snapshot?.handoffs?.[threadId] ??
-        Object.values(snapshot?.handoffs ?? {})[0];
+        handoffMap[id] ??
+        handoffList.find(
+          (h) =>
+            h.id === id ||
+            (h as { sessionId?: string }).sessionId === id ||
+            h.taskId === id,
+        ) ??
+        (threadId ? handoffMap[threadId] : undefined) ??
+        (threadId ? handoffList.find((h) => h.taskId === threadId) : undefined);
       const packet = modal.data?.packet ?? storedPacket ?? {
         taskGoal: '结构化交接包',
         sessionId: id,
@@ -212,7 +220,7 @@ export const GlobalModals: React.FC = () => {
         <ModalShell
           open
           size="wide"
-          title={`交接包 · ${threadId || id}`}
+          title={`交接包 · ${storedPacket?.taskId || threadId || id}`}
           onClose={closeModal}
           footer={
             <>

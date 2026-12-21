@@ -3,6 +3,8 @@ import {
   CanonicalEventSchema,
   CliStreamChunkSchema,
   CliTurnRequestSchema,
+  IssueCommentSchema,
+  IssueSchema,
   ResolveAskRequestSchema,
   UpdateSettingsRequestSchema,
   WorkerRpcMessageSchema,
@@ -49,9 +51,16 @@ describe('@dynamic/protocol', () => {
     expect(parsed.hourlyTokensK).toHaveLength(24);
     expect(parsed.usageLogs).toHaveLength(48);
     expect(Object.keys(parsed.benchmarks)).toHaveLength(13);
+    let totalBenchmarkCells = 0;
     for (const bench of Object.values(parsed.benchmarks)) {
-      expect(Object.keys(bench.scores)).toHaveLength(10);
+      const count = Object.keys(bench.scores).length;
+      expect(count).toBeGreaterThanOrEqual(5);
+      expect(count).toBeLessThanOrEqual(10);
+      totalBenchmarkCells += count;
     }
+    // Unmeasured minor-model cells stay blank rather than being fabricated (13 * 10 = 130 max)
+    expect(totalBenchmarkCells).toBeLessThan(13 * 10);
+    expect(13 * 10 - totalBenchmarkCells).toBeGreaterThanOrEqual(15);
     expect(parsed.benchmarkDomains).toHaveLength(8);
     expect(parsed.benchmarkSources).toHaveLength(4);
     expect(Object.keys(parsed.routingRules)).toHaveLength(5);
@@ -90,6 +99,12 @@ describe('@dynamic/protocol', () => {
       text: '欢迎使用 Dynamicode。直接告诉我你想做什么，我会为你开线程并调度合适的模型与设备。',
     });
     expect(parsed.release.releases[0].notes).toContain('Dynamicode v1 初始版本');
+    expect(parsed.settings.accounts).toEqual({
+      claude: false,
+      chatgpt: false,
+      gemini: false,
+      github: false,
+    });
     expect(parsed.models).toHaveLength(10);
     expect(Object.keys(parsed.benchmarks)).toHaveLength(13);
     expect(Object.keys(parsed.routingRules)).toHaveLength(5);
@@ -160,6 +175,27 @@ describe('@dynamic/protocol', () => {
       note: 'LGTM',
     });
     expect(resolveAsk.decision).toBe('approve');
+
+    const comment = IssueCommentSchema.parse({
+      id: 'cmt-1',
+      author: '你',
+      time: '15:30',
+      text: '优先处理移动端缓存',
+    });
+    const issueWithComments = IssueSchema.parse({
+      id: 'DYN-200',
+      title: '测试评论字段',
+      project: 'default',
+      status: 'todo',
+      pri: 2,
+      who: null,
+      labels: ['feat'],
+      created: '刚刚',
+      updated: '刚刚',
+      from: '你',
+      comments: [comment],
+    });
+    expect(issueWithComments.comments).toHaveLength(1);
 
     expect(() =>
       CanonicalEventSchema.parse({

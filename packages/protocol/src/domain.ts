@@ -494,6 +494,14 @@ export const IssueSubtaskSchema = z.object({
 });
 export type IssueSubtask = z.infer<typeof IssueSubtaskSchema>;
 
+export const IssueCommentSchema = z.object({
+  id: z.string(),
+  author: z.string(),
+  time: z.string(),
+  text: z.string(),
+});
+export type IssueComment = z.infer<typeof IssueCommentSchema>;
+
 export const IssueSchema = z.object({
   id: z.string().min(1),
   title: z.string().min(1),
@@ -510,6 +518,7 @@ export const IssueSchema = z.object({
   proto: z.string().optional(),
   desc: z.string().optional(),
   subs: z.array(IssueSubtaskSchema).optional(),
+  comments: z.array(IssueCommentSchema).optional(),
 });
 export type Issue = z.infer<typeof IssueSchema>;
 

@@ -741,7 +741,62 @@ function renderChatTitleMenu(menu: PopoverMenuState, ctx: AppContextValue): Reac
         label="导出记录"
         onClick={() => {
           closeMenu();
-          showToast('已导出为 Markdown');
+          const botName = snapshot.bots[ch.id]?.name || ch.name;
+          const title = ch.kind === 'bot' ? botName : ch.name;
+          const msgs = snapshot.chatMessages[ch.id] ?? [];
+          const lines: string[] = [
+            `# ${title}`,
+            '',
+            `> 导出时间：${new Date().toLocaleString()}`,
+            '',
+          ];
+          for (const msg of msgs) {
+            switch (msg.k) {
+              case 'day':
+                lines.push(`## ${msg.text}`, '');
+                break;
+              case 'user':
+                lines.push(`**你** (${msg.time})`, '', msg.text, '');
+                break;
+              case 'bot':
+                lines.push(`**${botName}** (${msg.time})`, '', msg.text, '');
+                break;
+              case 'dispatch':
+                lines.push(`> [新线程 ${msg.task}] ${msg.quote}`, '');
+                break;
+              case 'task':
+                lines.push(
+                  `> [任务进度 ${msg.task}]`,
+                  ...msg.steps.map((s) => `> - [${s.status === 'done' ? 'x' : ' '}] ${s.text}`),
+                  '',
+                );
+                break;
+              case 'approval':
+                lines.push(`> [需要批准] ${msg.title} — ${msg.body}`, '');
+                break;
+              case 'fork':
+                lines.push(`> [转交线程 ${msg.task}] ${msg.text}`, '');
+                break;
+              case 'schedule': {
+                const sc = snapshot.schedules.find((s) => s.id === msg.scheduleId);
+                lines.push(`> [定时任务] ${sc ? sc.name : msg.scheduleId}`, '');
+                break;
+              }
+              default:
+                break;
+            }
+          }
+          const markdown = lines.join('\n');
+          const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = `chat-${ch.id}.md`;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          URL.revokeObjectURL(url);
+          showToast(`已导出 chat-${ch.id}.md`);
         }}
       />
       {ch.id !== 'main' && (

@@ -10,7 +10,6 @@ import {
 import { useApp } from '../../store/AppContext';
 import {
   DEFAULT_ISSUE_LABELS,
-  formatTimeNow,
   ISSUE_STATUSES,
   LabelChips,
   PRI_NAME,
@@ -58,13 +57,11 @@ export const IssueDetailView: React.FC<IssueDetailViewProps> = ({ issue, snapsho
   const [title, setTitle] = useState(issue.title);
   const [desc, setDesc] = useState(issue.desc ?? '');
   const [newSub, setNewSub] = useState('');
-  const [localComments, setLocalComments] = useState<ActivityEntry[]>([]);
   const descRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
     setTitle(issue.title);
     setDesc(issue.desc ?? '');
-    setLocalComments([]);
   }, [issue.id, issue.title, issue.desc]);
 
   useLayoutEffect(() => {
@@ -114,7 +111,11 @@ export const IssueDetailView: React.FC<IssueDetailViewProps> = ({ issue, snapsho
     ...(issue.status === 'review'
       ? [{ who: whoName(issue.who, models), what: '做完了，等你审查', when: issue.updated }]
       : []),
-    ...localComments,
+    ...(issue.comments ?? []).map((c) => ({
+      who: c.author || '我',
+      what: `评论：${c.text}`,
+      when: c.time,
+    })),
   ];
 
   const commentKey = `cmt-${issue.id}`;
@@ -154,7 +155,6 @@ export const IssueDetailView: React.FC<IssueDetailViewProps> = ({ issue, snapsho
     const text = commentDraft.trim();
     if (!text) return;
     setDraft(commentKey, '');
-    setLocalComments((prev) => [...prev, { who: '我', what: `评论：${text}`, when: formatTimeNow() }]);
     await dispatchAction('issue.comment', { id: issue.id, text });
   };
 
