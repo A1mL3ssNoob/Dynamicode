@@ -177,7 +177,16 @@ export class KernelHost {
 
   private bootstrapState(): WorkspaceSnapshot {
     this.ensureInitialSeedMeta();
-    const cached = this.eventStore.loadSnapshot();
+    let cached = null;
+    try {
+      cached = this.eventStore.loadSnapshot();
+    } catch (err) {
+      console.warn(
+        `[Dynamicode Kernel] Failed to parse cached snapshot; dropping corrupt cache and rebuilding from event log:`,
+        err instanceof Error ? err.message : String(err),
+      );
+      this.eventStore.deleteSnapshot();
+    }
 
     if (cached) {
       const trailing = this.eventStore.listSince(cached.seq);

@@ -249,7 +249,7 @@ export const InboxView: React.FC<InboxViewProps> = ({ snapshot }) => {
                   placeholder="提需求：说说你想要什么，AI 会整理成任务放进这里"
                   onChange={(e) => setDraft('ask', e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.shiftKey) {
+                    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                       e.preventDefault();
                       void handleSubmitAsk();
                     }
@@ -367,7 +367,9 @@ export const InboxView: React.FC<InboxViewProps> = ({ snapshot }) => {
                         }
                       }}
                       onKeyDown={(e) => {
-                        if (e.key === 'Enter') e.currentTarget.blur();
+                        if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                          e.currentTarget.blur();
+                        }
                       }}
                     />
                     <div className="tri-props">

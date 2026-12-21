@@ -14,13 +14,18 @@ import { ClaudeCliDriver } from './claude-cli.js';
 import { CodexCliDriver } from './codex-cli.js';
 import { SandboxCliDriver } from './sandbox-driver.js';
 
+export interface ManageableCliProviderAdapter extends CliProviderAdapter {
+  updatePrices?: (prices: Record<string, ModelPrice>) => void;
+  dispose?: () => void;
+}
+
 export interface ModelGatewayRegistryOptions {
   /** Explicit opt-in Sandbox/Demo mode. Defaults to false (NEVER silently fakes real CLIs). */
   sandboxMode?: boolean;
   /** Optional model pricing table for cost estimation */
   prices?: Record<string, ModelPrice>;
   /** Optional custom driver overrides */
-  drivers?: Partial<Record<CliProviderKind, CliProviderAdapter>>;
+  drivers?: Partial<Record<CliProviderKind, ManageableCliProviderAdapter>>;
   /** Optional custom sandbox driver instance */
   sandboxDriver?: SandboxCliDriver;
 }
@@ -89,9 +94,9 @@ export function resolveProviderForModel(
  *   actionable error (`CLI <name> 未安装或未登录`) and NEVER silently fall back to SandboxCliDriver.
  */
 export class ModelGatewayRegistry {
-  private readonly drivers: Map<CliProviderKind, CliProviderAdapter>;
+  private readonly drivers: Map<CliProviderKind, ManageableCliProviderAdapter>;
   private readonly sandboxDriver: SandboxCliDriver;
-  private readonly activeControllers = new Map<string, AbortController>();
+  private readonly activeControllers = new Map<string, Set<AbortController>>();
   private sandboxMode: boolean;
 
   constructor(options: ModelGatewayRegistryOptions = {}) {
@@ -99,7 +104,7 @@ export class ModelGatewayRegistry {
     this.sandboxDriver =
       options.sandboxDriver ?? new SandboxCliDriver({ prices: options.prices });
 
-    this.drivers = new Map<CliProviderKind, CliProviderAdapter>([
+    this.drivers = new Map<CliProviderKind, ManageableCliProviderAdapter>([
       ['claude', options.drivers?.claude ?? new ClaudeCliDriver({ prices: options.prices })],
       ['codex', options.drivers?.codex ?? new CodexCliDriver({ prices: options.prices })],
       [
@@ -118,15 +123,45 @@ export class ModelGatewayRegistry {
     this.sandboxMode = enabled;
   }
 
-  registerDriver(driver: CliProviderAdapter): void {
+  registerDriver(driver: ManageableCliProviderAdapter): void {
     this.drivers.set(driver.provider, driver);
   }
 
-  getDriver(provider: CliProviderKind): CliProviderAdapter | undefined {
+  getDriver(provider: CliProviderKind): ManageableCliProviderAdapter | undefined {
     return this.drivers.get(provider);
   }
 
-  resolveDriver(request: Pick<CliTurnRequest, 'provider' | 'model'>, models?: ModelDefinition[]): {
+  /**
+   * Push refreshed OpenRouter / catalog pricing tables to all managed drivers.
+   */
+  updatePrices(prices: Record<string, ModelPrice>): void {
+    this.sandboxDriver.updatePrices(prices);
+    for (const driver of this.drivers.values()) {
+      driver.updatePrices?.(prices);
+    }
+  }
+
+  /**
+   * Tear down all warm pooled CLI processes and abort any lingering active turns
+   * (call on Hub/Worker shutdown or in test cleanup).
+   */
+  dispose(): void {
+    for (const controllers of this.activeControllers.values()) {
+      for (const controller of controllers) {
+        controller.abort();
+      }
+    }
+    this.activeControllers.clear();
+    this.sandboxDriver.dispose();
+    for (const driver of this.drivers.values()) {
+      driver.dispose?.();
+    }
+  }
+
+  resolveDriver(
+    request: Pick<CliTurnRequest, 'provider' | 'model'>,
+    models?: ModelDefinition[],
+  ): {
     provider: CliProviderKind;
     driver: CliProviderAdapter;
   } {
@@ -165,9 +200,11 @@ export class ModelGatewayRegistry {
   }
 
   abortSession(sessionId: string): boolean {
-    const controller = this.activeControllers.get(sessionId);
-    if (!controller) return false;
-    controller.abort();
+    const controllers = this.activeControllers.get(sessionId);
+    if (!controllers || controllers.size === 0) return false;
+    for (const controller of Array.from(controllers)) {
+      controller.abort();
+    }
     this.activeControllers.delete(sessionId);
     return true;
   }
@@ -179,9 +216,14 @@ export class ModelGatewayRegistry {
   ): Promise<CliTurnResult> {
     const provider = request.provider ?? resolveProviderForModel(request.model);
 
-    // Combine external AbortSignal with internal session abort controller
+    // Track per-turn controller in a Set so concurrent turns on the same sessionId never overwrite/leak
     const internalController = new AbortController();
-    this.activeControllers.set(request.sessionId, internalController);
+    let set = this.activeControllers.get(request.sessionId);
+    if (!set) {
+      set = new Set<AbortController>();
+      this.activeControllers.set(request.sessionId, set);
+    }
+    set.add(internalController);
 
     const onExternalAbort = (): void => {
       internalController.abort();
@@ -195,7 +237,6 @@ export class ModelGatewayRegistry {
     }
 
     try {
-      // Explicit opt-in Sandbox / Demo mode
       if (this.sandboxMode) {
         return await this.sandboxDriver.runTurn(
           { ...request, provider },
@@ -204,7 +245,6 @@ export class ModelGatewayRegistry {
         );
       }
 
-      // Real native CLI / ACP path — NEVER silently fake when unavailable
       const driver = this.drivers.get(provider);
       const cliLabel = PROVIDER_DISPLAY_CLI[provider];
       if (!driver) {
@@ -213,6 +253,7 @@ export class ModelGatewayRegistry {
         return { ok: false, text: '', error };
       }
 
+      // Uses `detectCli`'s 5-minute TTL cache inside driver.probe() — no redundant subprocess spawns!
       const caps = await driver.probe();
       if (!caps.installed) {
         const error = `CLI ${cliLabel} 未安装或未登录`;
@@ -225,8 +266,12 @@ export class ModelGatewayRegistry {
       if (signal) {
         signal.removeEventListener('abort', onExternalAbort);
       }
-      if (this.activeControllers.get(request.sessionId) === internalController) {
-        this.activeControllers.delete(request.sessionId);
+      const existing = this.activeControllers.get(request.sessionId);
+      if (existing) {
+        existing.delete(internalController);
+        if (existing.size === 0) {
+          this.activeControllers.delete(request.sessionId);
+        }
       }
     }
   }

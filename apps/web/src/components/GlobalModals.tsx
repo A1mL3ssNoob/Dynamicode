@@ -13,8 +13,6 @@ export const GlobalModals: React.FC = () => {
   const { modal, closeModal, snapshot, dispatchAction, showToast } = ctx;
 
   const [rejectText, setRejectText] = useState('');
-  const [termLines, setTermLines] = useState<Array<{ cmd?: string; out?: string }>>([]);
-  const [termInput, setTermInput] = useState('');
   const [ciRunNum, setCiRunNum] = useState<number | null>(null);
 
   // Desktop / Hub mode modal state
@@ -376,53 +374,25 @@ export const GlobalModals: React.FC = () => {
     }
 
     case 'terminal': {
-      const deviceId = String(modal.data?.id ?? 'worker');
+      const workerTermRenderer = getRegisteredModal('workerTerminal');
+      if (workerTermRenderer) {
+        return <>{workerTermRenderer({ type: 'workerTerminal', data: modal.data }, ctx)}</>;
+      }
+      const deviceId = typeof modal.data?.id === 'string' ? modal.data.id : '';
       return (
         <ModalShell
           open
-          size="wide"
-          title={`终端 · ${deviceId}`}
-          onClose={() => {
-            setTermLines([]);
-            setTermInput('');
-            closeModal();
-          }}
+          title={deviceId ? `终端 · ${deviceId}` : '设备终端'}
+          onClose={closeModal}
+          footer={
+            <button type="button" className="btn primary" onClick={closeModal}>
+              好的
+            </button>
+          }
         >
-          <div className="term">
-            <span className="p">{deviceId}</span> ~ % git worktree list{'\n'}
-            /Users/dev/app            a41c9e2 [main]{'\n'}
-            /Users/dev/wt/t-139       8c2d1f0 [agent/t-139-login]{'\n'}
-            {termLines.map((line, idx) => (
-              <React.Fragment key={idx}>
-                <span className="p">{deviceId}</span> ~ % {line.cmd}
-                {'\n'}
-                {line.out ? `${line.out}\n` : ''}
-              </React.Fragment>
-            ))}
-            <span className="p">{deviceId}</span> ~ %{' '}
-            <input
-              autoFocus
-              spellCheck={false}
-              value={termInput}
-              onChange={(e) => setTermInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  const cmd = termInput.trim();
-                  const canned: Record<string, string> = {
-                    ls: 'app  wt  .claude',
-                    pwd: '/Users/dev',
-                    whoami: 'dev',
-                    'git status': 'On branch main\nnothing to commit, working tree clean',
-                  };
-                  const out = cmd
-                    ? (canned[cmd] ?? `已发送至 ${deviceId} Worker：${cmd}`)
-                    : '';
-                  setTermLines((prev) => [...prev, { cmd: termInput, out }]);
-                  setTermInput('');
-                }
-              }}
-            />
-          </div>
+          <p style={{ margin: 0, color: 'var(--text-200)' }}>
+            请先在「设置 → 设备」中选择一台在线设备再打开终端。
+          </p>
         </ModalShell>
       );
     }
@@ -715,7 +685,7 @@ export const GlobalModals: React.FC = () => {
                       onChange={(e) => setRemoteHubUrl(e.target.value)}
                       placeholder="http://mac-mini.ts.net:5173 或 http://192.168.1.10:5173"
                       onKeyDown={(e) => {
-                        if (e.key === 'Enter') void handleSaveMode();
+                        if (e.key === 'Enter' && !e.nativeEvent.isComposing) void handleSaveMode();
                       }}
                     />
                   </div>

@@ -1,22 +1,28 @@
-import type {
-  CliProviderAdapter,
-  CliProviderCapabilities,
-  CliStreamChunk,
-  CliTurnRequest,
-  CliTurnResult,
-  ModelPrice,
-  PlanStep,
-} from '@dynamic/protocol';
-import { detectCli } from '../cli-detector.js';
 import {
+  DYNAMICODE_VERSION,
+  type CliProviderAdapter,
+  type CliProviderCapabilities,
+  type CliStreamChunk,
+  type CliTurnRequest,
+  type CliTurnResult,
+  type ModelPrice,
+  type PlanStep,
+  type SandboxMode,
+} from '@dynamic/protocol';
+import { detectCli, invalidateCliCache } from '../cli-detector.js';
+import {
+  AbortBeforeSpawnError,
   buildUsageSummary,
   composePromptWithContext,
   createLineSplitter,
+  createThinkingDeltaFilter,
   mapModelAliasToCliModel,
   spawnCliProcess,
-  summarizeToolArgs,
   terminateChildProcess,
+  type SpawnedCliHandle,
 } from './process-utils.js';
+import { WarmSessionPool, type PoolableRuntime } from './session-pool.js';
+import { normalizeToolActivity } from './tool-normalizer.js';
 
 export interface CodexCliDriverOptions {
   binaryName?: string;
@@ -26,6 +32,10 @@ export interface CodexCliDriverOptions {
   execArgsPrefix?: string[];
   /** Disable app-server and go straight to `codex exec --json` if explicitly desired */
   disableAppServer?: boolean;
+  /** Enable shared multi-thread `codex app-server` pool (defaults to true for real `codex` CLI) */
+  enablePool?: boolean;
+  /** Idle eviction TTL in ms for warm `codex app-server` processes (default: 10 minutes) */
+  idleTtlMs?: number;
   prices?: Record<string, ModelPrice>;
 }
 
@@ -51,12 +61,46 @@ interface JsonRpcMessage {
   error?: { code?: number; message?: string; data?: unknown };
 }
 
+const CODEX_POOL_IDLE_TTL_MS = 10 * 60_000;
+const CODEX_INIT_TIMEOUT_MS = 30_000;
+const CODEX_SPEED_ENV: Record<string, string> = {
+  CODEX_INTERNAL_ORIGINATOR_OVERRIDE: 'dynamicode',
+};
+
+function isEnoentError(err: unknown): boolean {
+  return Boolean(
+    err && typeof err === 'object' && 'code' in err && (err as { code?: unknown }).code === 'ENOENT',
+  );
+}
+
 /**
  * Map Dynamicode ReasoningEffort to official Codex effort level (`max` -> `xhigh`).
  */
 export function mapCodexEffort(effort?: CliTurnRequest['effort']): string | undefined {
   if (!effort || effort === 'none') return undefined;
   return effort === 'max' ? 'xhigh' : effort;
+}
+
+/**
+ * Build distinct Codex app-server approval response payload per server-to-client method name.
+ */
+export function buildCodexApprovalResponse(
+  method: string,
+  params: Record<string, unknown>,
+  sandbox: SandboxMode,
+): Record<string, unknown> {
+  const allow = sandbox !== 'read-only';
+  if (method === 'execCommandApproval' || method === 'applyPatchApproval') {
+    return { reviewDecision: allow ? 'approved' : 'denied' };
+  }
+  if (method === 'item/permissions/requestApproval') {
+    return {
+      permissions: allow ? (params.permissions ?? {}) : {},
+      scope: 'turn',
+    };
+  }
+  // `item/commandExecution/requestApproval` & `item/fileChange/requestApproval`
+  return { decision: allow ? 'accept' : 'decline' };
 }
 
 /**
@@ -97,12 +141,20 @@ export function parseCodexStreamEvent(raw: unknown): ParsedCodexEvent {
     }
 
     if (itemType === 'command_execution') {
-      const command = typeof item.command === 'string' ? item.command : '';
+      const normalized = normalizeToolActivity({
+        rawName: 'command_execution',
+        input: { command: item.command },
+      });
       const out = typeof item.aggregated_output === 'string' ? item.aggregated_output : undefined;
       const exitCode = typeof item.exit_code === 'number' ? item.exit_code : undefined;
 
       if (type === 'item.started') {
-        result.chunks.push({ kind: 'tool_start', callId, verb: 'Run', arg: command });
+        result.chunks.push({
+          kind: 'tool_start',
+          callId,
+          verb: normalized.verb,
+          arg: normalized.arg,
+        });
       } else if (type === 'item.updated' && out) {
         result.chunks.push({ kind: 'tool_output', callId, out: out.slice(0, 4000) });
       } else if (type === 'item.completed') {
@@ -143,12 +195,16 @@ export function parseCodexStreamEvent(raw: unknown): ParsedCodexEvent {
           : typeof item.name === 'string'
             ? item.name
             : 'MCP';
+      const normalized = normalizeToolActivity({
+        rawName: 'mcp_tool_call',
+        input: { ToolName: toolName, Arguments: item.arguments },
+      });
       if (type === 'item.started') {
         result.chunks.push({
           kind: 'tool_start',
           callId,
-          verb: toolName,
-          arg: summarizeToolArgs(item.arguments),
+          verb: normalized.verb,
+          arg: normalized.arg,
         });
       } else if (type === 'item.completed') {
         result.chunks.push({
@@ -164,7 +220,7 @@ export function parseCodexStreamEvent(raw: unknown): ParsedCodexEvent {
     if (itemType === 'todo_list' && Array.isArray(item.items)) {
       const planItems: PlanStep[] = item.items
         .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
-        .map((x) => ({
+        .map((x): PlanStep => ({
           text: String(x.text ?? ''),
           status: x.completed === true ? 'done' : x.in_progress === true ? 'run' : 'todo',
         }));
@@ -204,10 +260,12 @@ export function parseCodexStreamEvent(raw: unknown): ParsedCodexEvent {
 
 /**
  * Pure parser for official `codex app-server` JSON-RPC 2.0 notifications.
+ * Preserves whitespace/newlines in thinking deltas when `thinkingFilter` is provided!
  */
 export function parseCodexAppServerNotification(
   method: string,
   params: Record<string, unknown> = {},
+  thinkingFilter?: ReturnType<typeof createThinkingDeltaFilter>,
 ): ParsedCodexEvent {
   const result: ParsedCodexEvent = { chunks: [] };
 
@@ -235,8 +293,13 @@ export function parseCodexAppServerNotification(
         : typeof params.text === 'string'
           ? params.text
           : '';
-    if (delta.trim().length > 0) {
-      result.chunks.push({ kind: 'thinking', text: delta });
+    const accepted = thinkingFilter
+      ? thinkingFilter.accept(delta)
+      : delta.trim().length > 0
+        ? delta
+        : undefined;
+    if (accepted !== undefined) {
+      result.chunks.push({ kind: 'thinking', text: accepted });
     }
     return result;
   }
@@ -289,7 +352,10 @@ export function parseCodexAppServerNotification(
     }
 
     if (rawType === 'commandExecution' || rawType === 'command_execution') {
-      const command = typeof item.command === 'string' ? item.command : '';
+      const normalized = normalizeToolActivity({
+        rawName: 'command_execution',
+        input: { command: item.command },
+      });
       const out =
         typeof item.aggregatedOutput === 'string'
           ? item.aggregatedOutput
@@ -303,7 +369,12 @@ export function parseCodexAppServerNotification(
             ? item.exit_code
             : undefined;
       if (isStart) {
-        result.chunks.push({ kind: 'tool_start', callId, verb: 'Run', arg: command });
+        result.chunks.push({
+          kind: 'tool_start',
+          callId,
+          verb: normalized.verb,
+          arg: normalized.arg,
+        });
       } else {
         result.chunks.push({
           kind: 'tool_end',
@@ -336,18 +407,22 @@ export function parseCodexAppServerNotification(
     }
 
     if (rawType === 'mcpToolCall' || rawType === 'mcp_tool_call') {
-      const verb =
+      const toolName =
         typeof item.tool === 'string'
           ? item.tool
           : typeof item.name === 'string'
             ? item.name
             : 'MCP';
+      const normalized = normalizeToolActivity({
+        rawName: 'mcp_tool_call',
+        input: { ToolName: toolName, Arguments: item.arguments },
+      });
       if (isStart) {
         result.chunks.push({
           kind: 'tool_start',
           callId,
-          verb,
-          arg: summarizeToolArgs(item.arguments),
+          verb: normalized.verb,
+          arg: normalized.arg,
         });
       } else {
         result.chunks.push({
@@ -417,9 +492,17 @@ export function parseCodexAppServerNotification(
 
     if (method === 'turn/completed') {
       result.turnCompleted = true;
-      const status = typeof turnObj?.status === 'string' ? turnObj.status : typeof params.status === 'string' ? params.status : '';
+      const status =
+        typeof turnObj?.status === 'string'
+          ? turnObj.status
+          : typeof params.status === 'string'
+            ? params.status
+            : '';
       if (status === 'failed' || turnObj?.error || params.error) {
-        const errObj = (turnObj?.error ?? params.error) as Record<string, unknown> | string | undefined;
+        const errObj = (turnObj?.error ?? params.error) as
+          | Record<string, unknown>
+          | string
+          | undefined;
         const msg =
           typeof errObj === 'string'
             ? errObj
@@ -450,17 +533,38 @@ export function parseCodexAppServerNotification(
   return result;
 }
 
+export function buildCodexThreadParams(
+  req: CliTurnRequest,
+  threadId?: string,
+): Record<string, unknown> {
+  const mappedModel = mapModelAliasToCliModel('codex', req.model);
+  const reasoningEffort = mapCodexEffort(req.effort);
+  const approvalPolicy = req.sandbox === 'danger-full-access' ? 'never' : 'on-request';
+
+  const params: Record<string, unknown> = {
+    cwd: req.cwd,
+    approvalPolicy,
+  };
+  if (threadId) params.threadId = threadId;
+  if (mappedModel) params.model = mappedModel;
+  if (reasoningEffort) params.reasoningEffort = reasoningEffort;
+  if (req.sandbox !== 'none') params.sandbox = req.sandbox;
+  if (req.systemPrompt?.trim()) params.developerInstructions = req.systemPrompt.trim();
+  return params;
+}
+
 export function buildCodexAppServerTurnParams(
   req: CliTurnRequest,
   threadId: string,
 ): Record<string, unknown> {
-  const fullPrompt = composePromptWithContext(req, { includeSystemPrompt: true });
+  // System prompt is passed via `developerInstructions` on thread/start & thread/resume
+  const promptText = composePromptWithContext(req, { includeSystemPrompt: false });
   const mappedModel = mapModelAliasToCliModel('codex', req.model);
   const effort = mapCodexEffort(req.effort);
 
   const params: Record<string, unknown> = {
     threadId,
-    input: [{ type: 'text', text: fullPrompt }],
+    input: [{ type: 'text', text: promptText }],
   };
   if (mappedModel) {
     params.model = mappedModel;
@@ -499,9 +603,272 @@ export function buildCodexCliArgs(
   return { args };
 }
 
+interface CodexTurnSubscription {
+  sandbox: SandboxMode;
+  onNotification: (method: string, params: Record<string, unknown>) => void;
+  onFatalExit: (err: Error) => void;
+}
+
+/**
+ * Shared warm `codex app-server` JSON-RPC 2.0 runtime multiplexing multiple threads
+ * per `(binaryPath, cwd)` (10-minute idle eviction).
+ */
+class WarmCodexAppServerRuntime implements PoolableRuntime {
+  private readonly spawned: SpawnedCliHandle;
+  private readonly pending = new Map<
+    number,
+    { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void }
+  >();
+  private readonly threadListeners = new Map<string, CodexTurnSubscription>();
+  private fallbackListener?: CodexTurnSubscription;
+  private readonly stderrChunks: string[] = [];
+  private nextId = 1;
+  private alive = true;
+  private disposed = false;
+  initialized = false;
+
+  constructor(
+    binaryPath: string,
+    args: string[],
+    cwd: string,
+    env?: Record<string, string>,
+  ) {
+    this.spawned = spawnCliProcess(binaryPath, args, {
+      cwd,
+      env: { ...CODEX_SPEED_ENV, ...(env ?? {}) },
+    });
+
+    const splitter = createLineSplitter((line) => this.handleLine(line));
+    this.spawned.child.stdout?.on('data', (buf: Buffer) => splitter.push(buf));
+    this.spawned.child.stderr?.on('data', (buf: Buffer) => {
+      this.stderrChunks.push(buf.toString('utf8'));
+    });
+
+    this.spawned.child.on('error', (err) => {
+      this.alive = false;
+      if (isEnoentError(err)) {
+        invalidateCliCache('codex');
+      }
+      this.failAll(err);
+    });
+
+    this.spawned.child.on('close', (code) => {
+      splitter.flush();
+      this.alive = false;
+      const detail = this.stderrChunks.join('').trim();
+      this.failAll(new Error(detail || `codex app-server exited with code ${code ?? 1}`));
+    });
+  }
+
+  isAlive(): boolean {
+    return this.alive && !this.disposed && this.spawned.child.exitCode === null;
+  }
+
+  writeMsg(payload: Record<string, unknown>): void {
+    if (this.spawned.child.stdin && !this.spawned.child.stdin.destroyed) {
+      this.spawned.child.stdin.write(`${JSON.stringify(payload)}\n`, 'utf8');
+    }
+  }
+
+  sendRequest(
+    method: string,
+    params?: Record<string, unknown>,
+    timeoutMs?: number,
+  ): Promise<Record<string, unknown>> {
+    if (!this.isAlive()) {
+      return Promise.reject(new Error('codex app-server 进程已退出'));
+    }
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      let timer: NodeJS.Timeout | undefined;
+      const cleanup = () => {
+        if (timer) clearTimeout(timer);
+      };
+      if (timeoutMs && timeoutMs > 0) {
+        timer = setTimeout(() => {
+          this.pending.delete(id);
+          reject(new Error(`codex app-server ${method} 超时 (${timeoutMs}ms)`));
+        }, timeoutMs);
+        timer.unref();
+      }
+      this.pending.set(id, {
+        resolve: (v) => {
+          cleanup();
+          resolve(v);
+        },
+        reject: (e) => {
+          cleanup();
+          reject(e);
+        },
+      });
+      this.writeMsg({ jsonrpc: '2.0', id, method, params });
+    });
+  }
+
+  async ensureInitialized(): Promise<void> {
+    if (this.initialized) return;
+    await this.sendRequest(
+      'initialize',
+      {
+        clientInfo: { name: 'dynamicode', version: DYNAMICODE_VERSION },
+        capabilities: {
+          experimentalApi: true,
+          optOutNotificationMethods: ['turn/diff/updated'],
+        },
+      },
+      CODEX_INIT_TIMEOUT_MS,
+    );
+    this.writeMsg({ jsonrpc: '2.0', method: 'initialized', params: {} });
+    this.initialized = true;
+  }
+
+  registerThreadListener(threadId: string, sub: CodexTurnSubscription): () => void {
+    this.threadListeners.set(threadId, sub);
+    this.fallbackListener = sub;
+    return () => {
+      if (this.threadListeners.get(threadId) === sub) {
+        this.threadListeners.delete(threadId);
+      }
+      if (this.fallbackListener === sub) {
+        this.fallbackListener = Array.from(this.threadListeners.values()).slice(-1)[0];
+      }
+    };
+  }
+
+  sendInterrupt(threadId: string, turnId?: string): void {
+    this.writeMsg({
+      jsonrpc: '2.0',
+      id: this.nextId++,
+      method: 'turn/interrupt',
+      params: turnId ? { threadId, turnId } : { threadId },
+    });
+  }
+
+  attachTurnTimeout(timeoutMs: number | undefined, onTimeout: () => void): () => void {
+    if (!timeoutMs || timeoutMs <= 0) return () => {};
+    const useIdleMode = timeoutMs >= 30_000;
+    let idleHandle: NodeJS.Timeout | undefined;
+    let wallHandle: NodeJS.Timeout | undefined;
+
+    if (useIdleMode) {
+      const maxWallMs = Math.max(timeoutMs * 4, 900_000);
+      const resetIdle = (): void => {
+        if (idleHandle) clearTimeout(idleHandle);
+        idleHandle = setTimeout(onTimeout, timeoutMs);
+        idleHandle.unref();
+      };
+      resetIdle();
+      this.spawned.child.stdout?.on('data', resetIdle);
+      this.spawned.child.stderr?.on('data', resetIdle);
+      wallHandle = setTimeout(onTimeout, maxWallMs);
+      wallHandle.unref();
+      return () => {
+        if (idleHandle) clearTimeout(idleHandle);
+        if (wallHandle) clearTimeout(wallHandle);
+        this.spawned.child.stdout?.off('data', resetIdle);
+        this.spawned.child.stderr?.off('data', resetIdle);
+      };
+    }
+
+    wallHandle = setTimeout(onTimeout, timeoutMs);
+    wallHandle.unref();
+    return () => {
+      if (wallHandle) clearTimeout(wallHandle);
+    };
+  }
+
+  private resolveThreadListener(params: Record<string, unknown>): CodexTurnSubscription | undefined {
+    const tid =
+      (typeof params.threadId === 'string' && params.threadId) ||
+      (typeof params.thread_id === 'string' && params.thread_id) ||
+      (params.turn && typeof params.turn === 'object' && typeof (params.turn as Record<string, unknown>).threadId === 'string'
+        ? String((params.turn as Record<string, unknown>).threadId)
+        : undefined);
+    if (tid && this.threadListeners.has(tid)) {
+      return this.threadListeners.get(tid);
+    }
+    return this.fallbackListener;
+  }
+
+  private failAll(err: Error): void {
+    for (const [, waiter] of this.pending) waiter.reject(err);
+    this.pending.clear();
+    for (const sub of new Set(this.threadListeners.values())) {
+      sub.onFatalExit(err);
+    }
+    this.threadListeners.clear();
+    this.fallbackListener = undefined;
+  }
+
+  private handleLine(line: string): void {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let msg: JsonRpcMessage;
+    try {
+      msg = JSON.parse(trimmed) as JsonRpcMessage;
+    } catch {
+      return;
+    }
+
+    if (typeof msg.id === 'number' && !msg.method && this.pending.has(msg.id)) {
+      const waiter = this.pending.get(msg.id)!;
+      this.pending.delete(msg.id);
+      if (msg.error) {
+        waiter.reject(new Error(msg.error.message ?? `Codex RPC error ${msg.error.code ?? ''}`));
+      } else {
+        waiter.resolve(msg.result ?? {});
+      }
+      return;
+    }
+
+    // Bidirectional server-to-client approval requests (NEVER block!)
+    if (msg.id !== undefined && msg.id !== null && typeof msg.method === 'string') {
+      const params = msg.params ?? {};
+      const listener = this.resolveThreadListener(params);
+      const sandbox = listener?.sandbox ?? 'workspace-write';
+
+      if (/approval|approve/i.test(msg.method)) {
+        this.writeMsg({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: buildCodexApprovalResponse(msg.method, params, sandbox),
+        });
+      } else {
+        this.writeMsg({
+          jsonrpc: '2.0',
+          id: msg.id,
+          error: { code: -32601, message: 'Method not supported by client' },
+        });
+      }
+      return;
+    }
+
+    if (typeof msg.method === 'string') {
+      const params = msg.params ?? {};
+      const listener = this.resolveThreadListener(params);
+      listener?.onNotification(msg.method, params);
+    }
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.alive = false;
+    this.failAll(new Error('codex app-server runtime disposed'));
+    this.spawned.dispose();
+    try {
+      this.spawned.child.stdin?.end();
+    } catch {
+      // ignore
+    }
+    terminateChildProcess(this.spawned.child);
+  }
+}
+
 /**
  * Official OpenAI Codex BYOS CLI adapter.
- * Primary protocol: `codex app-server` JSON-RPC 2.0 over stdio (matching T3 Code).
+ * Primary protocol: shared persistent multi-thread `codex app-server` JSON-RPC 2.0 over stdio
+ * (10-minute idle eviction per `(binaryPath, cwd)`).
  * Automatic fallback: `codex exec --json` if `codex app-server` fails handshake or exits immediately.
  */
 export class CodexCliDriver implements CliProviderAdapter {
@@ -510,14 +877,29 @@ export class CodexCliDriver implements CliProviderAdapter {
   private readonly appServerArgs: string[];
   private readonly execArgsPrefix: string[];
   private readonly disableAppServer: boolean;
-  private readonly prices?: Record<string, ModelPrice>;
+  private readonly enablePool: boolean;
+  private readonly pool: WarmSessionPool<WarmCodexAppServerRuntime>;
+  private prices?: Record<string, ModelPrice>;
 
   constructor(options: CodexCliDriverOptions = {}) {
     this.binaryName = options.binaryName ?? 'codex';
     this.appServerArgs = options.appServerArgs ?? ['app-server'];
     this.execArgsPrefix = options.execArgsPrefix ?? [];
     this.disableAppServer = options.disableAppServer === true;
+    this.enablePool =
+      options.enablePool ?? (this.binaryName === 'codex' && options.appServerArgs === undefined);
+    this.pool = new WarmSessionPool<WarmCodexAppServerRuntime>(
+      options.idleTtlMs ?? CODEX_POOL_IDLE_TTL_MS,
+    );
     this.prices = options.prices;
+  }
+
+  updatePrices(prices: Record<string, ModelPrice>): void {
+    this.prices = prices;
+  }
+
+  dispose(): void {
+    this.pool.disposeAll();
   }
 
   async probe(): Promise<CliProviderCapabilities> {
@@ -539,6 +921,13 @@ export class CodexCliDriver implements CliProviderAdapter {
     onChunk: (chunk: CliStreamChunk) => void,
     signal?: AbortSignal,
   ): Promise<CliTurnResult> {
+    if (signal?.aborted) {
+      const msg = '任务已取消';
+      onChunk({ kind: 'error', message: msg, code: 'ABORTED' });
+      onChunk({ kind: 'done', exitCode: 130 });
+      return { ok: false, text: '', exitCode: 130, error: msg };
+    }
+
     const caps = await this.probe();
     if (!caps.installed || !caps.binaryPath) {
       const error = `CLI ${this.binaryName} 未安装或未登录`;
@@ -551,7 +940,6 @@ export class CodexCliDriver implements CliProviderAdapter {
       if (appServerOutcome.kind === 'result') {
         return appServerOutcome.result;
       }
-      // Handshake failed before emitting any chunks — fall back cleanly to `codex exec --json`
       if (signal?.aborted) {
         const msg = '任务已取消';
         onChunk({ kind: 'error', message: msg, code: 'ABORTED' });
@@ -569,6 +957,17 @@ export class CodexCliDriver implements CliProviderAdapter {
     onChunk: (chunk: CliStreamChunk) => void,
     signal?: AbortSignal,
   ): Promise<{ kind: 'result'; result: CliTurnResult } | { kind: 'fallback'; reason: string }> {
+    const poolKey = `${binaryPath}\0${req.cwd}`;
+    let runtime = this.enablePool ? this.pool.get(poolKey) : undefined;
+    let isFresh = false;
+
+    if (!runtime) {
+      runtime = new WarmCodexAppServerRuntime(binaryPath, this.appServerArgs, req.cwd, req.env);
+      isFresh = true;
+    } else {
+      this.pool.touch(poolKey);
+    }
+
     const startMs = Date.now();
     let firstTokenMs: number | undefined;
     let threadId: string | undefined;
@@ -577,24 +976,13 @@ export class CodexCliDriver implements CliProviderAdapter {
     let hasStreamedTextDeltas = false;
     let hasStreamedThinkingDeltas = false;
     let emittedAnyChunk = false;
-    let handshakeDone = false;
-    let settled = false;
+    let handshakeDone = runtime.initialized;
+    let aborted = false;
+    let timedOut = false;
     let usageRaw: ParsedCodexEvent['usage'];
     let errorMessage: string | undefined;
 
-    const spawned = spawnCliProcess(binaryPath, this.appServerArgs, {
-      cwd: req.cwd,
-      env: req.env,
-      signal,
-      timeoutMs: req.timeoutMs,
-    });
-
-    const stderrChunks: string[] = [];
-    let nextId = 1;
-    const pending = new Map<
-      number,
-      { resolve: (val: Record<string, unknown>) => void; reject: (err: Error) => void }
-    >();
+    const thinkingFilter = createThinkingDeltaFilter();
 
     let resolveTurnDone!: () => void;
     let rejectTurnDone!: (err: Error) => void;
@@ -602,173 +990,58 @@ export class CodexCliDriver implements CliProviderAdapter {
       resolveTurnDone = resolve;
       rejectTurnDone = reject;
     });
-    // Prevent unhandled rejection if handshake fails before `await turnDonePromise` is reached
     turnDonePromise.catch(() => {});
 
-    const writeMsg = (payload: Record<string, unknown>): void => {
-      if (spawned.child.stdin && !spawned.child.stdin.destroyed) {
-        spawned.child.stdin.write(`${JSON.stringify(payload)}\n`, 'utf8');
-      }
-    };
+    let unregisterListener = () => {};
 
-    const sendRequest = (
-      method: string,
-      params?: Record<string, unknown>,
-    ): Promise<Record<string, unknown>> => {
-      const id = nextId++;
-      return new Promise((resolve, reject) => {
-        pending.set(id, { resolve, reject });
-        writeMsg({ jsonrpc: '2.0', id, method, params });
-      });
-    };
-
-    const rejectAll = (err: Error): void => {
-      for (const [, waiter] of pending) waiter.reject(err);
-      pending.clear();
-      if (!settled) {
-        rejectTurnDone(err);
+    const onAbort = (): void => {
+      aborted = true;
+      if (threadId) {
+        runtime!.sendInterrupt(threadId, turnId);
       }
-    };
-
-    const onAbortNotify = (): void => {
-      if (threadId && turnId) {
-        writeMsg({
-          jsonrpc: '2.0',
-          id: nextId++,
-          method: 'turn/interrupt',
-          params: { threadId, turnId },
-        });
-      }
-      rejectAll(new Error('任务已取消'));
+      setTimeout(() => {
+        rejectTurnDone(new Error('任务已取消'));
+      }, 250).unref();
     };
 
     if (signal) {
-      if (signal.aborted) {
-        onAbortNotify();
-      } else {
-        signal.addEventListener('abort', onAbortNotify, { once: true });
-      }
+      signal.addEventListener('abort', onAbort, { once: true });
     }
 
-    const splitter = createLineSplitter((line) => {
-      const trimmed = line.trim();
-      if (!trimmed) return;
-      let msg: JsonRpcMessage;
-      try {
-        msg = JSON.parse(trimmed) as JsonRpcMessage;
-      } catch {
-        return;
-      }
-
-      if (typeof msg.id === 'number' && !msg.method && pending.has(msg.id)) {
-        const waiter = pending.get(msg.id)!;
-        pending.delete(msg.id);
-        if (msg.error) {
-          waiter.reject(new Error(msg.error.message ?? `Codex RPC error ${msg.error.code ?? ''}`));
-        } else {
-          waiter.resolve(msg.result ?? {});
-        }
-        return;
-      }
-
-      // Bidirectional server-to-client approval requests (NEVER block!)
-      if (msg.id !== undefined && msg.id !== null && typeof msg.method === 'string') {
-        if (/approval|approve/i.test(msg.method)) {
-          const decision = req.sandbox === 'read-only' ? 'decline' : 'accept';
-          writeMsg({
-            jsonrpc: '2.0',
-            id: msg.id,
-            result: { decision },
-          });
-        } else {
-          writeMsg({
-            jsonrpc: '2.0',
-            id: msg.id,
-            error: { code: -32601, message: 'Method not supported by client' },
-          });
-        }
-        return;
-      }
-
-      if (typeof msg.method === 'string') {
-        const parsed = parseCodexAppServerNotification(msg.method, msg.params ?? {});
-        if (parsed.usage) {
-          usageRaw = parsed.usage;
-        }
-        if (parsed.errorMessage) {
-          errorMessage = parsed.errorMessage;
-        }
-
-        for (const chunk of parsed.chunks) {
-          if (chunk.kind === 'text' && chunk.delta) {
-            hasStreamedTextDeltas = true;
-            streamedText += chunk.text;
-          } else if (chunk.kind === 'text' && !chunk.delta) {
-            if (hasStreamedTextDeltas) continue;
-            streamedText = chunk.text;
-          } else if (chunk.kind === 'thinking') {
-            if (msg.method === 'item/completed' && hasStreamedThinkingDeltas) continue;
-            if (msg.method.includes('Delta')) hasStreamedThinkingDeltas = true;
-          }
-
-          if (!firstTokenMs && (chunk.kind === 'text' || chunk.kind === 'thinking')) {
-            firstTokenMs = Date.now();
-          }
-          emittedAnyChunk = true;
-          onChunk(chunk);
-        }
-
-        if (parsed.turnCompleted) {
-          resolveTurnDone();
-        }
-      }
-    });
-
-    spawned.child.stdout?.on('data', (buf: Buffer) => splitter.push(buf));
-    spawned.child.stderr?.on('data', (buf: Buffer) => stderrChunks.push(buf.toString('utf8')));
-    spawned.child.on('error', (err) => rejectAll(err));
-    spawned.child.on('close', (code) => {
-      splitter.flush();
-      if (!settled) {
-        const detail = stderrChunks.join('').trim();
-        rejectAll(new Error(detail || `codex app-server exited with code ${code ?? 1}`));
-      }
+    const clearTurnTimeout = runtime.attachTurnTimeout(req.timeoutMs, () => {
+      timedOut = true;
+      rejectTurnDone(new Error(`codex app-server 执行超时 (${req.timeoutMs}ms)`));
     });
 
     try {
-      // 1. Handshake: initialize -> initialized
-      await sendRequest('initialize', {
-        clientInfo: { name: 'dynamicode', version: '0.1.3' },
-        capabilities: {},
-      });
-      writeMsg({ jsonrpc: '2.0', method: 'initialized', params: {} });
+      await runtime.ensureInitialized();
       handshakeDone = true;
+      if (isFresh && this.enablePool) {
+        this.pool.set(poolKey, runtime);
+      }
 
-      // 2. Start or resume thread
-      const mappedModel = mapModelAliasToCliModel('codex', req.model);
-      const approvalPolicy = req.sandbox === 'danger-full-access' ? 'never' : 'on-request';
+      // Start or resume thread — passing model, reasoningEffort, approvalPolicy, sandbox & developerInstructions on BOTH!
       let threadRes: Record<string, unknown>;
       if (req.resumeSessionId) {
         try {
-          threadRes = await sendRequest('thread/resume', {
-            threadId: req.resumeSessionId,
-            cwd: req.cwd,
-          });
+          threadRes = await runtime.sendRequest(
+            'thread/resume',
+            buildCodexThreadParams(req, req.resumeSessionId),
+            30_000,
+          );
         } catch {
-          threadRes = await sendRequest('thread/start', {
-            cwd: req.cwd,
-            model: mappedModel || undefined,
-            approvalPolicy,
-            sandbox: req.sandbox !== 'none' ? req.sandbox : undefined,
-          });
+          threadRes = await runtime.sendRequest(
+            'thread/start',
+            buildCodexThreadParams(req),
+            30_000,
+          );
         }
       } else {
-        threadRes = await sendRequest('thread/start', {
-          cwd: req.cwd,
-          model: mappedModel || undefined,
-          approvalPolicy,
-          sandbox: req.sandbox !== 'none' ? req.sandbox : undefined,
-        });
+        threadRes = await runtime.sendRequest(
+          'thread/start',
+          buildCodexThreadParams(req),
+          30_000,
+        );
       }
 
       const threadObj =
@@ -780,8 +1053,46 @@ export class CodexCliDriver implements CliProviderAdapter {
         (typeof threadObj?.id === 'string' && threadObj.id) ||
         req.sessionId;
 
-      // 3. Start turn with model + effort
-      const turnRes = await sendRequest(
+      unregisterListener = runtime.registerThreadListener(threadId, {
+        sandbox: req.sandbox,
+        onNotification: (method, params) => {
+          const parsed = parseCodexAppServerNotification(method, params, thinkingFilter);
+          if (parsed.usage) {
+            usageRaw = parsed.usage;
+          }
+          if (parsed.errorMessage) {
+            errorMessage = parsed.errorMessage;
+          }
+
+          for (const chunk of parsed.chunks) {
+            if (chunk.kind === 'text' && chunk.delta) {
+              hasStreamedTextDeltas = true;
+              streamedText += chunk.text;
+            } else if (chunk.kind === 'text' && !chunk.delta) {
+              if (hasStreamedTextDeltas) continue;
+              streamedText = chunk.text;
+            } else if (chunk.kind === 'thinking') {
+              if (method === 'item/completed' && hasStreamedThinkingDeltas) continue;
+              if (method.includes('Delta')) hasStreamedThinkingDeltas = true;
+            }
+
+            if (!firstTokenMs && (chunk.kind === 'text' || chunk.kind === 'thinking')) {
+              firstTokenMs = Date.now();
+            }
+            emittedAnyChunk = true;
+            onChunk(chunk);
+          }
+
+          if (parsed.turnCompleted) {
+            resolveTurnDone();
+          }
+        },
+        onFatalExit: (err) => {
+          rejectTurnDone(err);
+        },
+      });
+
+      const turnRes = await runtime.sendRequest(
         'turn/start',
         buildCodexAppServerTurnParams(req, threadId),
       );
@@ -794,10 +1105,8 @@ export class CodexCliDriver implements CliProviderAdapter {
         (typeof turnObj?.id === 'string' && turnObj.id) ||
         undefined;
 
-      // 4. Wait for turn/completed (or turn/failed) notification
       await turnDonePromise;
 
-      settled = true;
       const endMs = Date.now();
       const usage = usageRaw
         ? buildUsageSummary({
@@ -823,6 +1132,10 @@ export class CodexCliDriver implements CliProviderAdapter {
         });
       }
 
+      if (this.enablePool) {
+        this.pool.touch(poolKey);
+      }
+
       onChunk({ kind: 'done', providerSessionId: threadId, exitCode: errorMessage ? 1 : 0 });
       return {
         kind: 'result',
@@ -836,24 +1149,31 @@ export class CodexCliDriver implements CliProviderAdapter {
         },
       };
     } catch (err) {
-      settled = true;
       const reason = err instanceof Error ? err.message : String(err);
 
-      // Clean fallback to `codex exec --json` when `app-server` isn't supported / fails handshake
-      if (!handshakeDone && !emittedAnyChunk && !spawned.wasAborted() && !spawned.wasTimedOut()) {
+      if (!handshakeDone && !emittedAnyChunk && !aborted && !timedOut) {
+        if (this.enablePool) {
+          this.pool.evict(poolKey);
+        } else {
+          runtime.dispose();
+        }
         return { kind: 'fallback', reason };
       }
 
-      const message = spawned.wasAborted()
+      if (!runtime.isAlive() || timedOut) {
+        if (this.enablePool) {
+          this.pool.evict(poolKey);
+        } else {
+          runtime.dispose();
+        }
+      }
+
+      const message = aborted
         ? '任务已取消'
-        : spawned.wasTimedOut()
+        : timedOut
           ? `codex app-server 执行超时 (${req.timeoutMs}ms)`
           : reason;
-      const code = spawned.wasAborted()
-        ? 'ABORTED'
-        : spawned.wasTimedOut()
-          ? 'TIMEOUT'
-          : 'CODEX_APP_SERVER_ERROR';
+      const code = aborted ? 'ABORTED' : timedOut ? 'TIMEOUT' : 'CODEX_APP_SERVER_ERROR';
       onChunk({ kind: 'error', message, code });
       onChunk({ kind: 'done', providerSessionId: threadId, exitCode: 1 });
       return {
@@ -867,12 +1187,14 @@ export class CodexCliDriver implements CliProviderAdapter {
         },
       };
     } finally {
+      clearTurnTimeout();
+      unregisterListener();
       if (signal) {
-        signal.removeEventListener('abort', onAbortNotify);
+        signal.removeEventListener('abort', onAbort);
       }
-      spawned.dispose();
-      spawned.child.stdin?.end();
-      terminateChildProcess(spawned.child);
+      if (!this.enablePool) {
+        runtime.dispose();
+      }
     }
   }
 
@@ -891,12 +1213,23 @@ export class CodexCliDriver implements CliProviderAdapter {
     let errorMessage: string | undefined;
     let usageRaw: ParsedCodexEvent['usage'];
 
-    const spawned = spawnCliProcess(binaryPath, args, {
-      cwd: req.cwd,
-      env: req.env,
-      signal,
-      timeoutMs: req.timeoutMs,
-    });
+    let spawned: SpawnedCliHandle;
+    try {
+      spawned = spawnCliProcess(binaryPath, args, {
+        cwd: req.cwd,
+        env: { ...CODEX_SPEED_ENV, ...(req.env ?? {}) },
+        signal,
+        timeoutMs: req.timeoutMs,
+      });
+    } catch (err) {
+      if (err instanceof AbortBeforeSpawnError) {
+        const msg = '任务已取消';
+        onChunk({ kind: 'error', message: msg, code: 'ABORTED' });
+        onChunk({ kind: 'done', exitCode: 130 });
+        return { ok: false, text: '', exitCode: 130, error: msg };
+      }
+      throw err;
+    }
 
     const stderrChunks: string[] = [];
 
@@ -945,6 +1278,9 @@ export class CodexCliDriver implements CliProviderAdapter {
 
       spawned.child.on('error', (err) => {
         spawned.dispose();
+        if (isEnoentError(err)) {
+          invalidateCliCache('codex');
+        }
         const msg = `启动 codex CLI 失败: ${err.message}`;
         onChunk({ kind: 'error', message: msg, code: 'SPAWN_ERROR' });
         resolve({ ok: false, text: finalText, error: msg });

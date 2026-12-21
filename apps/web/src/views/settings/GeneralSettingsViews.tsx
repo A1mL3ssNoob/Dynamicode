@@ -1522,7 +1522,7 @@ export const AccountView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
                   return (
                     <div key={spec.provider} className="card pad">
                       <div className="row" style={{ alignItems: 'flex-start', gap: 12 }}>
-                        <div className="col grow" style={{ gap: 6 }}>
+                        <div className="col grow" style={{ gap: 6, minWidth: 0 }}>
                           <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
                             <span style={{ fontSize: 15.5, fontWeight: 600 }}>
                               {spec.name}
@@ -1605,7 +1605,10 @@ export const AccountView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
                           )}
                         </div>
 
-                        <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                        <div
+                          className="row"
+                          style={{ gap: 8, flexShrink: 0, flexWrap: 'nowrap' }}
+                        >
                           <button
                             type="button"
                             className="btn"

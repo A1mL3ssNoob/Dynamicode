@@ -352,6 +352,16 @@ export const WsServerMessageSchema = z.discriminatedUnion('type', [
     exitCode: z.number().int(),
   }),
   z.object({
+    type: z.literal('ws:device.telemetry'),
+    deviceId: z.string().min(1),
+    cpu: z.number().min(0).max(100),
+    mem: z.tuple([z.number().nonnegative(), z.number().positive()]),
+    disk: z.tuple([z.number().nonnegative(), z.number().positive()]),
+    diskVolumes: z.array(DiskVolumeSchema).optional(),
+    latency: z.number().nonnegative().optional(),
+    ts: z.string(),
+  }),
+  z.object({
     type: z.literal('ws:pong'),
     ts: z.string(),
   }),
@@ -408,6 +418,12 @@ export const WsClientMessageSchema = z.discriminatedUnion('type', [
     deviceId: z.string().min(1),
     cols: z.number().int().positive(),
     rows: z.number().int().positive(),
+  }),
+  z.object({
+    type: z.literal('ws:terminal.exit'),
+    ptyId: z.string().min(1),
+    deviceId: z.string().min(1),
+    exitCode: z.number().int(),
   }),
 ]);
 export type WsClientMessage = z.infer<typeof WsClientMessageSchema>;

@@ -17,6 +17,7 @@ import {
   type UsageRequestLog,
 } from '@dynamic/protocol';
 import {
+  AbortBeforeSpawnError,
   AcpCliDriver,
   AntigravityCliDriver,
   CodexCliDriver,
@@ -28,8 +29,11 @@ import {
   SandboxCliDriver,
   buildAntigravityAcpArgs,
   buildClaudeCliArgs,
+  buildClaudePersistentArgs,
   buildCodexAppServerTurnParams,
+  buildCodexApprovalResponse,
   buildCodexCliArgs,
+  buildCodexThreadParams,
   buildHandoffPacket,
   buildMainBotBenchmarkPrompt,
   calculateCacheHitRate,
@@ -37,7 +41,9 @@ import {
   computeCompositeScore,
   computeModelTelemetry,
   computeMonthlySubscriptionValue,
+  createAcpToolStateTracker,
   createClaudeStreamNormalizer,
+  createThinkingDeltaFilter,
   detectAllClis,
   detectCli,
   detectCliAccounts,
@@ -50,6 +56,8 @@ import {
   fetchLiveBenchmarks,
   fetchLiveModelsForProviders,
   inferSupportedEfforts,
+  invalidateCliCache,
+  isForwardedSubagentToolCall,
   mapAcpSessionUpdate,
   mapModelAliasToCliModel,
   matchAcpEffortValue,
@@ -58,6 +66,7 @@ import {
   modelMatchesLeaderboardEntry,
   normalizeBenchmarkScore,
   normalizeModelMatchTokens,
+  normalizeToolActivity,
   parseAcpSessionUpdate,
   parseAntigravityAuthStatusOutput,
   parseAntigravityStreamEvent,
@@ -1080,7 +1089,7 @@ describe('@dynamic/model-gateway — CLI Drivers, Effort Flags, Thinking Hygiene
       'gemini-2.5-pro',
     );
 
-    // Claude effort flag, --include-partial-messages & non-interactive WebSearch/WebFetch allowlist
+    // Claude effort flag, --include-partial-messages & non-interactive WebSearch/WebFetch/Bash allowlist
     const claudeArgs = buildClaudeCliArgs(sampleReq);
     expect(claudeArgs).toContain('--output-format');
     expect(claudeArgs).toContain('stream-json');
@@ -1090,7 +1099,11 @@ describe('@dynamic/model-gateway — CLI Drivers, Effort Flags, Thinking Hygiene
     expect(claudeArgs).toContain('--effort');
     expect(claudeArgs).toContain('high');
     expect(claudeArgs).toContain('--allowedTools');
-    expect(claudeArgs).toContain('WebSearch,WebFetch,Read,Glob,Grep');
+    expect(claudeArgs).toContain('WebSearch,WebFetch,Read,Glob,Grep,Edit,Write,Bash');
+
+    const claudePersistentArgs = buildClaudePersistentArgs(sampleReq);
+    expect(claudePersistentArgs).toContain('--input-format');
+    expect(claudePersistentArgs).toContain('stream-json');
 
     const claudeReadOnlyArgs = buildClaudeCliArgs({ ...sampleReq, sandbox: 'read-only' });
     expect(claudeReadOnlyArgs).toContain('--allowedTools');
@@ -1159,13 +1172,9 @@ describe('@dynamic/model-gateway — CLI Drivers, Effort Flags, Thinking Hygiene
     });
     expect(codexNone.args).not.toContain('-c');
 
-    // Antigravity ACP args & pure helpers (never passes --sandbox on read-only)
+    // Antigravity ACP args & pure helpers (never passes invalid Claude flags like --dangerously-skip-permissions)
     expect(buildAntigravityAcpArgs('workspace-write')).toEqual(['acp', '--stdio']);
-    expect(buildAntigravityAcpArgs('danger-full-access')).toEqual([
-      'acp',
-      '--stdio',
-      '--dangerously-skip-permissions',
-    ]);
+    expect(buildAntigravityAcpArgs('danger-full-access')).toEqual(['acp', '--stdio']);
     expect(buildAntigravityAcpArgs('read-only')).toEqual(['acp', '--stdio']);
 
     const acpSessionMeta = extractModelsFromAcpSessionNew({
@@ -1315,6 +1324,8 @@ rl.on('line', (line) => {
   const msg = JSON.parse(line);
   if (msg.method === 'initialize') {
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\\n');
+  } else if (msg.method === 'authenticate') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'Login required' } }) + '\\n');
   } else if (msg.method === 'session/new') {
     if (process.env.MOCK_AUTH_FAIL === '1') {
       process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'Authentication required' } }) + '\\n');
@@ -1418,7 +1429,8 @@ rl.on('line', (line) => {
         expect(res.ok).toBe(true);
         expect(res.providerSessionId).toBe('agy-sess-99');
         expect(res.text).toBe('Done via ACP (model=gemini-4-neon,thought_level=extra,perm=true)');
-        expect(res.usage?.input).toBe(250);
+        // extractAcpPromptUsage sums input + cache (250 + 100 = 350)
+        expect(res.usage?.input).toBe(350);
         expect(res.usage?.cache).toBe(100);
         expect(res.usage?.output).toBe(32);
         expect(chunks.map((c) => c.kind)).toEqual([
@@ -1549,6 +1561,8 @@ rl.on('line', (line) => {
   const msg = JSON.parse(line);
   if (msg.method === 'initialize') {
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\\n');
+  } else if (msg.method === 'authenticate') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'Login required' } }) + '\\n');
   } else if (msg.method === 'session/new') {
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-sess-42' } }) + '\\n');
   } else if (msg.method === 'session/prompt') {
@@ -1739,6 +1753,334 @@ rl.on('line', (line) => {
         });
       });
       expect(silentHandle.wasTimedOut()).toBe(true);
+    },
+    15_000,
+  );
+
+  it(
+    'caches detectCli results with 5-min TTL and clears cleanly via invalidateCliCache',
+    async () => {
+      const cliName = '__dynamic_ttl_cache_probe_xyz__';
+      invalidateCliCache(cliName);
+      const first = await detectCli(cliName, { timeoutMs: 1000 });
+      expect(first.installed).toBe(false);
+
+      const t0 = Date.now();
+      const second = await detectCli(cliName, { timeoutMs: 1000 });
+      const cachedElapsed = Date.now() - t0;
+      expect(second).toEqual(first);
+      expect(second).not.toBe(first); // defensive copy
+      expect(cachedElapsed).toBeLessThan(20);
+
+      invalidateCliCache(cliName);
+      const third = await detectCli(cliName, { timeoutMs: 1000, forceRefresh: true });
+      expect(third.installed).toBe(false);
+    },
+    15_000,
+  );
+
+  it('normalizes tool activities cleanly (PascalCase fields, ACP merge, no escaped JSON, exitCode!=0, subagent filter, update_steps)', () => {
+    // 1. Antigravity PascalCase fields & unescaped single-line args
+    expect(
+      normalizeToolActivity({
+        rawName: 'run_command',
+        input: { CommandLine: 'git status --short\n&& echo \\"ok\\"' },
+      }),
+    ).toEqual({ verb: 'Run', arg: 'git status --short && echo "ok"' });
+
+    expect(
+      normalizeToolActivity({
+        rawName: 'view_file',
+        input: { TargetFile: 'D:\\Dynamic\\packages\\model-gateway\\src\\index.ts' },
+      }),
+    ).toEqual({ verb: 'Read', arg: 'D:\\Dynamic\\packages\\model-gateway\\src\\index.ts' });
+
+    expect(
+      normalizeToolActivity({
+        rawName: 'web_search',
+        title: 'Searching\nmulti-line\nquery title',
+        input: { Query: 'LiveBench 2026 scores' },
+      }),
+    ).toEqual({ verb: 'Search', arg: 'LiveBench 2026 scores' });
+
+    // Never falls back to raw JSON.stringify(obj)
+    const unknownObj = normalizeToolActivity({
+      rawName: 'custom_op',
+      input: { nested: { a: 1, b: true } },
+    });
+    expect(unknownObj.verb).toBe('Tool');
+    expect(unknownObj.arg).toBe('');
+
+    // 2. ACP tool tracker: merges tool_call + tool_call_update, ignores empty {} overwrite, checks exitCode
+    const tracker = createAcpToolStateTracker();
+    const startChunks = tracker.handleToolCall({
+      toolCallId: 'cmd-9',
+      tool_name: 'run_command',
+      rawInput: { CommandLine: 'pnpm test' },
+    });
+    expect(startChunks).toEqual([
+      { kind: 'tool_start', callId: 'cmd-9', verb: 'Run', arg: 'pnpm test' },
+    ]);
+
+    // Empty {} rawInput in update must NOT erase earlier CommandLine, and exitCode !== 0 -> ok: false!
+    const endChunks = tracker.handleToolCallUpdate({
+      toolCallId: 'cmd-9',
+      rawInput: {},
+      status: 'completed',
+      rawOutput: { exitCode: 1, stderr: 'Assertion failed' },
+    });
+    expect(endChunks).toEqual([
+      {
+        kind: 'tool_end',
+        callId: 'cmd-9',
+        meta: 'exit 1',
+        out: 'Assertion failed',
+        ok: false,
+      },
+    ]);
+
+    // 3. Forwarded child subagent tool calls (`<uuid>:<id>`) are strictly ignored
+    const subId = '123e4567-e89b-12d3-a456-426614174000:tool-1';
+    expect(isForwardedSubagentToolCall(subId)).toBe(true);
+    expect(tracker.handleToolCall({ toolCallId: subId, tool_name: 'read_file' })).toEqual([]);
+
+    // 4. Antigravity `update_steps` translates into `plan` chunks
+    const planChunks = tracker.handleToolCall({
+      toolCallId: 'steps-1',
+      tool_name: 'update_steps',
+      rawInput: {
+        steps: [
+          { step: 'Inspect files', status: 'completed' },
+          { step: 'Apply fix', status: 'in_progress' },
+        ],
+      },
+    });
+    expect(planChunks).toEqual([
+      {
+        kind: 'plan',
+        items: [
+          { text: 'Inspect files', status: 'done' },
+          { text: 'Apply fix', status: 'run' },
+        ],
+      },
+    ]);
+  });
+
+  it('preserves single-space and newline tokens in thinking deltas after first non-whitespace token', () => {
+    const filter = createThinkingDeltaFilter();
+    expect(filter.accept('   ')).toBeUndefined(); // leading whitespace dropped
+    expect(filter.accept('\n')).toBeUndefined(); // leading newline dropped
+    expect(filter.accept('Hello')).toBe('Hello');
+    expect(filter.accept(' ')).toBe(' ');
+    expect(filter.accept('world')).toBe('world');
+    expect(filter.accept('\n')).toBe('\n');
+    expect(filter.accept('line2')).toBe('line2');
+
+    // Verify through Claude stream normalizer
+    const normalizer = createClaudeStreamNormalizer();
+    const tokens = ['  ', 'Hello', ' ', 'world', '\n', 'next'];
+    const emitted: string[] = [];
+    for (const tok of tokens) {
+      const p = normalizer.process({
+        type: 'stream_event',
+        event: { type: 'content_block_delta', delta: { type: 'thinking_delta', thinking: tok } },
+      });
+      for (const c of p.chunks) {
+        if (c.kind === 'thinking') emitted.push(c.text);
+      }
+    }
+    expect(emitted.join('')).toBe('Hello world\nnext');
+
+    // Verify through Codex app-server parser
+    const codexFilter = createThinkingDeltaFilter();
+    const codexEmitted = [' ', 'Check', ' ', 'diff']
+      .flatMap((d) =>
+        parseCodexAppServerNotification('item/reasoning/textDelta', { delta: d }, codexFilter)
+          .chunks,
+      )
+      .map((c) => (c.kind === 'thinking' ? c.text : ''));
+    expect(codexEmitted.join('')).toBe('Check diff');
+
+    // Verify Codex approval response shapes & thread params
+    expect(buildCodexApprovalResponse('execCommandApproval', {}, 'workspace-write')).toEqual({
+      reviewDecision: 'approved',
+    });
+    expect(buildCodexApprovalResponse('applyPatchApproval', {}, 'read-only')).toEqual({
+      reviewDecision: 'denied',
+    });
+    expect(
+      buildCodexApprovalResponse(
+        'item/permissions/requestApproval',
+        { permissions: { network: true } },
+        'workspace-write',
+      ),
+    ).toEqual({ permissions: { network: true }, scope: 'turn' });
+    expect(
+      buildCodexApprovalResponse('item/commandExecution/requestApproval', {}, 'workspace-write'),
+    ).toEqual({ decision: 'accept' });
+
+    const resumedParams = buildCodexThreadParams(
+      {
+        ...sampleReq,
+        provider: 'codex',
+        model: 'openai/gpt-5.2-codex',
+        effort: 'max',
+        systemPrompt: 'Be concise.',
+      },
+      'thr-resume-1',
+    );
+    expect(resumedParams).toMatchObject({
+      threadId: 'thr-resume-1',
+      model: 'gpt-5.2-codex',
+      reasoningEffort: 'xhigh',
+      sandbox: 'workspace-write',
+      developerInstructions: 'Be concise.',
+    });
+  });
+
+  it(
+    'reuses a warm persistent ACP process across 2 turns (0 second spawn) and sends session/cancel before kill on abort',
+    async () => {
+      const idSuffix = `${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
+      const mockScript = path.join(os.tmpdir(), `dynamic-warm-acp-${idSuffix}.mjs`);
+      const logFile = path.join(os.tmpdir(), `dynamic-warm-acp-log-${idSuffix}.txt`);
+
+      fs.writeFileSync(
+        mockScript,
+        `
+import fs from 'node:fs';
+import readline from 'node:readline';
+const logPath = process.env.MOCK_LOG_FILE;
+const append = (line) => fs.appendFileSync(logPath, line + '\\n', 'utf8');
+append('SPAWN');
+let turnCount = 0;
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    append('INITIALIZE');
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\\n');
+  } else if (msg.method === 'session/new') {
+    append('SESSION_NEW');
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        sessionId: 'warm-sess-1',
+        models: { currentModelId: 'gemini-4-neon', availableModels: [{ modelId: 'gemini-4-neon', name: 'Gemini 4 Neon' }] },
+      },
+    }) + '\\n');
+  } else if (msg.method === 'session/cancel') {
+    append('SESSION_CANCEL');
+  } else if (msg.method === 'session/prompt') {
+    turnCount += 1;
+    append('PROMPT_' + turnCount);
+    const promptText = msg.params?.prompt?.[0]?.text || '';
+    if (promptText.includes('HANG_FOR_ABORT')) {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_thought_chunk', content: { text: 'Working...' } } } }) + '\\n');
+      return;
+    }
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { text: 'Reply #' + turnCount } } } }) + '\\n');
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\\n');
+  }
+});
+`,
+        'utf8',
+      );
+
+      const driver = new AntigravityCliDriver({
+        binaryName: process.execPath,
+        args: [mockScript],
+        enablePool: true,
+        idleTtlMs: 60_000,
+      });
+
+      try {
+        // Turn 1: spawns, initializes, creates session
+        const r1 = await driver.runTurn(
+          {
+            ...sampleReq,
+            sessionId: 'S-warm-reuse',
+            provider: 'antigravity',
+            model: 'gemini-4-neon',
+            prompt: 'Turn 1',
+            env: { MOCK_LOG_FILE: logFile },
+          },
+          () => {},
+        );
+        expect(r1.ok).toBe(true);
+        expect(r1.text).toBe('Reply #1');
+
+        // Turn 2 on SAME sessionId: reuses warm process (0 second spawn, 0 initialize, 0 session/new!)
+        const r2 = await driver.runTurn(
+          {
+            ...sampleReq,
+            sessionId: 'S-warm-reuse',
+            provider: 'antigravity',
+            model: 'gemini-4-neon',
+            prompt: 'Turn 2',
+            env: { MOCK_LOG_FILE: logFile },
+          },
+          () => {},
+        );
+        expect(r2.ok).toBe(true);
+        expect(r2.text).toBe('Reply #2');
+
+        const eventsAfterTwoTurns = fs.readFileSync(logFile, 'utf8').trim().split(/\r?\n/);
+        expect(eventsAfterTwoTurns.filter((e) => e === 'SPAWN')).toHaveLength(1);
+        expect(eventsAfterTwoTurns.filter((e) => e === 'INITIALIZE')).toHaveLength(1);
+        expect(eventsAfterTwoTurns.filter((e) => e === 'SESSION_NEW')).toHaveLength(1);
+        expect(eventsAfterTwoTurns).toEqual([
+          'SPAWN',
+          'INITIALIZE',
+          'SESSION_NEW',
+          'PROMPT_1',
+          'PROMPT_2',
+        ]);
+
+        // Turn 3: abort mid-turn -> MUST write `session/cancel` before killing/evicting!
+        const controller = new AbortController();
+        const r3 = await driver.runTurn(
+          {
+            ...sampleReq,
+            sessionId: 'S-warm-reuse',
+            provider: 'antigravity',
+            model: 'gemini-4-neon',
+            prompt: 'HANG_FOR_ABORT',
+            env: { MOCK_LOG_FILE: logFile },
+          },
+          (chunk) => {
+            if (chunk.kind === 'thinking') {
+              controller.abort();
+            }
+          },
+          controller.signal,
+        );
+        expect(r3.ok).toBe(false);
+        expect(r3.error).toBe('任务已取消');
+
+        const eventsAfterAbort = fs.readFileSync(logFile, 'utf8').trim().split(/\r?\n/);
+        expect(eventsAfterAbort).toContain('SESSION_CANCEL');
+
+        // Pre-aborted signal MUST short-circuit BEFORE spawning any child process
+        const alreadyAborted = new AbortController();
+        alreadyAborted.abort();
+        expect(() =>
+          spawnCliProcess(process.execPath, ['-e', 'process.exit(0)'], {
+            cwd: process.cwd(),
+            signal: alreadyAborted.signal,
+          }),
+        ).toThrow(AbortBeforeSpawnError);
+
+        // Registry updatePrices & dispose cleanly propagate
+        const reg = new ModelGatewayRegistry({ sandboxMode: true });
+        reg.updatePrices(SAMPLE_PRICES);
+        reg.dispose();
+      } finally {
+        driver.dispose();
+        fs.rmSync(mockScript, { force: true });
+        fs.rmSync(logFile, { force: true });
+      }
     },
     15_000,
   );

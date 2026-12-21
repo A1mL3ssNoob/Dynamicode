@@ -477,7 +477,7 @@ export const ProtoFocusRight: React.FC<ProtoFocusProps> = ({ page, snapshot }) =
                 placeholder={page.state === 'done' ? '要改这一页？告诉 AI' : '哪里要改，直接说'}
                 onChange={(e) => setDraft(draftKey, e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.shiftKey) {
+                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                     e.preventDefault();
                     void handleRevise();
                   }

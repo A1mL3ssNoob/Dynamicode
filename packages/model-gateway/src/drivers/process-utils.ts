@@ -7,16 +7,28 @@ import type {
   ModelPrice,
 } from '@dynamic/protocol';
 import { calculateUsageCost, formatHandoffPacketPrompt } from '../handoff.js';
+import { extractToolArg } from './tool-normalizer.js';
+
+export class AbortBeforeSpawnError extends Error {
+  constructor(message = '任务已取消') {
+    super(message);
+    this.name = 'AbortBeforeSpawnError';
+  }
+}
 
 export interface SpawnCliOptions {
   cwd: string;
-  env?: Record<string, string>;
+  env?: Record<string, string | undefined>;
   signal?: AbortSignal;
   timeoutMs?: number;
   /** Hard wall-clock ceiling when inactivity/idle timeout mode is active (default: max(timeoutMs * 4, 900_000)) */
   maxWallMs?: number;
   /** Override whether timeoutMs acts as an inactivity/idle timeout (default: timeoutMs >= 30_000) */
   idleTimeoutMode?: boolean;
+  /** Called BEFORE terminating the child process on abort (e.g. send `session/cancel` or `turn/interrupt`) */
+  onBeforeTerminate?: () => void;
+  /** Grace period in ms after `onBeforeTerminate` before force-killing child (default: 0) */
+  gracefulAbortMs?: number;
   platform?: NodeJS.Platform;
 }
 
@@ -25,6 +37,7 @@ export interface SpawnedCliHandle {
   dispose: () => void;
   wasAborted: () => boolean;
   wasTimedOut: () => boolean;
+  setOnBeforeTerminate: (fn?: () => void) => void;
 }
 
 const DEFAULT_MODEL_ALIASES: Record<CliProviderKind, Record<string, string>> = {
@@ -129,20 +142,33 @@ export function terminateChildProcess(
 }
 
 /**
- * Cross-platform child_process.spawn wrapper that safely handles Windows `.cmd`/`.bat` shims
- * (avoiding Node 24 EINVAL on direct `.cmd` spawn) without shell injection on `.exe`/POSIX binaries.
+ * Cross-platform child_process.spawn wrapper that:
+ * - Short-circuits BEFORE spawning if `signal?.aborted === true`
+ * - Safely handles Windows `.cmd`/`.bat` shims without shell injection
+ * - Supports `onBeforeTerminate` + `gracefulAbortMs` so `session/cancel` / `turn/interrupt` flushes before kill
+ * - Uses inactivity/idle timeout when `timeoutMs >= 30_000` (reset on stdout/stderr data) + hard ceiling
  */
 export function spawnCliProcess(
   binaryPath: string,
   args: string[],
   options: SpawnCliOptions,
 ): SpawnedCliHandle {
+  if (options.signal?.aborted) {
+    throw new AbortBeforeSpawnError();
+  }
+
   const platform = options.platform ?? process.platform;
   const ext = path.extname(binaryPath).toLowerCase();
-  const mergedEnv: NodeJS.ProcessEnv = {
-    ...process.env,
-    ...(options.env ?? {}),
-  };
+  const mergedEnv: NodeJS.ProcessEnv = { ...process.env };
+  if (options.env) {
+    for (const [k, v] of Object.entries(options.env)) {
+      if (v === undefined) {
+        delete mergedEnv[k];
+      } else {
+        mergedEnv[k] = v;
+      }
+    }
+  }
 
   let child: ChildProcess;
   if (platform === 'win32' && (ext === '.cmd' || ext === '.bat')) {
@@ -168,7 +194,10 @@ export function spawnCliProcess(
   let timedOut = false;
   let idleHandle: NodeJS.Timeout | undefined;
   let wallHandle: NodeJS.Timeout | undefined;
+  let gracefulKillHandle: NodeJS.Timeout | undefined;
   let onActivity: (() => void) | undefined;
+  let beforeTerminate = options.onBeforeTerminate;
+  const gracefulAbortMs = Math.max(0, options.gracefulAbortMs ?? 0);
 
   const triggerTimeout = (): void => {
     timedOut = true;
@@ -177,15 +206,23 @@ export function spawnCliProcess(
 
   const onAbort = (): void => {
     aborted = true;
-    terminateChildProcess(child, platform);
+    try {
+      beforeTerminate?.();
+    } catch {
+      // ignore pre-terminate hook errors
+    }
+    if (gracefulAbortMs > 0) {
+      gracefulKillHandle = setTimeout(() => {
+        terminateChildProcess(child, platform);
+      }, gracefulAbortMs);
+      gracefulKillHandle.unref();
+    } else {
+      terminateChildProcess(child, platform);
+    }
   };
 
   if (options.signal) {
-    if (options.signal.aborted) {
-      onAbort();
-    } else {
-      options.signal.addEventListener('abort', onAbort, { once: true });
-    }
+    options.signal.addEventListener('abort', onAbort, { once: true });
   }
 
   if (options.timeoutMs && options.timeoutMs > 0) {
@@ -222,6 +259,10 @@ export function spawnCliProcess(
       clearTimeout(wallHandle);
       wallHandle = undefined;
     }
+    if (gracefulKillHandle) {
+      clearTimeout(gracefulKillHandle);
+      gracefulKillHandle = undefined;
+    }
     if (onActivity) {
       child.stdout?.off('data', onActivity);
       child.stderr?.off('data', onActivity);
@@ -237,6 +278,35 @@ export function spawnCliProcess(
     dispose,
     wasAborted: () => aborted,
     wasTimedOut: () => timedOut,
+    setOnBeforeTerminate: (fn?: () => void) => {
+      beforeTerminate = fn;
+    },
+  };
+}
+
+/**
+ * Stateful thinking-delta whitespace filter:
+ * Drops leading whitespace BEFORE the first non-whitespace thinking token of a turn,
+ * then preserves ALL subsequent single-space (`" "`) and newline (`"\n"`) streamed tokens intact!
+ */
+export function createThinkingDeltaFilter(): {
+  accept: (text: string) => string | undefined;
+  reset: () => void;
+} {
+  let seenNonWhitespace = false;
+  return {
+    accept(text: string): string | undefined {
+      if (!text) return undefined;
+      if (!seenNonWhitespace) {
+        if (text.trim().length === 0) return undefined;
+        seenNonWhitespace = true;
+        return text;
+      }
+      return text;
+    },
+    reset(): void {
+      seenNonWhitespace = false;
+    },
   };
 }
 
@@ -270,19 +340,7 @@ export function createLineSplitter(onLine: (line: string) => void): {
 }
 
 export function summarizeToolArgs(input: unknown): string {
-  if (typeof input === 'string') return input.slice(0, 180);
-  if (!input || typeof input !== 'object') return '';
-  const obj = input as Record<string, unknown>;
-  for (const key of ['file_path', 'path', 'command', 'pattern', 'query', 'url', 'description']) {
-    if (typeof obj[key] === 'string' && obj[key].trim().length > 0) {
-      return (obj[key] as string).slice(0, 180);
-    }
-  }
-  try {
-    return JSON.stringify(obj).slice(0, 180);
-  } catch {
-    return '';
-  }
+  return extractToolArg(input);
 }
 
 export function buildUsageSummary(params: {

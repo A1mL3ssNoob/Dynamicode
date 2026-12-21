@@ -142,6 +142,7 @@ export function chunkToTranscriptItem(
         ...(chunk.meta ? { meta: chunk.meta } : {}),
         ...(out ? { out } : {}),
         ...(chunk.diff ? { diff: chunk.diff } : {}),
+        ...(chunk.ok === false ? { ok: false } : {}),
         running: false,
       };
     }

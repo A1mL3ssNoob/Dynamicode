@@ -454,9 +454,39 @@ function syncAccountsFromDevices(
   }
 }
 
+const MAX_USAGE_LOGS = 2000;
+
+function resolveModelAgentProvider(model: ModelDefinition): string | null {
+  if (model.vendor === 'anthropic') return 'claude';
+  if (model.vendor === 'openai') return 'codex';
+  if (model.vendor === 'antigravity') return 'antigravity';
+  if (model.id.startsWith('antigravity/')) return 'antigravity';
+  if (model.id.startsWith('anthropic/')) return 'claude';
+  if (model.id.startsWith('openai/')) return 'codex';
+  return null;
+}
+
 function reconcileSelectedModels(state: WorkspaceSnapshot): void {
-  const validModelIds = new Set(state.models.map((m) => m.id));
-  const fallbackModel = state.models[0]?.id ?? '';
+  const hiddenAgents = new Set(state.settings.hiddenAgents ?? []);
+  const hiddenModels = new Set(state.settings.hiddenModels ?? []);
+  const cliAccounts = Array.isArray(state.cliAccounts) ? state.cliAccounts : [];
+  const hasCliAccounts = cliAccounts.length > 0;
+  const authenticatedAgents = new Set<string>(
+    cliAccounts.filter((a) => a.authenticated === true).map((a) => a.provider),
+  );
+
+  const eligibleModels = state.models.filter((model) => {
+    if (hiddenModels.has(model.id)) return false;
+    const provider = resolveModelAgentProvider(model);
+    if (provider && hiddenAgents.has(provider)) return false;
+    if (hasCliAccounts && provider && !authenticatedAgents.has(provider)) {
+      return false;
+    }
+    return true;
+  });
+
+  const validModelIds = new Set(eligibleModels.map((m) => m.id));
+  const fallbackModel = eligibleModels[0]?.id ?? '';
 
   if (!state.settings.mainModel || !validModelIds.has(state.settings.mainModel)) {
     state.settings.mainModel = fallbackModel;
@@ -851,6 +881,7 @@ function applyEventInPlace(
         sandbox: asString(raw.sandbox) as Session['sandbox'],
         viewMode: asString(raw.viewMode) as SessionViewMode | undefined,
         effort: sanitizeReasoningEffort(raw.effort),
+        providerSessionId: asString(raw.providerSessionId),
       };
 
       const idx = state.sessions.findIndex((s) => s.id === id);
@@ -911,6 +942,14 @@ function applyEventInPlace(
         if (viewMode !== undefined) session.viewMode = viewMode;
         const effort = sanitizeReasoningEffort(payload.effort);
         if (effort !== undefined) session.effort = effort;
+        if ('providerSessionId' in payload) {
+          const providerSessionId = asString(payload.providerSessionId);
+          if (providerSessionId && providerSessionId.trim() !== '') {
+            session.providerSessionId = providerSessionId;
+          } else {
+            delete session.providerSessionId;
+          }
+        }
       }
       break;
     }
@@ -950,14 +989,19 @@ function applyEventInPlace(
       const nextModel = asString(payload.model);
       const nextEffort = sanitizeReasoningEffort(payload.effort);
       if (session && (nextModel || nextEffort !== undefined)) {
+        const cliProvider = sanitizeCliProvider(payload.cliProvider);
+        const modelChanged = Boolean(nextModel && nextModel !== session.model);
+        const providerChanged = Boolean(cliProvider && cliProvider !== session.cliProvider);
         if (nextModel) {
           session.model = nextModel;
         }
         if (nextEffort !== undefined) {
           session.effort = nextEffort;
         }
-        const cliProvider = sanitizeCliProvider(payload.cliProvider);
         if (cliProvider) session.cliProvider = cliProvider;
+        if (modelChanged || providerChanged) {
+          delete session.providerSessionId;
+        }
         if (asString(payload.state)) session.state = asString(payload.state)!;
         session.time = asString(payload.time) ?? shortTime;
 
@@ -1028,8 +1072,13 @@ function applyEventInPlace(
         payload.item && typeof payload.item === 'object'
           ? asRecord(payload.item)
           : payload;
+      const clonedItem = structuredClone(raw);
+      delete clonedItem.sessionId;
+      if (clonedItem.k === 'tool' && typeof raw.ok === 'boolean') {
+        clonedItem.ok = raw.ok;
+      }
       const item = {
-        ...structuredClone(raw),
+        ...clonedItem,
         id: asString(raw.id) ?? `tr-${sessionId}-${event.seq}`,
         ts: asString(raw.ts) ?? event.ts,
       } as TranscriptItem;
@@ -1588,14 +1637,27 @@ function applyEventInPlace(
           payload.run && typeof payload.run === 'object'
             ? asRecord(payload.run)
             : payload;
-        const run: ScheduleRun = {
-          id: asString(raw.id) ?? `run-${event.entityId}-${event.seq}`,
-          time: asString(raw.time) ?? shortTime,
-          st: (asString(raw.st) as ScheduleRunStatus | undefined) ?? 'ok',
-          sum: asString(raw.sum) ?? '',
-          thread: asString(raw.thread),
-        };
-        schedule.runs.unshift(run);
+        const runId = asString(raw.id) ?? `run-${event.entityId}-${event.seq}`;
+        const existingIdx = schedule.runs.findIndex((r) => r.id === runId);
+        if (existingIdx >= 0) {
+          const prev = schedule.runs[existingIdx];
+          schedule.runs[existingIdx] = {
+            ...prev,
+            time: asString(raw.time) ?? prev.time,
+            st: (asString(raw.st) as ScheduleRunStatus | undefined) ?? prev.st,
+            sum: asString(raw.sum) ?? prev.sum,
+            thread: asString(raw.thread) ?? prev.thread,
+          };
+        } else {
+          const run: ScheduleRun = {
+            id: runId,
+            time: asString(raw.time) ?? shortTime,
+            st: (asString(raw.st) as ScheduleRunStatus | undefined) ?? 'ok',
+            sum: asString(raw.sum) ?? '',
+            thread: asString(raw.thread),
+          };
+          schedule.runs.unshift(run);
+        }
       }
       break;
     }
@@ -2015,6 +2077,7 @@ function applyEventInPlace(
         state.devices.push(device);
       }
       syncAccountsFromDevices(state, beforeAccounts, false);
+      reconcileSelectedModels(state);
       break;
     }
 
@@ -2068,6 +2131,7 @@ function applyEventInPlace(
       }
       if (affectsAccounts) {
         syncAccountsFromDevices(state, beforeAccounts, false);
+        reconcileSelectedModels(state);
       }
       break;
     }
@@ -2076,6 +2140,7 @@ function applyEventInPlace(
       const beforeAccounts = detectOnlineAccounts(state.devices);
       state.devices = state.devices.filter((d) => d.id !== event.entityId);
       syncAccountsFromDevices(state, beforeAccounts, false);
+      reconcileSelectedModels(state);
       break;
     }
 
@@ -2163,6 +2228,13 @@ function applyEventInPlace(
         state.settings as unknown as Record<string, unknown>,
         sanitizedPatch,
       );
+      if (
+        'hiddenAgents' in sanitizedPatch ||
+        'hiddenModels' in sanitizedPatch ||
+        'accounts' in sanitizedPatch
+      ) {
+        reconcileSelectedModels(state);
+      }
       break;
     }
 
@@ -2199,6 +2271,9 @@ function applyEventInPlace(
         cost: Math.max(0, cost),
       };
       state.usageLogs.unshift(log);
+      if (state.usageLogs.length > MAX_USAGE_LOGS) {
+        state.usageLogs.length = MAX_USAGE_LOGS;
+      }
 
       const hour = asNumber(payload.hour) ?? deterministicHour(event.ts);
       if (hour !== null && hour >= 0 && hour < state.hourlyTokensK.length) {

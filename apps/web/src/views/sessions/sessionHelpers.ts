@@ -8,6 +8,7 @@ import type {
   WorkspaceSnapshot,
 } from '@dynamic/protocol';
 import { getAsksOf } from '../chat/chatHelpers';
+import { formatToolDisplay } from '../../utils/toolFormat';
 
 const DEFAULT_EFFORT_LEVELS: ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh'];
 
@@ -315,9 +316,11 @@ export function summarizeWorkSteps(
           (e.item.k === 'tool' && e.item.running) || (e.item.k === 'cmd' && e.item.running),
       );
     if (runningEntry?.item.k === 'tool') {
-      activeLabel = `${runningEntry.item.verb} ${runningEntry.item.arg}`;
+      const formatted = formatToolDisplay(runningEntry.item.verb, runningEntry.item.arg);
+      activeLabel = formatted.arg ? `${formatted.verb} ${formatted.arg}` : formatted.verb;
     } else if (runningEntry?.item.k === 'cmd') {
-      activeLabel = runningEntry.item.command;
+      const formatted = formatToolDisplay('Run', runningEntry.item.command);
+      activeLabel = formatted.arg ? `${formatted.verb} ${formatted.arg}` : formatted.verb;
     }
   }
 

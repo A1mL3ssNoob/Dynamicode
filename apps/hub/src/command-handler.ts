@@ -187,14 +187,16 @@ function resolveAuthenticatedVisibleModel(snapshot: WorkspaceSnapshot): ModelDef
   if (visible.length === 0) return null;
 
   const accounts = snapshot.cliAccounts ?? [];
-  const authProviders = new Set(
-    accounts.filter((a) => a.authenticated === true).map((a) => a.provider),
-  );
-  const candidates =
-    authProviders.size > 0
-      ? visible.filter((m) => authProviders.has(resolveProviderForModel(m.id, snapshot.models)))
-      : visible;
-  const pool = candidates.length > 0 ? candidates : visible;
+  let pool: ModelDefinition[];
+  if (accounts.length > 0) {
+    const authProviders = new Set(
+      accounts.filter((a) => a.authenticated === true).map((a) => a.provider),
+    );
+    pool = visible.filter((m) => authProviders.has(resolveProviderForModel(m.id, snapshot.models)));
+    if (pool.length === 0) return null;
+  } else {
+    pool = visible;
+  }
 
   const preferred = snapshot.settings.mainModel;
   if (preferred) {
@@ -362,12 +364,36 @@ const PROVIDER_DISPLAY_LABEL: Record<CliProviderKind, string> = {
   acp: 'ACP Agent',
 };
 
-interface ActiveTurnMetadata {
+export type TurnAbortReason = 'stop' | 'pause' | 'delete' | 'shutdown' | 'superseded';
+
+interface BufferedToolState {
+  callId: string;
+  verb: string;
+  arg: string;
+  done: boolean;
+  ok?: boolean;
+  out?: string;
+  diff?: Extract<CliStreamChunk, { kind: 'tool_end' }>['diff'];
+}
+
+interface ActiveTurnState {
+  turnId: string;
   sessionId: string;
   channelId?: string;
   model?: string;
   effort?: ReasoningEffort;
   startedAt: string;
+  updatedAt: string;
+  phase: TurnPhase;
+  detail?: string;
+  toolName?: string;
+  error?: string;
+  controller: AbortController;
+  abortReason?: TurnAbortReason;
+  thinking: string;
+  thinkingRedacted: boolean;
+  text: string;
+  tools: BufferedToolState[];
 }
 
 export class CommandHandler {
@@ -383,9 +409,8 @@ export class CommandHandler {
     provider: CodingAgentProvider,
   ) => Promise<CodingAgentUpdateResult>;
   private readonly broadcastFn?: (message: WsServerMessage) => void;
-  private readonly activeTurnAborts = new Map<string, AbortController>();
-  private readonly activeTurnMeta = new Map<string, ActiveTurnMetadata>();
-  private readonly providerSessionIds = new Map<string, string>();
+  private readonly activeTurns = new Map<string, ActiveTurnState>();
+  private readonly inFlightTurns = new Set<Promise<unknown>>();
 
   constructor(options: CommandHandlerOptions) {
     this.kernel = options.kernel;
@@ -400,25 +425,151 @@ export class CommandHandler {
     this.broadcastFn = options.broadcast;
   }
 
-  dispose(): void {
-    for (const [sessionId, controller] of this.activeTurnAborts) {
-      controller.abort();
-      this.activeTurnAborts.delete(sessionId);
-    }
-    this.activeTurnMeta.clear();
+  private trackInFlight<T>(promise: Promise<T>): Promise<T> {
+    this.inFlightTurns.add(promise);
+    void promise.finally(() => {
+      this.inFlightTurns.delete(promise);
+    });
+    return promise;
   }
 
-  private emitTurnStatus(params: {
-    sessionId: string;
-    channelId?: string;
-    phase: TurnPhase;
-    detail?: string;
-    model?: string;
-    effort?: ReasoningEffort;
-    toolName?: string;
-    startedAt: string;
-    error?: string;
-  }): void {
+  /**
+   * Aborts all active turns and awaits settlement (up to `timeoutMs`, default 2500ms)
+   * so partial chunks and final statuses flush cleanly to SQLite before shutdown or reset.
+   */
+  async abortAllActiveTurns(
+    options: {
+      reason?: TurnAbortReason;
+      timeoutMs?: number;
+      clearProviderSessions?: boolean;
+    } = {},
+  ): Promise<void> {
+    const reason = options.reason ?? 'shutdown';
+    const timeoutMs = options.timeoutMs ?? 2500;
+    const sessionIds = Array.from(this.activeTurns.keys());
+    for (const sessionId of sessionIds) {
+      this.abortActiveSessionTurn(sessionId, reason, reason !== 'shutdown');
+    }
+
+    if (this.inFlightTurns.size > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.allSettled(Array.from(this.inFlightTurns)),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, timeoutMs);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+    this.activeTurns.clear();
+  }
+
+  async dispose(): Promise<void> {
+    await this.abortAllActiveTurns({ reason: 'shutdown', timeoutMs: 2500 });
+  }
+
+  /**
+   * Returns replay frames (`ws:turn.status` + accumulated `ws:session.chunk` frames for
+   * thinking, tools, and text) for all currently active turns so newly connected or
+   * reconnected Web clients immediately restore mid-turn progress without going blank.
+   */
+  getActiveTurnReplayFrames(): WsServerMessage[] {
+    const frames: WsServerMessage[] = [];
+    for (const state of this.activeTurns.values()) {
+      frames.push({
+        type: 'ws:turn.status',
+        sessionId: state.sessionId,
+        ...(state.channelId ? { channelId: state.channelId } : {}),
+        phase: state.phase,
+        ...(state.detail ? { detail: state.detail } : {}),
+        ...(state.model ? { model: state.model } : {}),
+        ...(state.effort ? { effort: state.effort } : {}),
+        ...(state.toolName ? { toolName: state.toolName } : {}),
+        startedAt: state.startedAt,
+        updatedAt: state.updatedAt,
+        ...(state.error ? { error: state.error } : {}),
+      });
+
+      if (state.thinking.length > 0 || state.thinkingRedacted) {
+        frames.push({
+          type: 'ws:session.chunk',
+          sessionId: state.sessionId,
+          chunk: {
+            kind: 'thinking',
+            text: state.thinking,
+            ...(state.thinkingRedacted ? { redacted: true } : {}),
+          },
+        });
+      }
+
+      for (const tool of state.tools) {
+        frames.push({
+          type: 'ws:session.chunk',
+          sessionId: state.sessionId,
+          chunk: {
+            kind: 'tool_start',
+            callId: tool.callId,
+            verb: tool.verb,
+            arg: tool.arg,
+          },
+        });
+        if (tool.done) {
+          frames.push({
+            type: 'ws:session.chunk',
+            sessionId: state.sessionId,
+            chunk: {
+              kind: 'tool_end',
+              callId: tool.callId,
+              ok: tool.ok ?? true,
+              ...(tool.out !== undefined ? { out: tool.out } : {}),
+              ...(tool.diff !== undefined ? { diff: tool.diff } : {}),
+            },
+          });
+        }
+      }
+
+      if (state.text.length > 0) {
+        frames.push({
+          type: 'ws:session.chunk',
+          sessionId: state.sessionId,
+          chunk: {
+            kind: 'text',
+            text: state.text,
+          },
+        });
+      }
+    }
+    return frames;
+  }
+
+  private emitTurnStatus(
+    params: {
+      sessionId: string;
+      channelId?: string;
+      phase: TurnPhase;
+      detail?: string;
+      model?: string;
+      effort?: ReasoningEffort;
+      toolName?: string;
+      startedAt: string;
+      error?: string;
+    },
+    turnState?: ActiveTurnState,
+  ): void {
+    const updatedAt = new Date().toISOString();
+    const target = turnState ?? this.activeTurns.get(params.sessionId);
+    if (target && (!turnState || this.activeTurns.get(params.sessionId)?.turnId === turnState.turnId)) {
+      target.phase = params.phase;
+      target.detail = params.detail;
+      target.toolName = params.toolName;
+      target.error = params.error;
+      target.updatedAt = updatedAt;
+    }
+
     this.broadcastFn?.({
       type: 'ws:turn.status',
       sessionId: params.sessionId,
@@ -429,106 +580,199 @@ export class CommandHandler {
       ...(params.effort ? { effort: params.effort } : {}),
       ...(params.toolName ? { toolName: params.toolName } : {}),
       startedAt: params.startedAt,
-      updatedAt: new Date().toISOString(),
+      updatedAt,
       ...(params.error ? { error: params.error } : {}),
     });
   }
 
-  private abortActiveSessionTurn(sessionId: string, emitAborted = true): void {
-    const controller = this.activeTurnAborts.get(sessionId);
-    if (controller) {
-      controller.abort();
-      this.activeTurnAborts.delete(sessionId);
+  private abortActiveSessionTurn(
+    sessionId: string,
+    reason: TurnAbortReason = 'stop',
+    emitAborted = true,
+  ): void {
+    const state = this.activeTurns.get(sessionId);
+    if (state) {
+      state.abortReason = reason;
+      this.activeTurns.delete(sessionId);
+      state.controller.abort();
     }
     this.workerHub.cancelJob(undefined, sessionId);
-    const meta = this.activeTurnMeta.get(sessionId);
-    if (meta && emitAborted) {
-      this.activeTurnMeta.delete(sessionId);
+    if (state && emitAborted) {
       this.emitTurnStatus({
         sessionId,
-        channelId: meta.channelId,
+        channelId: state.channelId,
         phase: 'aborted',
-        detail: '已停止执行',
-        model: meta.model,
-        effort: meta.effort,
-        startedAt: meta.startedAt,
+        detail: reason === 'pause' ? '已暂停执行' : '已停止执行',
+        model: state.model,
+        effort: state.effort,
+        startedAt: state.startedAt,
       });
     }
   }
 
+  private registerActiveTurn(params: {
+    sessionId: string;
+    channelId?: string;
+    model?: string;
+    effort?: ReasoningEffort;
+    startedAt: string;
+    initialPhase?: TurnPhase;
+    initialDetail?: string;
+  }): ActiveTurnState {
+    // Supersede any existing active turn on this session cleanly (CAS)
+    if (this.activeTurns.has(params.sessionId)) {
+      this.abortActiveSessionTurn(params.sessionId, 'superseded', false);
+    }
+
+    const state: ActiveTurnState = {
+      turnId: slugId('turn'),
+      sessionId: params.sessionId,
+      channelId: params.channelId,
+      model: params.model,
+      effort: params.effort,
+      startedAt: params.startedAt,
+      updatedAt: params.startedAt,
+      phase: params.initialPhase ?? 'queued',
+      detail: params.initialDetail,
+      controller: new AbortController(),
+      thinking: '',
+      thinkingRedacted: false,
+      text: '',
+      tools: [],
+    };
+    this.activeTurns.set(params.sessionId, state);
+    return state;
+  }
+
   private mapChunkToTurnStatus(
     chunk: CliStreamChunk,
-    meta: ActiveTurnMetadata,
+    meta: ActiveTurnState,
   ): void {
+    // Ignore late chunks from superseded or aborted turns
+    if (this.activeTurns.get(meta.sessionId)?.turnId !== meta.turnId) {
+      return;
+    }
+
     switch (chunk.kind) {
       case 'thinking': {
-        if (
-          chunk.text.trim().length > 0 ||
-          (chunk as { redacted?: boolean }).redacted === true
-        ) {
-          this.emitTurnStatus({
-            sessionId: meta.sessionId,
-            channelId: meta.channelId,
-            phase: 'thinking',
-            detail: '模型思考中…',
-            model: meta.model,
-            effort: meta.effort,
-            startedAt: meta.startedAt,
-          });
+        const redacted = (chunk as { redacted?: boolean }).redacted === true;
+        if (redacted) {
+          meta.thinkingRedacted = true;
+        }
+        if (chunk.text.length > 0 && (meta.thinking.length > 0 || chunk.text.trim().length > 0)) {
+          meta.thinking += chunk.text;
+        }
+        if (chunk.text.trim().length > 0 || redacted) {
+          this.emitTurnStatus(
+            {
+              sessionId: meta.sessionId,
+              channelId: meta.channelId,
+              phase: 'thinking',
+              detail: '模型思考中…',
+              model: meta.model,
+              effort: meta.effort,
+              startedAt: meta.startedAt,
+            },
+            meta,
+          );
         }
         return;
       }
       case 'tool_start': {
         const toolName = chunk.verb || chunk.callId;
-        this.emitTurnStatus({
-          sessionId: meta.sessionId,
-          channelId: meta.channelId,
-          phase: 'tool_calling',
-          toolName,
-          detail: `正在调用工具：${toolName}`,
-          model: meta.model,
-          effort: meta.effort,
-          startedAt: meta.startedAt,
-        });
-        return;
-      }
-      case 'tool_end': {
-        this.emitTurnStatus({
-          sessionId: meta.sessionId,
-          channelId: meta.channelId,
-          phase: 'waiting_model',
-          detail: '工具执行完成，等待模型继续…',
-          model: meta.model,
-          effort: meta.effort,
-          startedAt: meta.startedAt,
-        });
-        return;
-      }
-      case 'text': {
-        if (chunk.text.trim().length > 0) {
-          this.emitTurnStatus({
+        const existing = meta.tools.find((t) => t.callId === chunk.callId);
+        if (existing) {
+          existing.verb = chunk.verb;
+          existing.arg = chunk.arg;
+        } else {
+          meta.tools.push({
+            callId: chunk.callId,
+            verb: chunk.verb,
+            arg: chunk.arg,
+            done: false,
+          });
+        }
+        this.emitTurnStatus(
+          {
             sessionId: meta.sessionId,
             channelId: meta.channelId,
-            phase: 'streaming',
-            detail: '正在输出回复…',
+            phase: 'tool_calling',
+            toolName,
+            detail: `正在调用工具：${toolName}`,
             model: meta.model,
             effort: meta.effort,
             startedAt: meta.startedAt,
+          },
+          meta,
+        );
+        return;
+      }
+      case 'tool_end': {
+        const existing = meta.tools.find((t) => t.callId === chunk.callId);
+        if (existing) {
+          existing.done = true;
+          existing.ok = chunk.ok;
+          existing.out = chunk.out;
+          existing.diff = chunk.diff;
+        } else {
+          meta.tools.push({
+            callId: chunk.callId,
+            verb: 'Tool',
+            arg: chunk.callId,
+            done: true,
+            ok: chunk.ok,
+            out: chunk.out,
+            diff: chunk.diff,
           });
+        }
+        this.emitTurnStatus(
+          {
+            sessionId: meta.sessionId,
+            channelId: meta.channelId,
+            phase: 'waiting_model',
+            detail: '工具执行完成，等待模型继续…',
+            model: meta.model,
+            effort: meta.effort,
+            startedAt: meta.startedAt,
+          },
+          meta,
+        );
+        return;
+      }
+      case 'text': {
+        if (chunk.text.length > 0) {
+          meta.text += chunk.text;
+        }
+        if (chunk.text.trim().length > 0) {
+          this.emitTurnStatus(
+            {
+              sessionId: meta.sessionId,
+              channelId: meta.channelId,
+              phase: 'streaming',
+              detail: '正在输出回复…',
+              model: meta.model,
+              effort: meta.effort,
+              startedAt: meta.startedAt,
+            },
+            meta,
+          );
         }
         return;
       }
       case 'error': {
-        this.emitTurnStatus({
-          sessionId: meta.sessionId,
-          channelId: meta.channelId,
-          phase: 'failed',
-          detail: chunk.message,
-          error: chunk.message,
-          model: meta.model,
-          effort: meta.effort,
-          startedAt: meta.startedAt,
-        });
+        this.emitTurnStatus(
+          {
+            sessionId: meta.sessionId,
+            channelId: meta.channelId,
+            phase: 'failed',
+            detail: chunk.message,
+            error: chunk.message,
+            model: meta.model,
+            effort: meta.effort,
+            startedAt: meta.startedAt,
+          },
+          meta,
+        );
         return;
       }
       default:
@@ -550,14 +794,16 @@ export class CommandHandler {
       sandboxOverride?: SandboxMode;
     },
   ): void {
-    void this.runSessionTurn(
-      sessionId,
-      prompt,
-      actor,
-      projectOverride,
-      includeChatSummary,
-      effortOverride,
-      turnContext,
+    void this.trackInFlight(
+      this.runSessionTurn(
+        sessionId,
+        prompt,
+        actor,
+        projectOverride,
+        includeChatSummary,
+        effortOverride,
+        turnContext,
+      ),
     ).catch(() => {
       // Errors are surfaced via session/thread events; avoid unhandled rejections
     });
@@ -678,7 +924,7 @@ export class CommandHandler {
         const mainSessionId = channelId === 'main' ? 'main' : `main-${channelId}`;
         const targetProvider = resolveProviderForModel(chosenModel.id, snapshot.models);
         const targetEffort = resolveModelEffort(
-          parseReasoningEffort(payload.effort) ?? snapshot.settings.mainEffort ?? 'high',
+          parseReasoningEffort(payload.effort) ?? snapshot.settings.mainEffort ?? 'medium',
           chosenModel.supportedEfforts,
         );
         const targetDevice = resolveDefaultDeviceId(snapshot);
@@ -889,9 +1135,9 @@ export class CommandHandler {
         };
 
         if (asBoolean(payload.awaitTurn) === true) {
-          await runMainBotTurn();
+          await this.trackInFlight(runMainBotTurn());
         } else {
-          void runMainBotTurn().catch(() => {
+          void this.trackInFlight(runMainBotTurn()).catch(() => {
             // Errors are surfaced via chat/session events
           });
         }
@@ -1409,9 +1655,8 @@ export class CommandHandler {
       case 'session.create': {
         const snapshot = this.kernel.getSnapshot();
         const prompt = asString(payload.prompt)?.trim() ?? '';
-        const model =
-          asString(payload.model) ??
-          (snapshot.settings.mainModel || snapshot.models[0]?.id || '');
+        const fallbackModel = resolveAuthenticatedVisibleModel(snapshot);
+        const model = asString(payload.model) ?? fallbackModel?.id ?? '';
         if (!model) {
           const msg = '尚未登录任何原生 CLI，请先前往「设置 → 账号与原生 CLI」登录';
           return { ok: false, error: msg, toast: msg };
@@ -1427,7 +1672,7 @@ export class CommandHandler {
           resolveProviderForModel(model, snapshot.models);
         const modelDef = snapshot.models.find((m) => m.id === model);
         const requestedEffort =
-          parseReasoningEffort(payload.effort) ?? snapshot.settings.mainEffort ?? 'high';
+          parseReasoningEffort(payload.effort) ?? snapshot.settings.mainEffort ?? 'medium';
         const resolvedEffort = resolveModelEffort(requestedEffort, modelDef?.supportedEfforts);
 
         const initialTranscript: TranscriptItem[] = prompt
@@ -1541,7 +1786,11 @@ export class CommandHandler {
           { dispatch: false },
         );
 
-        const reqEffort = parseReasoningEffort(payload.effort);
+        const reqEffortRaw = parseReasoningEffort(payload.effort);
+        const sessionModelDef = snapshot.models.find((m) => m.id === session.model);
+        const reqEffort = reqEffortRaw
+          ? resolveModelEffort(reqEffortRaw, sessionModelDef?.supportedEfforts)
+          : undefined;
         await this.kernel.commitEvent(
           {
             type: 'session.updated',
@@ -1614,7 +1863,7 @@ export class CommandHandler {
       case 'session.pause': {
         const id = asString(payload.id);
         if (!id) return { ok: false, error: '缺少会话 ID' };
-        this.abortActiveSessionTurn(id, true);
+        this.abortActiveSessionTurn(id, 'pause', true);
 
         await this.kernel.commitEvent(
           {
@@ -1649,7 +1898,7 @@ export class CommandHandler {
       case 'session.stop': {
         const id = asString(payload.id);
         if (!id) return { ok: false, error: '缺少会话 ID' };
-        this.abortActiveSessionTurn(id, true);
+        this.abortActiveSessionTurn(id, 'stop', true);
 
         await this.kernel.commitEvent(
           {
@@ -1794,7 +2043,7 @@ export class CommandHandler {
       case 'session.delete': {
         const id = asString(payload.id);
         if (!id) return { ok: false, error: '缺少会话 ID' };
-        this.abortActiveSessionTurn(id, true);
+        this.abortActiveSessionTurn(id, 'delete', true);
 
         await this.kernel.commitEvent(
           {
@@ -2305,15 +2554,18 @@ export class CommandHandler {
         const schedule = snapshot.schedules.find((s) => s.id === id);
         if (!schedule) return { ok: false, error: `未找到定时任务 ${id}` };
 
-        if (snapshot.models.length === 0) {
+        const authFallback = resolveAuthenticatedVisibleModel(snapshot);
+        const visibleModels = filterVisibleWorkspaceModels(snapshot);
+        const scheduleModelDef = schedule.model
+          ? visibleModels.find((m) => m.id === schedule.model)
+          : undefined;
+        const chosenModel = scheduleModelDef ?? authFallback;
+        if (!chosenModel) {
           const msg = '尚未登录任何原生 CLI，无法运行定时任务';
           return { ok: false, error: msg, toast: msg };
         }
 
-        const validModel =
-          schedule.model && snapshot.models.some((m) => m.id === schedule.model)
-            ? schedule.model
-            : snapshot.settings.mainModel || snapshot.models[0].id;
+        const validModel = chosenModel.id;
         const deviceId = resolveDefaultDeviceId(snapshot, schedule.device);
         const cliProvider = resolveProviderForModel(validModel, snapshot.models);
         const threadId = `T-${snapshot.counters.nextThread}`;
@@ -2365,10 +2617,13 @@ export class CommandHandler {
           { dispatch: false },
         );
 
-        const schedRunEffort =
+        const schedRunEffort = resolveModelEffort(
           parseReasoningEffort(payload.effort) ??
-          schedule.effort ??
-          snapshot.settings.mainEffort;
+            schedule.effort ??
+            snapshot.settings.mainEffort ??
+            'medium',
+          chosenModel.supportedEfforts,
+        );
 
         await this.kernel.commitEvent(
           {
@@ -2429,15 +2684,48 @@ export class CommandHandler {
             effort: schedRunEffort,
             startedAt,
           });
+          const executeScheduleTurn = async (): Promise<void> => {
+            const turnRes = await this.runSessionTurn(
+              sessionId,
+              schedule.prompt,
+              actor,
+              undefined,
+              true,
+              schedRunEffort,
+              {
+                channelId: schedule.channel || 'main',
+                startedAt,
+              },
+            );
+            const finalSt: 'ok' | 'fail' = turnRes.ok ? 'ok' : 'fail';
+            const finalSum = turnRes.ok
+              ? (turnRes.text?.trim().slice(0, 80) || `线程 ${threadId} 执行完成`)
+              : (turnRes.error || `线程 ${threadId} 执行失败`);
+            await this.kernel.commitEvent(
+              {
+                type: 'schedule.run.recorded',
+                actor: SYSTEM_ACTOR,
+                entityType: 'schedule',
+                entityId: id,
+                payload: {
+                  run: {
+                    id: runId,
+                    time: shortNow(),
+                    st: finalSt,
+                    sum: finalSum,
+                    thread: threadId,
+                  },
+                },
+              },
+              { dispatch: false },
+            );
+          };
+
           if (asBoolean(payload.awaitTurn) === true) {
-            await this.runSessionTurn(sessionId, schedule.prompt, actor, undefined, true, schedRunEffort, {
-              channelId: schedule.channel || 'main',
-              startedAt,
-            });
+            await this.trackInFlight(executeScheduleTurn());
           } else {
-            this.scheduleBackgroundTurn(sessionId, schedule.prompt, actor, undefined, true, schedRunEffort, {
-              channelId: schedule.channel || 'main',
-              startedAt,
+            void this.trackInFlight(executeScheduleTurn()).catch(() => {
+              // Errors are surfaced via session/schedule events
             });
           }
         }
@@ -2976,6 +3264,15 @@ export class CommandHandler {
           { dispatch: false },
         );
 
+        const protoModelDef = snapshot.models.find((m) => m.id === modelPick.modelId);
+        const protoEffort = resolveModelEffort(
+          parseReasoningEffort(payload.effort) ??
+            modelPick.effort ??
+            snapshot.settings.mainEffort ??
+            'medium',
+          protoModelDef?.supportedEfforts,
+        );
+
         await this.kernel.commitEvent(
           {
             type: 'session.created',
@@ -2994,6 +3291,7 @@ export class CommandHandler {
                 state: '等待编码执行',
                 cliProvider: modelPick.cliProvider,
                 sandbox: 'workspace-write',
+                ...(protoEffort ? { effort: protoEffort } : {}),
               },
               transcript: [
                 {
@@ -3025,9 +3323,9 @@ export class CommandHandler {
         if (this.autoDispatchJobs) {
           const codingPrompt = `请按照已确认的设计规范与原型实现以下页面：${pageNames}`;
           if (asBoolean(payload.awaitTurn) === true) {
-            await this.runSessionTurn(sessionId, codingPrompt, actor, projectId, true);
+            await this.runSessionTurn(sessionId, codingPrompt, actor, projectId, true, protoEffort);
           } else {
-            this.scheduleBackgroundTurn(sessionId, codingPrompt, actor, projectId, true);
+            this.scheduleBackgroundTurn(sessionId, codingPrompt, actor, projectId, true, protoEffort);
           }
         }
 
@@ -3318,6 +3616,9 @@ export class CommandHandler {
         });
 
         if (fetched.sourcesSucceeded.length > 0) {
+          if (Object.keys(fetched.modelPrices).length > 0) {
+            this.gatewayRegistry.updatePrices(fetched.modelPrices);
+          }
           await this.kernel.commitEvent(
             {
               type: 'benchmark.updated',
@@ -3386,6 +3687,7 @@ export class CommandHandler {
         const targetModel = chosenModel.id;
         const targetProvider = resolveProviderForModel(targetModel, latestSnap.models);
         const targetDevice = resolveDefaultDeviceId(latestSnap);
+        const researchEffort = resolveModelEffort('medium', chosenModel.supportedEfforts);
         const { prompt: researchPrompt } = buildMainBotBenchmarkPrompt(
           visibleModels,
           latestSnap.benchmarks,
@@ -3411,7 +3713,7 @@ export class CommandHandler {
                 state: '主 Bot 联网查证中',
                 cliProvider: targetProvider,
                 sandbox: 'workspace-write',
-                effort: 'medium',
+                ...(researchEffort ? { effort: researchEffort } : {}),
               },
               transcript: [
                 {
@@ -3425,14 +3727,26 @@ export class CommandHandler {
           { dispatch: false },
         );
 
-        this.emitTurnStatus({
+        const turnState = this.registerActiveTurn({
           sessionId: sid,
-          phase: 'queued',
-          detail: '主 Bot 已接收评测查证任务，正在准备启动…',
           model: targetModel,
-          effort: 'medium',
+          effort: researchEffort,
           startedAt,
+          initialPhase: 'queued',
+          initialDetail: '主 Bot 已接收评测查证任务，正在准备启动…',
         });
+
+        this.emitTurnStatus(
+          {
+            sessionId: sid,
+            phase: 'queued',
+            detail: '主 Bot 已接收评测查证任务，正在准备启动…',
+            model: targetModel,
+            effort: researchEffort,
+            startedAt,
+          },
+          turnState,
+        );
 
         const allowedIds = new Set(visibleModels.map((m) => m.id));
         const runResearch = async (): Promise<{
@@ -3440,33 +3754,29 @@ export class CommandHandler {
           addedCount: number;
           error?: string;
         }> => {
-          const meta: ActiveTurnMetadata = {
-            sessionId: sid,
-            model: targetModel,
-            effort: 'medium',
-            startedAt,
-          };
-          const controller = new AbortController();
-          this.activeTurnAborts.set(sid, controller);
-          this.activeTurnMeta.set(sid, meta);
-
           const providerLabel = PROVIDER_DISPLAY_LABEL[targetProvider] ?? targetProvider;
-          this.emitTurnStatus({
-            sessionId: sid,
-            phase: 'connecting',
-            detail: `正在启动 ${providerLabel} 进程…`,
-            model: targetModel,
-            effort: 'medium',
-            startedAt,
-          });
-          this.emitTurnStatus({
-            sessionId: sid,
-            phase: 'waiting_model',
-            detail: '已送达模型，等待首字响应…',
-            model: targetModel,
-            effort: 'medium',
-            startedAt,
-          });
+          this.emitTurnStatus(
+            {
+              sessionId: sid,
+              phase: 'connecting',
+              detail: `正在启动 ${providerLabel} 进程…`,
+              model: targetModel,
+              effort: researchEffort,
+              startedAt,
+            },
+            turnState,
+          );
+          this.emitTurnStatus(
+            {
+              sessionId: sid,
+              phase: 'waiting_model',
+              detail: '已送达模型，等待首字响应…',
+              model: targetModel,
+              effort: researchEffort,
+              startedAt,
+            },
+            turnState,
+          );
 
           const researchJob: WorkerJob = {
             id: slugId(`job-${sid}`),
@@ -3477,20 +3787,25 @@ export class CommandHandler {
             payload: {
               model: targetModel,
               provider: targetProvider,
-              effort: 'medium',
+              ...(researchEffort ? { effort: researchEffort } : {}),
               prompt: researchPrompt,
             },
           };
 
           try {
             const res = await this.workerHub.dispatchJob(targetDevice || 'auto', researchJob, {
-              signal: controller.signal,
+              signal: turnState.controller.signal,
               onChunk: (chunk) => {
-                this.mapChunkToTurnStatus(chunk, meta);
+                this.mapChunkToTurnStatus(chunk, turnState);
               },
             });
 
-            const wasAborted = controller.signal.aborted;
+            const abortReason = turnState.abortReason;
+            if (abortReason === 'delete' || abortReason === 'superseded') {
+              return { ok: false, addedCount: 0, error: '已取消' };
+            }
+
+            const wasAborted = turnState.controller.signal.aborted;
             const dataRec = asRecord(res.data);
             const rawChunks = extractChunksFromWorkerData(res.data);
             const chunks = rawChunks.filter((ch) => {
@@ -3528,24 +3843,37 @@ export class CommandHandler {
             }
 
             if (wasAborted) {
-              await this.kernel.commitEvent(
-                {
-                  type: 'session.updated',
-                  actor,
-                  entityType: 'session',
-                  entityId: sid,
-                  payload: { status: 'done', state: '已停止', time: now },
-                },
-                { dispatch: false },
-              );
-              if (this.activeTurnMeta.get(sid) === meta) {
-                this.activeTurnMeta.delete(sid);
+              if (abortReason === 'shutdown') {
+                await this.kernel.commitEvent(
+                  {
+                    type: 'session.updated',
+                    actor: SYSTEM_ACTOR,
+                    entityType: 'session',
+                    entityId: sid,
+                    payload: { status: 'fail', state: '服务重启中断', time: now },
+                  },
+                  { dispatch: false },
+                );
+              } else if (abortReason !== 'pause' && abortReason !== 'stop') {
+                await this.kernel.commitEvent(
+                  {
+                    type: 'session.updated',
+                    actor,
+                    entityType: 'session',
+                    entityId: sid,
+                    payload: { status: 'done', state: '已停止', time: now },
+                  },
+                  { dispatch: false },
+                );
+              }
+              if (this.activeTurns.get(sid)?.turnId === turnState.turnId) {
+                this.activeTurns.delete(sid);
                 this.emitTurnStatus({
                   sessionId: sid,
                   phase: 'aborted',
                   detail: '已停止执行',
                   model: targetModel,
-                  effort: 'medium',
+                  effort: researchEffort,
                   startedAt,
                 });
               }
@@ -3564,15 +3892,15 @@ export class CommandHandler {
                 },
                 { dispatch: false },
               );
-              if (this.activeTurnMeta.get(sid) === meta) {
-                this.activeTurnMeta.delete(sid);
+              if (this.activeTurns.get(sid)?.turnId === turnState.turnId) {
+                this.activeTurns.delete(sid);
                 this.emitTurnStatus({
                   sessionId: sid,
                   phase: 'failed',
                   detail: errMsg,
                   error: errMsg,
                   model: targetModel,
-                  effort: 'medium',
+                  effort: researchEffort,
                   startedAt,
                 });
               }
@@ -3626,31 +3954,28 @@ export class CommandHandler {
               { dispatch: false },
             );
 
-            if (this.activeTurnMeta.get(sid) === meta) {
-              this.activeTurnMeta.delete(sid);
+            if (this.activeTurns.get(sid)?.turnId === turnState.turnId) {
+              this.activeTurns.delete(sid);
               this.emitTurnStatus({
                 sessionId: sid,
                 phase: 'completed',
                 detail: finalStateText,
                 model: targetModel,
-                effort: 'medium',
+                effort: researchEffort,
                 startedAt,
               });
             }
 
             return { ok: true, addedCount: merged.addedCount };
           } finally {
-            if (this.activeTurnAborts.get(sid) === controller) {
-              this.activeTurnAborts.delete(sid);
-            }
-            if (this.activeTurnMeta.get(sid) === meta) {
-              this.activeTurnMeta.delete(sid);
+            if (this.activeTurns.get(sid)?.turnId === turnState.turnId) {
+              this.activeTurns.delete(sid);
             }
           }
         };
 
         if (asBoolean(payload.awaitTurn) === true) {
-          const researchOut = await runResearch();
+          const researchOut = await this.trackInFlight(runResearch());
           const latestBenches = this.kernel.getSnapshot().benchmarks;
           const summary = researchOut.ok
             ? `主 Bot 联网查证完成（补全 ${researchOut.addedCount} 条实测分数）`
@@ -3671,7 +3996,7 @@ export class CommandHandler {
           };
         }
 
-        void runResearch().catch(() => {
+        void this.trackInFlight(runResearch()).catch(() => {
           // Errors surfaced via session/turn.status events
         });
 
@@ -3768,35 +4093,21 @@ export class CommandHandler {
       case 'device.wake': {
         const id = asString(payload.id);
         if (!id) return { ok: false, error: '缺少设备 ID' };
-
-        await this.kernel.commitEvent(
-          {
-            type: 'device.status.updated',
-            actor,
-            entityType: 'device',
-            entityId: id,
-            payload: { status: 'online', latency: '18ms' },
-          },
-          { dispatch: false },
-        );
-        return { ok: true };
+        if (!this.workerHub.isWorkerConnected(id)) {
+          const msg = `设备 ${id} 当前未连接到 Hub，无法远程唤醒（请在该设备上启动 Worker）`;
+          return { ok: false, error: msg, toast: msg };
+        }
+        return { ok: true, toast: `设备 ${id} 已在线连接` };
       }
 
       case 'device.connect': {
         const id = asString(payload.id);
         if (!id) return { ok: false, error: '缺少设备 ID' };
-
-        await this.kernel.commitEvent(
-          {
-            type: 'device.status.updated',
-            actor,
-            entityType: 'device',
-            entityId: id,
-            payload: { status: 'online', latency: '12ms' },
-          },
-          { dispatch: false },
-        );
-        return { ok: true };
+        if (!this.workerHub.isWorkerConnected(id)) {
+          const msg = `设备 ${id} 未在线，请在目标机器运行 Worker 接入 Hub`;
+          return { ok: false, error: msg, toast: msg };
+        }
+        return { ok: true, toast: `设备 ${id} 已在线连接` };
       }
 
       case 'device.rescan': {
@@ -3867,18 +4178,11 @@ export class CommandHandler {
       case 'device.restart': {
         const id = asString(payload.id);
         if (!id) return { ok: false, error: '缺少设备 ID' };
-
-        await this.kernel.commitEvent(
-          {
-            type: 'device.status.updated',
-            actor,
-            entityType: 'device',
-            entityId: id,
-            payload: { status: 'online', uptime: '0m' },
-          },
-          { dispatch: false },
-        );
-        return { ok: true };
+        if (!this.workerHub.isWorkerConnected(id)) {
+          const msg = `设备 ${id} 当前离线，无法执行重启`;
+          return { ok: false, error: msg, toast: msg };
+        }
+        return { ok: true, toast: `设备 ${id} 在线运行正常` };
       }
 
       case 'device.remove': {
@@ -4287,9 +4591,12 @@ export class CommandHandler {
           snapshot.settings,
           { automatic: false },
         );
-        if (rb.ok) {
-          this.integrationsGateway.updateSettings(rb.settings);
+        if (!rb.ok) {
+          const msg = rb.error ?? `无法回滚到 v${targetVersion}`;
+          return { ok: false, error: msg, toast: msg };
         }
+
+        this.integrationsGateway.updateSettings(rb.settings);
 
         await this.kernel.commitEvent(
           {
@@ -4336,6 +4643,33 @@ export class CommandHandler {
       sandboxOverride?: SandboxMode;
     },
   ): Promise<{ ok: boolean; text?: string; error?: string; aborted?: boolean }> {
+    return this.trackInFlight(
+      this.executeSessionTurn(
+        sessionId,
+        prompt,
+        actor,
+        projectOverride,
+        includeChatSummary,
+        effortOverride,
+        turnContext,
+      ),
+    );
+  }
+
+  private async executeSessionTurn(
+    sessionId: string,
+    prompt: string,
+    actor: EventActor,
+    projectOverride?: string,
+    includeChatSummary = false,
+    effortOverride?: ReasoningEffort,
+    turnContext?: {
+      channelId?: string;
+      startedAt?: string;
+      systemPromptOverride?: string;
+      sandboxOverride?: SandboxMode;
+    },
+  ): Promise<{ ok: boolean; text?: string; error?: string; aborted?: boolean }> {
     const snapshot = this.kernel.getSnapshot();
     const session = snapshot.sessions.find((s) => s.id === sessionId);
     if (!session) {
@@ -4363,28 +4697,35 @@ export class CommandHandler {
     const cliProvider = session.cliProvider ?? resolveProviderForModel(session.model, snapshot.models);
     const providerLabel = PROVIDER_DISPLAY_LABEL[cliProvider] ?? cliProvider;
 
-    const meta: ActiveTurnMetadata = {
+    const turnState = this.registerActiveTurn({
       sessionId,
       channelId,
       model: session.model,
       effort: resolvedEffort,
       startedAt,
-    };
-    const controller = new AbortController();
-    this.activeTurnAborts.set(sessionId, controller);
-    this.activeTurnMeta.set(sessionId, meta);
-
-    this.emitTurnStatus({
-      sessionId,
-      channelId,
-      phase: 'connecting',
-      detail: `正在启动 ${providerLabel} 进程…`,
-      model: session.model,
-      effort: resolvedEffort,
-      startedAt,
+      initialPhase: 'connecting',
+      initialDetail: `正在启动 ${providerLabel} 进程…`,
     });
 
-    const resumeSessionId = this.providerSessionIds.get(sessionId);
+    this.emitTurnStatus(
+      {
+        sessionId,
+        channelId,
+        phase: 'connecting',
+        detail: `正在启动 ${providerLabel} 进程…`,
+        model: session.model,
+        effort: resolvedEffort,
+        startedAt,
+      },
+      turnState,
+    );
+
+    // Read persistent providerSessionId from Session; only send systemPrompt on initial turn!
+    const resumeSessionId = session.providerSessionId;
+    const initialSystemPrompt = !resumeSessionId
+      ? (turnContext?.systemPromptOverride ?? channelContext.systemPrompt)
+      : undefined;
+
     const job: WorkerJob = {
       id: slugId(`job-${sessionId}`),
       kind: 'cli.turn',
@@ -4397,41 +4738,60 @@ export class CommandHandler {
         provider: cliProvider,
         ...(resolvedEffort ? { effort: resolvedEffort } : {}),
         prompt,
-        systemPrompt: turnContext?.systemPromptOverride ?? channelContext.systemPrompt,
+        ...(initialSystemPrompt ? { systemPrompt: initialSystemPrompt } : {}),
         ...(resumeSessionId ? { resumeSessionId } : {}),
       },
     };
 
-    this.emitTurnStatus({
-      sessionId,
-      channelId,
-      phase: 'waiting_model',
-      detail: '已送达模型，等待首字响应…',
-      model: session.model,
-      effort: resolvedEffort,
-      startedAt,
-    });
+    this.emitTurnStatus(
+      {
+        sessionId,
+        channelId,
+        phase: 'waiting_model',
+        detail: '已送达模型，等待首字响应…',
+        model: session.model,
+        effort: resolvedEffort,
+        startedAt,
+      },
+      turnState,
+    );
 
     let result;
     try {
       result = await this.workerHub.dispatchJob(session.device || 'auto', job, {
-        signal: controller.signal,
+        signal: turnState.controller.signal,
         onChunk: (chunk) => {
-          this.mapChunkToTurnStatus(chunk, meta);
+          this.mapChunkToTurnStatus(chunk, turnState);
         },
       });
-    } finally {
-      if (this.activeTurnAborts.get(sessionId) === controller) {
-        this.activeTurnAborts.delete(sessionId);
+    } catch (err) {
+      if (this.activeTurns.get(sessionId)?.turnId === turnState.turnId) {
+        this.activeTurns.delete(sessionId);
       }
+      throw err;
     }
 
-    const wasAborted = controller.signal.aborted;
+    const abortReason = turnState.abortReason;
+    const wasAborted = turnState.controller.signal.aborted;
+
+    // Deleted or superseded turns MUST NOT resurrect transcripts or overwrite newer turn state!
+    if (abortReason === 'delete' || abortReason === 'superseded') {
+      if (this.activeTurns.get(sessionId)?.turnId === turnState.turnId) {
+        this.activeTurns.delete(sessionId);
+      }
+      return { ok: false, aborted: true, error: result.error };
+    }
+
+    // Also guard if the session was removed concurrently while the turn was running
+    if (!this.kernel.getSnapshot().sessions.some((s) => s.id === sessionId)) {
+      if (this.activeTurns.get(sessionId)?.turnId === turnState.turnId) {
+        this.activeTurns.delete(sessionId);
+      }
+      return { ok: false, aborted: true, error: result.error };
+    }
+
     const dataRec = asRecord(result.data);
     const returnedProviderSid = asString(dataRec.providerSessionId);
-    if (returnedProviderSid) {
-      this.providerSessionIds.set(sessionId, returnedProviderSid);
-    }
     const rawChunks = extractChunksFromWorkerData(result.data);
     // Suppress empty/whitespace-only thinking chunks unless explicitly marked `redacted: true`
     const chunks = rawChunks.filter((ch) => {
@@ -4485,7 +4845,7 @@ export class CommandHandler {
           );
         }
 
-        if (includeChatSummary) {
+        if (includeChatSummary && !wasAborted) {
           for (const msg of projected.chatMessages) {
             await this.kernel.commitEvent(
               {
@@ -4569,22 +4929,69 @@ export class CommandHandler {
       }
     }
 
-    await this.kernel.commitEvent(
-      {
-        type: 'session.updated',
-        actor,
-        entityType: 'session',
-        entityId: sessionId,
-        payload: {
-          status: wasAborted ? 'done' : result.ok ? 'done' : 'fail',
-          state: wasAborted ? '已停止' : result.ok ? '已完成' : (result.error ?? '执行失败'),
-          time: now,
+    // Respect abortReason so `session.pause` NEVER gets overwritten to `'done'` and
+    // `session.stop` doesn't clobber its own `session.stopped` state!
+    if (abortReason === 'pause') {
+      if (returnedProviderSid) {
+        await this.kernel.commitEvent(
+          {
+            type: 'session.updated',
+            actor,
+            entityType: 'session',
+            entityId: sessionId,
+            payload: { providerSessionId: returnedProviderSid, time: now },
+          },
+          { dispatch: false },
+        );
+      }
+    } else if (abortReason === 'stop') {
+      if (returnedProviderSid) {
+        await this.kernel.commitEvent(
+          {
+            type: 'session.updated',
+            actor,
+            entityType: 'session',
+            entityId: sessionId,
+            payload: { providerSessionId: returnedProviderSid, time: now },
+          },
+          { dispatch: false },
+        );
+      }
+    } else if (abortReason === 'shutdown') {
+      await this.kernel.commitEvent(
+        {
+          type: 'session.updated',
+          actor: SYSTEM_ACTOR,
+          entityType: 'session',
+          entityId: sessionId,
+          payload: {
+            status: 'fail',
+            state: '服务重启中断',
+            time: now,
+            ...(returnedProviderSid ? { providerSessionId: returnedProviderSid } : {}),
+          },
         },
-      },
-      { dispatch: false },
-    );
+        { dispatch: false },
+      );
+    } else {
+      await this.kernel.commitEvent(
+        {
+          type: 'session.updated',
+          actor,
+          entityType: 'session',
+          entityId: sessionId,
+          payload: {
+            status: wasAborted ? 'done' : result.ok ? 'done' : 'fail',
+            state: wasAborted ? '已停止' : result.ok ? '已完成' : (result.error ?? '执行失败'),
+            time: now,
+            ...(returnedProviderSid ? { providerSessionId: returnedProviderSid } : {}),
+          },
+        },
+        { dispatch: false },
+      );
+    }
 
-    if (thread) {
+    if (thread && abortReason !== 'pause' && abortReason !== 'stop') {
       const latestThread = this.kernel
         .getSnapshot()
         .threads.find((t) => t.id === thread.id);
@@ -4607,8 +5014,15 @@ export class CommandHandler {
             entityType: 'thread',
             entityId: thread.id,
             payload: {
-              status: wasAborted ? 'done' : result.ok ? 'done' : 'fail',
-              progress: result.ok ? 1 : latestThread.progress,
+              status:
+                abortReason === 'shutdown'
+                  ? 'fail'
+                  : wasAborted
+                    ? 'done'
+                    : result.ok
+                      ? 'done'
+                      : 'fail',
+              progress: result.ok && !wasAborted ? 1 : latestThread.progress,
               ...(tokensLabel ? { tokens: tokensLabel } : {}),
               ...(cacheLabel ? { cache: cacheLabel } : {}),
             },
@@ -4618,9 +5032,9 @@ export class CommandHandler {
       }
     }
 
-    const stillTracked = this.activeTurnMeta.get(sessionId) === meta;
+    const stillTracked = this.activeTurns.get(sessionId)?.turnId === turnState.turnId;
     if (stillTracked) {
-      this.activeTurnMeta.delete(sessionId);
+      this.activeTurns.delete(sessionId);
       if (wasAborted) {
         this.emitTurnStatus({
           sessionId,

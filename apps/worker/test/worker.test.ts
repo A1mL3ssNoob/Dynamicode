@@ -12,6 +12,7 @@ import {
 } from '@dynamic/protocol';
 import {
   assertValidRepoRelativePath,
+  computeCpuPercentFromDeltas,
   detectLineEnding,
   discoverNodeCapabilities,
   execRun,
@@ -28,9 +29,11 @@ import {
   parsePosixDfOutput,
   parseWindowsLogicalDisksJson,
   PathTraversalError,
+  resetCpuSampleBaseline,
   resolveSafeRepoPath,
   resolveWorkerConfigFromEnv,
   sampleDiskVolumes,
+  sampleSystemMetrics,
   toRepoRelativePosix,
   WorkerCliRunner,
   WorkerDaemon,
@@ -228,6 +231,37 @@ describe('primitives/fs: fsRead, fsPatch, fsGlob', () => {
     await expect(fsPatch(root, '../outside.txt', 'nope')).rejects.toThrow(PathTraversalError);
     await expect(fsGlob(root, '../**/*')).rejects.toThrow(PathTraversalError);
   });
+
+  it('writes atomically via temp file + rename without leaving .tmp artifacts and blocks symlink escapes', async () => {
+    const root = await createTempDir('dynamic-atomic-');
+    const outsideDir = await createTempDir('dynamic-outside-');
+    const outsideFile = path.join(outsideDir, 'secret.txt');
+    await fs.writeFile(outsideFile, 'top-secret\n', 'utf8');
+
+    // Atomic create + overwrite should leave zero stray .tmp files
+    await fsPatch(root, 'config.json', '{"version":1}\n');
+    await fsPatch(root, 'config.json', '{"version":2}\n');
+    const entries = await fs.readdir(root);
+    expect(entries).toEqual(['config.json']);
+    expect((await fsRead(root, 'config.json')).content).toBe('{"version":2}\n');
+
+    // Symlink / junction pointing outside repoRoot must be blocked by realpathSync check
+    const linkDir = path.join(root, 'escaped-dir');
+    let symlinkCreated = false;
+    try {
+      await fs.symlink(outsideDir, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
+      symlinkCreated = true;
+    } catch {
+      symlinkCreated = false;
+    }
+
+    if (symlinkCreated) {
+      await expect(fsRead(root, 'escaped-dir/secret.txt')).rejects.toThrow(PathTraversalError);
+      await expect(fsPatch(root, 'escaped-dir/secret.txt', 'overwrite')).rejects.toThrow(
+        PathTraversalError,
+      );
+    }
+  });
 });
 
 describe('primitives/git: status, diff, commit, worktree', () => {
@@ -302,9 +336,42 @@ describe('primitives/exec: cross-platform execRun', () => {
     expect(res.ok).toBe(false);
     expect(res.aborted).toBe(true);
   }, 15_000);
+
+  it('truncates multi-byte UTF-8 CJK output cleanly without garbled replacement characters', async () => {
+    const res = await execRun({
+      command: process.execPath,
+      args: ['-e', 'process.stdout.write("你好世界动态代码平台测试输出")'],
+      maxOutputBytes: 10, // 3 UTF-8 bytes per CJK char -> fits exactly 3 chars (9 bytes), not a broken 4th char
+    });
+    expect(res.ok).toBe(true);
+    expect(res.truncated).toBe(true);
+    expect(res.stdout).toBe('你好世');
+    expect(res.stdout).not.toContain('\uFFFD');
+  }, 15_000);
 });
 
 describe('capabilities: multi-disk parsing & node discovery', () => {
+  it('computes CPU usage percentage from delta ticks instead of cumulative boot average', () => {
+    // Cumulative since boot would be 1750 / 11000 = 16%, but delta is 750 / 1000 = 75%!
+    expect(
+      computeCpuPercentFromDeltas({ busy: 1000, total: 10_000 }, { busy: 1750, total: 11_000 }),
+    ).toBe(75);
+    expect(
+      computeCpuPercentFromDeltas({ busy: 5000, total: 20_000 }, { busy: 5000, total: 21_000 }),
+    ).toBe(0);
+    expect(
+      computeCpuPercentFromDeltas({ busy: 100, total: 500 }, { busy: 100, total: 500 }),
+    ).toBe(0);
+
+    resetCpuSampleBaseline();
+    const first = sampleSystemMetrics();
+    const second = sampleSystemMetrics();
+    expect(first.cpu).toBeGreaterThanOrEqual(0);
+    expect(first.cpu).toBeLessThanOrEqual(100);
+    expect(second.cpu).toBeGreaterThanOrEqual(0);
+    expect(second.cpu).toBeLessThanOrEqual(100);
+  });
+
   it('parses Windows multi-drive JSON arrays and single-object responses accurately', () => {
     const gb = 1024 ** 3;
     // Multi-partition 3 TB Windows PC (unsorted input -> sorted by drive letter)
@@ -761,4 +828,123 @@ describe('WorkerDaemon: WebSocket RPC dispatch, explicit sandbox opt-in, reconne
 
     await daemon.stop();
   }, 15_000);
+
+  it('aborts orphaned CLI jobs on WS disconnect, disposes drivers on stop, guards double start(), emits ws:terminal.exit, and reconnects on pong timeout', async () => {
+    const root = await createTempDir('dynamic-hygiene-');
+    const sockets: MockWorkerSocket[] = [];
+    let cliSignalAborted = false;
+    let driverDisposed = false;
+
+    const slowCliDriver: CliProviderAdapter & { dispose(): void } = {
+      provider: 'claude',
+      probe: async () => ({
+        provider: 'claude',
+        installed: true,
+        supportsStreaming: true,
+        supportsResume: true,
+        supportsAcp: false,
+        defaultSandbox: 'workspace-write',
+      }),
+      runTurn: async (_req, _onChunk, signal) =>
+        new Promise((resolve) => {
+          const onAbort = (): void => {
+            cliSignalAborted = true;
+            resolve({ ok: false, text: '', error: 'aborted' });
+          };
+          if (signal?.aborted) {
+            onAbort();
+            return;
+          }
+          signal?.addEventListener('abort', onAbort, { once: true });
+        }),
+      dispose: () => {
+        driverDisposed = true;
+      },
+    };
+
+    const daemon = new WorkerDaemon({
+      hubUrl: 'ws://127.0.0.1:5173/ws/worker',
+      workerId: 'worker-hygiene-node',
+      defaultCwd: root,
+      reconnectInitialDelayMs: 50,
+      reconnectMaxDelayMs: 200,
+      heartbeatIntervalMs: 80,
+      cliRunner: new WorkerCliRunner({
+        gatewayOptions: { drivers: { claude: slowCliDriver } },
+      }),
+      capabilitiesOptions: { skipTailscale: true, skipCliAccounts: true, cliTimeoutMs: 1000 },
+      transportFactory: () => {
+        const sock = new MockWorkerSocket();
+        sockets.push(sock);
+        return sock;
+      },
+    });
+
+    // Guard double start() — second start() while connecting/connected must NOT open another socket
+    await daemon.start();
+    expect(sockets).toHaveLength(1);
+    const sock1 = sockets[0];
+    sock1.simulateOpen();
+    await daemon.start();
+    expect(sockets).toHaveLength(1);
+
+    // Verify natural shell exit emits ws:terminal.exit
+    const openRes = await daemon.executeJob({
+      id: 'job-term-exit-open',
+      kind: 'terminal.open',
+      repoPath: root,
+      payload: { ptyId: 'pty-exit-1' },
+    });
+    expect(openRes.ok).toBe(true);
+    const newline = process.platform === 'win32' ? '\r\n' : '\n';
+    await daemon.executeJob({
+      id: 'job-term-exit-cmd',
+      kind: 'terminal.input',
+      payload: { ptyId: 'pty-exit-1', data: `exit${newline}` },
+    });
+    await waitForCondition(
+      () => sock1.sent.some((m) => m.type === 'ws:terminal.exit' && m.ptyId === 'pty-exit-1'),
+      10_000,
+    );
+    const exitMsg = sock1.sent.find(
+      (m): m is Extract<WsClientMessage, { type: 'ws:terminal.exit' }> =>
+        m.type === 'ws:terminal.exit' && m.ptyId === 'pty-exit-1',
+    )!;
+    expect(exitMsg.exitCode).toBe(0);
+
+    // Start a long-running CLI job, then drop WS -> orphaned job MUST be aborted immediately!
+    sock1.simulateServerMessage({
+      type: 'ws:worker.job',
+      job: {
+        id: 'job-orphan-cli',
+        kind: 'cli.turn',
+        sessionId: 'sess-orphan',
+        repoPath: root,
+        payload: {
+          model: 'opus',
+          provider: 'claude',
+          prompt: 'Long running turn',
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    sock1.simulateDrop();
+    await waitForCondition(() => cliSignalAborted, 2000);
+    expect(cliSignalAborted).toBe(true);
+
+    // Reconnects automatically; then verify pong liveness timeout (> 2.5 * 80ms = 200ms) forces reconnect
+    await waitForCondition(() => sockets.length === 2, 2000);
+    const sock2 = sockets[1];
+    sock2.simulateOpen();
+
+    // Send no ws:pong on sock2 -> daemon should emit ws:ping, then force-close sock2 & open sock3
+    await waitForCondition(() => sock2.sent.some((m) => m.type === 'ws:ping'), 2000);
+    await waitForCondition(() => sock2.closed && sockets.length === 3, 2000);
+    expect(sock2.closed).toBe(true);
+
+    // Stopping daemon disposes native CLI driver cleanly
+    await daemon.stop();
+    expect(driverDisposed).toBe(true);
+    expect(daemon.getState()).toBe('stopped');
+  }, 20_000);
 });

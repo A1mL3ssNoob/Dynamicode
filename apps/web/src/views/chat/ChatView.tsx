@@ -13,6 +13,7 @@ import {
 import { isTurnActive, TurnStatusPill } from '../../components/TurnStatusPill';
 import { useApp } from '../../store/AppContext';
 import type { ClientTurnState } from '../../types/view-context';
+import { useSmartAutoScroll } from '../../utils/useSmartAutoScroll';
 import { CiChip, ReviewChip } from './AskCardView';
 import { ChatComposer } from './ChatComposer';
 import { ThreadStrip } from './ChatRightPanel';
@@ -419,15 +420,15 @@ export const ChatView: React.FC<ChatViewProps> = ({ channelId, snapshot }) => {
     }
   }, [channel, dispatchAction]);
 
-  // Stick scroll to bottom when switching channel, receiving messages, or streaming updates
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (el) {
-      el.scrollTop = el.scrollHeight;
-    }
-  }, [activeId, messages.length, ui.typingChannelId, turnPhaseKey, chatLiveStreamLen]);
+  const scrollTriggerKey = `${messages.length}:${ui.typingChannelId ?? ''}:${turnPhaseKey}:${chatLiveStreamLen}`;
+  const { showScrollToBottom, scrollToBottom, pinToBottom } = useSmartAutoScroll(
+    scrollRef,
+    scrollTriggerKey,
+    activeId,
+  );
 
   const handleSend = async (text: string) => {
+    pinToBottom();
     startOptimisticTurn(turnKey, {
       sessionId: turnKey,
       channelId: activeId,
@@ -530,11 +531,20 @@ export const ChatView: React.FC<ChatViewProps> = ({ channelId, snapshot }) => {
       />
 
       <div
-        ref={scrollRef}
-        className="main-body scroll thread"
-        data-scroll={`th-${activeId}`}
+        style={{
+          position: 'relative',
+          flex: 1,
+          minHeight: 0,
+          display: 'flex',
+          flexDirection: 'column',
+        }}
       >
-        <div className="thread-inner">
+        <div
+          ref={scrollRef}
+          className="main-body scroll thread"
+          data-scroll={`th-${activeId}`}
+        >
+          <div className="thread-inner">
           {messages.map((msg) => {
             switch (msg.k) {
               case 'day':
@@ -670,7 +680,19 @@ export const ChatView: React.FC<ChatViewProps> = ({ channelId, snapshot }) => {
               </div>
             </div>
           )}
+          </div>
         </div>
+
+        {showScrollToBottom && (
+          <button
+            type="button"
+            className="scroll-bottom-btn"
+            onClick={() => scrollToBottom('smooth')}
+          >
+            回到底部
+            <Icon name="down" size="xs" />
+          </button>
+        )}
       </div>
 
       {!rightPanel.chat && <ThreadStrip snapshot={snapshot} />}

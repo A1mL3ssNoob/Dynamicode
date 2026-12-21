@@ -27,6 +27,7 @@ import {
   type ModelCliProvider,
 } from '@dynamic/model-gateway';
 import {
+  DYNAMICODE_VERSION,
   WsClientMessageSchema,
   type CliAccountStatus,
   type EventActor,
@@ -40,7 +41,7 @@ import {
 import { CommandHandler, type LiveCatalogSyncSummary } from './command-handler.js';
 import { WorkerHub, type ConnectedWorkerInfo } from './worker-hub.js';
 
-export const HUB_VERSION = '0.1.4';
+export const HUB_VERSION = DYNAMICODE_VERSION;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -107,6 +108,8 @@ export interface HubServerOptions {
   disableLiveCatalogFetch?: boolean;
   /** Optional injectable Coding Agent updater override (for unit tests) */
   updateAgentCli?: (provider: CodingAgentProvider) => Promise<CodingAgentUpdateResult>;
+  /** Optional hook invoked on loopback `POST /api/admin/shutdown` instead of only calling `close()` */
+  onShutdownRequested?: () => void | Promise<void>;
 }
 
 export interface HubServerInstance {
@@ -146,21 +149,29 @@ const ALLOWED_CORS_ORIGIN_PATTERNS: RegExp[] = [
   /^https?:\/\/100\.(?:6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\.\d{1,3}\.\d{1,3}(?::\d+)?$/i,
 ];
 
+const STATE_MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+function isLoopbackRemoteAddress(addr?: string): boolean {
+  if (!addr) return false;
+  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+}
+
 export function isAllowedCorsOrigin(origin: string): boolean {
   return ALLOWED_CORS_ORIGIN_PATTERNS.some((pattern) => pattern.test(origin));
 }
 
 export function applyCorsHeaders(req: IncomingMessage, res: ServerResponse): void {
   const origin = req.headers.origin;
-  const allowOrigin = origin && isAllowedCorsOrigin(origin) ? origin : '*';
-  res.setHeader('Access-Control-Allow-Origin', allowOrigin);
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-  res.setHeader('Access-Control-Max-Age', '86400');
-  if (req.headers['access-control-request-private-network'] === 'true') {
-    res.setHeader('Access-Control-Allow-Private-Network', 'true');
-  }
   res.setHeader('Vary', 'Origin');
+  if (origin && isAllowedCorsOrigin(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    res.setHeader('Access-Control-Max-Age', '86400');
+    if (req.headers['access-control-request-private-network'] === 'true') {
+      res.setHeader('Access-Control-Allow-Private-Network', 'true');
+    }
+  }
 }
 
 function sendJson(
@@ -224,7 +235,12 @@ function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
 }
 
 function resolveSafeStaticFile(staticDir: string, pathname: string): string | null {
-  const decoded = decodeURIComponent(pathname);
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    return null;
+  }
   const rel = decoded.replace(/^\/+/, '');
   const resolvedRoot = path.resolve(staticDir);
   const candidate = path.resolve(resolvedRoot, rel || 'index.html');
@@ -234,7 +250,12 @@ function resolveSafeStaticFile(staticDir: string, pathname: string): string | nu
   return candidate;
 }
 
-function serveStaticFile(res: ServerResponse, filePath: string, isImmutableAsset: boolean): void {
+function serveStaticFile(
+  res: ServerResponse,
+  filePath: string,
+  isImmutableAsset: boolean,
+  isHead = false,
+): void {
   const ext = path.extname(filePath).toLowerCase();
   const contentType = MIME_TYPES[ext] ?? 'application/octet-stream';
   const cacheControl = isImmutableAsset
@@ -246,7 +267,7 @@ function serveStaticFile(res: ServerResponse, filePath: string, isImmutableAsset
   fs.readFile(filePath, (err, data) => {
     if (err) {
       res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-      res.end('Not Found');
+      res.end(isHead ? undefined : 'Not Found');
       return;
     }
     res.writeHead(200, {
@@ -254,8 +275,127 @@ function serveStaticFile(res: ServerResponse, filePath: string, isImmutableAsset
       'Content-Length': data.length,
       'Cache-Control': cacheControl,
     });
-    res.end(data);
+    res.end(isHead ? undefined : data);
   });
+}
+
+async function recoverInterruptedRuntimeState(kernel: KernelHost): Promise<void> {
+  const snap = kernel.getSnapshot();
+  const recoveryActor: EventActor = {
+    kind: 'system',
+    id: 'hub-recovery',
+    name: 'Dynamicode Recovery',
+  };
+
+  for (const session of snap.sessions) {
+    if (session.status === 'run') {
+      await kernel.commitEvent(
+        {
+          type: 'session.stopped',
+          actor: recoveryActor,
+          entityType: 'session',
+          entityId: session.id,
+          payload: { status: 'fail', state: '服务重启中断' },
+        },
+        { dispatch: false },
+      );
+    }
+  }
+
+  for (const thread of snap.threads) {
+    if (thread.status === 'run') {
+      await kernel.commitEvent(
+        {
+          type: 'thread.updated',
+          actor: recoveryActor,
+          entityType: 'thread',
+          entityId: thread.id,
+          payload: { status: 'fail' },
+        },
+        { dispatch: false },
+      );
+    }
+  }
+
+  for (const [key, review] of Object.entries(snap.reviews)) {
+    if (review.state === 'run') {
+      await kernel.commitEvent(
+        {
+          type: 'review.completed',
+          actor: recoveryActor,
+          entityType: 'review',
+          entityId: key,
+          payload: {
+            pr: review.pr,
+            verdict: review.verdict ?? 'warn',
+            summary: review.summary || '服务重启中断了进行中的审查',
+          },
+        },
+        { dispatch: false },
+      );
+    }
+  }
+
+  for (const schedule of snap.schedules) {
+    for (const run of schedule.runs) {
+      if (run.st === 'run') {
+        await kernel.commitEvent(
+          {
+            type: 'schedule.run.recorded',
+            actor: recoveryActor,
+            entityType: 'schedule',
+            entityId: schedule.id,
+            payload: {
+              run: {
+                id: run.id,
+                time: run.time,
+                st: 'fail',
+                sum: '服务重启中断',
+                ...(run.thread ? { thread: run.thread } : {}),
+              },
+            },
+          },
+          { dispatch: false },
+        );
+      }
+    }
+  }
+
+  for (const device of snap.devices) {
+    if (device.status === 'online') {
+      await kernel.commitEvent(
+        {
+          type: 'device.status.updated',
+          actor: recoveryActor,
+          entityType: 'device',
+          entityId: device.id,
+          payload: { status: 'offline' },
+        },
+        { dispatch: false },
+      );
+    }
+  }
+
+  if (
+    snap.release.phase === 'checking' ||
+    snap.release.phase === 'downloading' ||
+    snap.release.phase === 'installing'
+  ) {
+    await kernel.commitEvent(
+      {
+        type: 'release.updated',
+        actor: recoveryActor,
+        entityType: 'release',
+        entityId: 'release',
+        payload: {
+          phase: null,
+          downloadProgress: null,
+          downloadedPath: null,
+        },
+      },
+      { dispatch: false },
+    );
+  }
 }
 
 /**
@@ -296,6 +436,9 @@ export async function createHubServer(
     });
     ownsKernel = true;
   }
+
+  // Recover any zombie `'run'` / `'online'` / in-progress states from an abrupt prior exit
+  await recoverInterruptedRuntimeState(kernel);
 
   const initialSnapshot = kernel.getSnapshot();
 
@@ -411,6 +554,9 @@ export async function createHubServer(
       });
 
       if (!closed) {
+        if (Object.keys(catalog.modelPrices).length > 0) {
+          gatewayRegistry.updatePrices(catalog.modelPrices);
+        }
         await kernel.commitEvent(
           {
             type: 'catalog.synced',
@@ -471,6 +617,18 @@ export async function createHubServer(
         exitCode: ev.exitCode,
       });
     },
+    onDeviceTelemetry: (ev) => {
+      broadcastToWeb({
+        type: 'ws:device.telemetry',
+        deviceId: ev.deviceId,
+        cpu: ev.cpu,
+        mem: ev.mem,
+        disk: ev.disk,
+        ...(ev.diskVolumes ? { diskVolumes: ev.diskVolumes } : {}),
+        ...(ev.latency !== undefined ? { latency: ev.latency } : {}),
+        ts: ev.ts,
+      });
+    },
     onWorkerRegistered: async () => {
       if (options.disableLiveCatalogFetch === true) return;
       try {
@@ -521,9 +679,10 @@ export async function createHubServer(
     }
   });
 
-  // Cached CLI detection
+  // Cached CLI detection with in-flight deduplication
   let cachedClis: CliDetectionResult[] | null = options.detectedClisOverride ?? null;
   let cachedClisAt = options.detectedClisOverride ? Date.now() : 0;
+  let detectedClisInFlight: Promise<CliDetectionResult[]> | null = null;
 
   const getDetectedClis = async (forceRefresh = false): Promise<CliDetectionResult[]> => {
     if (options.detectedClisOverride && !forceRefresh) {
@@ -531,9 +690,23 @@ export async function createHubServer(
     }
     const stale = Date.now() - cachedClisAt > 30_000;
     if (!cachedClis || forceRefresh || stale) {
-      const record = await detectAllClis();
-      cachedClis = Object.values(record);
-      cachedClisAt = Date.now();
+      if (detectedClisInFlight && !forceRefresh) {
+        return detectedClisInFlight;
+      }
+      const run = (async () => {
+        const record = await detectAllClis();
+        cachedClis = Object.values(record);
+        cachedClisAt = Date.now();
+        return cachedClis;
+      })();
+      detectedClisInFlight = run;
+      try {
+        return await run;
+      } finally {
+        if (detectedClisInFlight === run) {
+          detectedClisInFlight = null;
+        }
+      }
     }
     return cachedClis;
   };
@@ -545,17 +718,41 @@ export async function createHubServer(
     req: IncomingMessage,
     res: ServerResponse,
   ): Promise<void> => {
+    const origin = req.headers.origin;
+    const method = (req.method || 'GET').toUpperCase();
+
     applyCorsHeaders(req, res);
 
-    if ((req.method || '').toUpperCase() === 'OPTIONS') {
+    // Block untrusted cross-origin preflights and state-mutating requests
+    if (origin && !isAllowedCorsOrigin(origin)) {
+      if (method === 'OPTIONS') {
+        res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Forbidden Origin');
+        return;
+      }
+      if (STATE_MUTATING_METHODS.has(method)) {
+        sendJson(req, res, 403, {
+          ok: false,
+          error: 'Cross-origin request blocked',
+        });
+        return;
+      }
+    }
+
+    if (method === 'OPTIONS') {
       res.writeHead(204);
       res.end();
       return;
     }
 
-    const parsedUrl = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
+    } catch {
+      sendJson(req, res, 400, { ok: false, error: 'Malformed request URL' });
+      return;
+    }
     const pathname = parsedUrl.pathname;
-    const method = (req.method || 'GET').toUpperCase();
 
     // ---- REST API Routes ----
     if (pathname === '/api/health' && method === 'GET') {
@@ -570,7 +767,9 @@ export async function createHubServer(
         version: HUB_VERSION,
         channel: kernel.config.channel,
         mode: snap.mode,
+        host,
         port: actualPort,
+        pid: process.pid,
         home: kernel.config.homeDir,
         dataDir: kernel.config.homeDir,
         uptimeSec: Math.round((Date.now() - startedAtMs) / 1000),
@@ -583,8 +782,25 @@ export async function createHubServer(
       return;
     }
 
+    if (pathname === '/api/admin/shutdown' && method === 'POST') {
+      if (!isLoopbackRemoteAddress(req.socket.remoteAddress)) {
+        sendJson(req, res, 403, {
+          ok: false,
+          error: 'Shutdown is only permitted from loopback addresses',
+        });
+        return;
+      }
+      res.once('finish', () => {
+        setImmediate(() => {
+          void (options.onShutdownRequested ? options.onShutdownRequested() : close());
+        });
+      });
+      sendJson(req, res, 200, { ok: true, shuttingDown: true, pid: process.pid });
+      return;
+    }
+
     if (pathname === '/api/snapshot' && method === 'GET') {
-      const snapshot = kernel.getSnapshot();
+      const snapshot = workerHub.overlayLiveTelemetry(kernel.getSnapshot());
       const headSeq = kernel.eventStore.getHeadSeq();
       sendJson(req, res, 200, { snapshot, headSeq });
       return;
@@ -630,6 +846,7 @@ export async function createHubServer(
     }
 
     if (pathname === '/api/workspace/reset' && method === 'POST') {
+      await commandHandler.abortAllActiveTurns({ reason: 'stop', clearProviderSessions: true });
       await kernel.resetWorkspace();
       await workerHub.reannounceConnectedWorkers();
       if (options.disableLiveCatalogFetch !== true) {
@@ -639,7 +856,7 @@ export async function createHubServer(
           // Keep workspace reset resilient if offline
         }
       }
-      const snapshot = kernel.getSnapshot();
+      const snapshot = workerHub.overlayLiveTelemetry(kernel.getSnapshot());
       const headSeq = kernel.eventStore.getHeadSeq();
       integrationsGateway.updateSettings(snapshot.settings);
       broadcastToWeb({ type: 'ws:snapshot', snapshot });
@@ -687,23 +904,28 @@ export async function createHubServer(
       return;
     }
 
+    const isHead = method === 'HEAD';
     if (fs.existsSync(staticDir)) {
       const safePath = resolveSafeStaticFile(staticDir, pathname);
       if (safePath && fs.existsSync(safePath) && fs.statSync(safePath).isFile()) {
         const isAsset = pathname.startsWith('/assets/');
-        serveStaticFile(res, safePath, isAsset);
+        serveStaticFile(res, safePath, isAsset, isHead);
         return;
       }
 
       const indexFile = path.join(staticDir, 'index.html');
       if (fs.existsSync(indexFile)) {
-        serveStaticFile(res, indexFile, false);
+        serveStaticFile(res, indexFile, false, isHead);
         return;
       }
     }
 
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end('Dynamicode Hub is running. Build apps/web (`pnpm --filter @dynamic/web build`) to serve the Web UI.');
+    res.end(
+      isHead
+        ? undefined
+        : 'Dynamicode Hub is running. Build apps/web (`pnpm --filter @dynamic/web build`) to serve the Web UI.',
+    );
   };
 
   const httpServer = http.createServer((req, res) => {
@@ -720,18 +942,29 @@ export async function createHubServer(
   // WebSocket Servers (noServer mode routed via HTTP upgrade)
   const webWss = new WebSocketServer({ noServer: true });
   const workerWss = new WebSocketServer({ noServer: true });
+  const webClientAlive = new WeakMap<WebSocket, boolean>();
 
   webWss.on('connection', (socket) => {
     webClients.add(socket);
+    webClientAlive.set(socket, true);
+    socket.on('pong', () => {
+      webClientAlive.set(socket, true);
+    });
 
-    // Send initial workspace snapshot immediately upon connect
+    // Send initial workspace snapshot (with live telemetry overlay) + active mid-turn replay frames
     try {
       socket.send(
         JSON.stringify({
           type: 'ws:snapshot',
-          snapshot: kernel.getSnapshot(),
+          snapshot: workerHub.overlayLiveTelemetry(kernel.getSnapshot()),
         } satisfies WsServerMessage),
       );
+      const replayFrames = commandHandler.getActiveTurnReplayFrames();
+      for (const frame of replayFrames) {
+        if (socket.readyState === 1) {
+          socket.send(JSON.stringify(frame));
+        }
+      }
     } catch {
       // ignore
     }
@@ -823,8 +1056,41 @@ export async function createHubServer(
     workerHub.handleConnection(socket);
   });
 
+  // 25s server WS ping/pong heartbeat reaping dead unresponsive Web sockets
+  const wsHeartbeatTimer = setInterval(() => {
+    for (const client of webClients) {
+      if (webClientAlive.get(client) === false) {
+        webClients.delete(client);
+        try {
+          client.terminate();
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+      webClientAlive.set(client, false);
+      try {
+        client.ping();
+      } catch {
+        webClients.delete(client);
+        try {
+          client.terminate();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }, 25_000);
+  wsHeartbeatTimer.unref?.();
+
   httpServer.on('upgrade', (req, socket, head) => {
-    const parsedUrl = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
+    } catch {
+      socket.destroy();
+      return;
+    }
     if (parsedUrl.pathname === '/ws') {
       webWss.handleUpgrade(req, socket, head, (ws) => {
         webWss.emit('connection', ws, req);
@@ -948,6 +1214,7 @@ export async function createHubServer(
     if (closed) return;
     closed = true;
 
+    clearInterval(wsHeartbeatTimer);
     if (scheduleTimer) {
       clearInterval(scheduleTimer);
       scheduleTimer = null;
@@ -961,11 +1228,14 @@ export async function createHubServer(
       releaseIntervalTimer = null;
     }
 
+    // Abort active turns & await settlement (up to 2.5s) while Kernel is still open
+    await commandHandler.dispose();
+    gatewayRegistry.dispose();
+
     unsubEvent();
     unsubSnapshot();
     unsubChunk();
     unsubUi();
-    commandHandler.dispose();
 
     for (const client of webClients) {
       try {

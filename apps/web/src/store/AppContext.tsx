@@ -10,6 +10,7 @@ import React, {
 import {
   createEmptySeedState,
   type CliStreamChunk,
+  type DiskVolume,
   type ReasoningEffort,
 } from '@dynamic/protocol';
 import {
@@ -499,6 +500,39 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           offlineFallbackNotifiedRef.current = false;
         },
         onMessage: (env: WsEnvelope) => {
+          if (env.type === 'ws:device.telemetry') {
+            const raw = env as {
+              deviceId?: string;
+              cpu?: number;
+              mem?: [number, number];
+              disk?: [number, number];
+              diskVolumes?: DiskVolume[];
+              latency?: number;
+            };
+            if (!raw.deviceId) return;
+            const targetId = raw.deviceId;
+            setSnapshot((prev) => {
+              if (!prev) return prev;
+              const idx = prev.devices.findIndex((d) => d.id === targetId);
+              if (idx < 0) return prev;
+              const nextDevices = prev.devices.slice();
+              const existing = nextDevices[idx];
+              nextDevices[idx] = {
+                ...existing,
+                cpu: typeof raw.cpu === 'number' ? raw.cpu : existing.cpu,
+                mem: raw.mem ?? existing.mem,
+                disk: raw.disk ?? existing.disk,
+                diskVolumes: raw.diskVolumes ?? existing.diskVolumes,
+                latency:
+                  typeof raw.latency === 'number'
+                    ? `${Math.round(raw.latency)} ms`
+                    : existing.latency,
+              };
+              return { ...prev, devices: nextDevices };
+            });
+            return;
+          }
+
           if (env.type === 'ws:turn.status') {
             const raw = env as {
               sessionId?: string;

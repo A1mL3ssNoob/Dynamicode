@@ -33,10 +33,18 @@ async function main(): Promise<void> {
 
   const config = resolveKernelConfig({}, process.env);
   const host = process.env.DYNAMIC_HOST?.trim() || '127.0.0.1';
+  let shutdownFn: ((signal: string) => Promise<void>) | null = null;
   const server = await createHubServer({
     host,
     port: config.port,
     env: process.env,
+    onShutdownRequested: () => {
+      if (shutdownFn) {
+        void shutdownFn('ADMIN_SHUTDOWN');
+      } else {
+        void server.close().finally(() => process.exit(0));
+      }
+    },
   });
 
   const clis = await server.getDetectedClis();
@@ -75,6 +83,7 @@ Detected CLIs: ${cliSummary}
       process.exit(1);
     }
   };
+  shutdownFn = shutdown;
 
   process.on('SIGINT', () => {
     void shutdown('SIGINT');

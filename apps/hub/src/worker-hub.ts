@@ -53,6 +53,16 @@ export interface TerminalExitRelayEvent {
   exitCode: number;
 }
 
+export interface DeviceTelemetryEvent {
+  deviceId: string;
+  cpu: number;
+  mem: [number, number];
+  disk: [number, number];
+  diskVolumes?: DeviceNode['diskVolumes'];
+  latency?: number;
+  ts: string;
+}
+
 export interface WorkerHubOptions {
   kernel: KernelHost;
   gatewayRegistry: ModelGatewayRegistry;
@@ -63,6 +73,7 @@ export interface WorkerHubOptions {
   inactivityTimeoutThresholdMs?: number;
   onTerminalData?: (event: TerminalDataRelayEvent) => void;
   onTerminalExit?: (event: TerminalExitRelayEvent) => void;
+  onDeviceTelemetry?: (event: DeviceTelemetryEvent) => void;
   onWorkerRegistered?: (device: DeviceNode) => void | Promise<void>;
 }
 
@@ -101,6 +112,18 @@ function asRecord(value: unknown): Record<string, unknown> {
 function readString(obj: Record<string, unknown>, key: string): string | undefined {
   const val = obj[key];
   return typeof val === 'string' && val.length > 0 ? val : undefined;
+}
+
+function parseLatencyMs(raw?: string): number | undefined {
+  if (!raw) return undefined;
+  const match = /(\d+(?:\.\d+)?)/.exec(raw);
+  if (!match) return undefined;
+  const num = Number.parseFloat(match[1]);
+  return Number.isFinite(num) && num >= 0 ? num : undefined;
+}
+
+function partialChunkData(chunks: CliStreamChunk[]): { data?: { chunks: CliStreamChunk[] } } {
+  return chunks.length > 0 ? { data: { chunks: [...chunks] } } : {};
 }
 
 function runLocalShell(
@@ -191,6 +214,7 @@ export class WorkerHub {
   private readonly inactivityTimeoutThresholdMs: number;
   private readonly onTerminalData?: (event: TerminalDataRelayEvent) => void;
   private readonly onTerminalExit?: (event: TerminalExitRelayEvent) => void;
+  private readonly onDeviceTelemetry?: (event: DeviceTelemetryEvent) => void;
   private readonly onWorkerRegistered?: (device: DeviceNode) => void | Promise<void>;
 
   private readonly workers = new Map<string, ConnectedWorkerSocket>();
@@ -207,6 +231,7 @@ export class WorkerHub {
       options.inactivityTimeoutThresholdMs ?? DEFAULT_INACTIVITY_THRESHOLD_MS;
     this.onTerminalData = options.onTerminalData;
     this.onTerminalExit = options.onTerminalExit;
+    this.onDeviceTelemetry = options.onDeviceTelemetry;
     this.onWorkerRegistered = options.onWorkerRegistered;
   }
 
@@ -256,6 +281,30 @@ export class WorkerHub {
       lastHeartbeatAt: entry.lastHeartbeatAt,
       cliProviders: [...entry.device.cliProviders],
     };
+  }
+
+  /**
+   * Returns a shallow copy of `snapshot` with live in-memory telemetry (`cpu`, `mem`,
+   * `disk`, `diskVolumes`, `latency`) overlaid onto connected devices without writing to SQLite.
+   */
+  overlayLiveTelemetry<T extends { devices: DeviceNode[] }>(snapshot: T): T {
+    if (this.workers.size === 0 || snapshot.devices.length === 0) return snapshot;
+    let changed = false;
+    const devices = snapshot.devices.map((d) => {
+      const live = this.workers.get(d.id);
+      if (!live || live.socket.readyState !== 1) return d;
+      changed = true;
+      return {
+        ...d,
+        status: 'online' as const,
+        cpu: live.device.cpu,
+        mem: live.device.mem,
+        disk: live.device.disk,
+        ...(live.device.diskVolumes ? { diskVolumes: live.device.diskVolumes } : {}),
+        ...(live.device.latency ? { latency: live.device.latency } : {}),
+      };
+    });
+    return changed ? { ...snapshot, devices } : snapshot;
   }
 
   /**
@@ -402,6 +451,7 @@ export class WorkerHub {
           deviceId: pending.deviceId,
           ok: false,
           error: '任务已取消',
+          ...partialChunkData(pending.chunks),
         });
         cancelled = true;
       }
@@ -424,6 +474,7 @@ export class WorkerHub {
             deviceId: pending.deviceId,
             ok: false,
             error: '会话已停止',
+            ...partialChunkData(pending.chunks),
           });
           cancelled = true;
         }
@@ -535,6 +586,7 @@ export class WorkerHub {
         deviceId: pending.deviceId,
         ok: false,
         error: 'Hub server closing',
+        ...partialChunkData(pending.chunks),
       });
     }
     this.pendingJobs.clear();
@@ -603,6 +655,7 @@ export class WorkerHub {
           deviceId: worker.deviceId,
           ok: false,
           error: reason,
+          ...partialChunkData(entry.chunks),
         });
       };
 
@@ -627,6 +680,8 @@ export class WorkerHub {
         maxWallTimer.unref?.();
       }
 
+      let abortCleanup: (() => void) | undefined;
+
       const pending: PendingJobEntry = {
         jobId: job.id,
         deviceId: worker.deviceId,
@@ -642,6 +697,10 @@ export class WorkerHub {
             clearTimeout(pending.maxWallTimer);
             pending.maxWallTimer = undefined;
           }
+          if (abortCleanup) {
+            abortCleanup();
+            abortCleanup = undefined;
+          }
         },
       };
 
@@ -655,14 +714,18 @@ export class WorkerHub {
       this.pendingJobs.set(job.id, pending);
 
       if (hooks?.signal) {
+        const signal = hooks.signal;
         const onAbort = () => {
           this.cancelJob(job.id);
         };
-        if (hooks.signal.aborted) {
+        if (signal.aborted) {
           onAbort();
           return;
         }
-        hooks.signal.addEventListener('abort', onAbort, { once: true });
+        signal.addEventListener('abort', onAbort, { once: true });
+        abortCleanup = () => {
+          signal.removeEventListener('abort', onAbort);
+        };
       }
 
       this.sendToSocket(worker.socket, {
@@ -701,11 +764,11 @@ export class WorkerHub {
           model,
           ...(effort ? { effort } : {}),
           prompt,
-          cwd: this.defaultCwd,
+          cwd,
           sandbox: job.sandbox ?? 'workspace-write',
           systemPrompt: readString(payload, 'systemPrompt'),
           resumeSessionId: readString(payload, 'resumeSessionId'),
-          timeoutMs: job.timeoutMs,
+          timeoutMs: job.timeoutMs ?? this.defaultJobTimeoutMs,
         },
         (chunk) => {
           chunks.push(chunk);
@@ -835,6 +898,19 @@ export class WorkerHub {
     socket: WebSocket,
     msg: WsClientMessage,
   ): Promise<void> {
+    if (
+      msg.type !== 'ws:worker.register' &&
+      msg.type !== 'ws:ping' &&
+      !this.socketToDeviceId.has(socket)
+    ) {
+      this.sendToSocket(socket, {
+        type: 'ws:error',
+        message: 'Worker must register before sending messages',
+        code: 'UNAUTHORIZED',
+      });
+      return;
+    }
+
     switch (msg.type) {
       case 'ws:worker.register': {
         if (this.workerToken && msg.token !== this.workerToken) {
@@ -879,9 +955,17 @@ export class WorkerHub {
       }
 
       case 'ws:worker.heartbeat': {
-        const entry = this.workers.get(msg.deviceId);
+        const nowIso = new Date().toISOString();
+        const registeredId = this.socketToDeviceId.get(socket);
+        const targetId = registeredId ?? msg.deviceId;
+        const entry = this.workers.get(targetId);
+        const snapDevice = this.kernel
+          .getSnapshot()
+          .devices.find((d) => d.id === targetId);
+        const prevStatus = snapDevice?.status;
+
         if (entry) {
-          entry.lastHeartbeatAt = new Date().toISOString();
+          entry.lastHeartbeatAt = nowIso;
           entry.device = {
             ...entry.device,
             status: 'online',
@@ -893,27 +977,58 @@ export class WorkerHub {
           };
         }
 
-        await this.kernel.commitEvent(
-          {
-            type: 'device.status.updated',
-            actor: {
-              kind: 'worker',
-              id: msg.deviceId,
-              name: entry?.device.name ?? msg.deviceId,
+        const latencyMs = parseLatencyMs(msg.latency);
+        this.onDeviceTelemetry?.({
+          deviceId: targetId,
+          cpu: msg.cpu,
+          mem: msg.mem,
+          disk: msg.disk,
+          ...(msg.diskVolumes ? { diskVolumes: msg.diskVolumes } : {}),
+          ...(latencyMs !== undefined ? { latency: latencyMs } : {}),
+          ts: nowIso,
+        });
+
+        // Only write a durable SQLite event if status or durable capabilities actually changed
+        const capabilitiesChanged =
+          entry &&
+          snapDevice &&
+          (JSON.stringify(entry.device.cliProviders) !== JSON.stringify(snapDevice.cliProviders) ||
+            JSON.stringify(entry.device.cliAccounts ?? []) !==
+              JSON.stringify(snapDevice.cliAccounts ?? []) ||
+            JSON.stringify(entry.device.tools) !== JSON.stringify(snapDevice.tools) ||
+            JSON.stringify(entry.device.repos) !== JSON.stringify(snapDevice.repos));
+
+        if (!snapDevice || prevStatus !== 'online' || capabilitiesChanged) {
+          await this.kernel.commitEvent(
+            {
+              type: 'device.status.updated',
+              actor: {
+                kind: 'worker',
+                id: targetId,
+                name: entry?.device.name ?? targetId,
+              },
+              entityType: 'device',
+              entityId: targetId,
+              payload: {
+                status: 'online',
+                cpu: msg.cpu,
+                mem: msg.mem,
+                disk: msg.disk,
+                ...(msg.diskVolumes ? { diskVolumes: msg.diskVolumes } : {}),
+                ...(msg.latency ? { latency: msg.latency } : {}),
+                ...(entry
+                  ? {
+                      cliProviders: entry.device.cliProviders,
+                      cliAccounts: entry.device.cliAccounts,
+                      tools: entry.device.tools,
+                      repos: entry.device.repos,
+                    }
+                  : {}),
+              },
             },
-            entityType: 'device',
-            entityId: msg.deviceId,
-            payload: {
-              status: 'online',
-              cpu: msg.cpu,
-              mem: msg.mem,
-              disk: msg.disk,
-              ...(msg.diskVolumes ? { diskVolumes: msg.diskVolumes } : {}),
-              ...(msg.latency ? { latency: msg.latency } : {}),
-            },
-          },
-          { dispatch: false },
-        );
+            { dispatch: false },
+          );
+        }
         return;
       }
 
@@ -967,6 +1082,15 @@ export class WorkerHub {
         return;
       }
 
+      case 'ws:terminal.exit': {
+        this.onTerminalExit?.({
+          ptyId: msg.ptyId,
+          deviceId: msg.deviceId,
+          exitCode: msg.exitCode,
+        });
+        return;
+      }
+
       case 'ws:ping': {
         this.sendToSocket(socket, {
           type: 'ws:pong',
@@ -999,6 +1123,7 @@ export class WorkerHub {
             deviceId,
             ok: false,
             error: `Worker ${deviceId} 连接已断开`,
+            ...partialChunkData(pending.chunks),
           });
         }
       }

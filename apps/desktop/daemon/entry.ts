@@ -49,14 +49,43 @@ function resolveStaticDir(homeDir: string, explicitStaticDir?: string): string {
     const currentHash = fs.existsSync(hashFile) ? fs.readFileSync(hashFile, 'utf8').trim() : '';
 
     if (currentHash !== EMBEDDED_WEB_BUILD_HASH || !fs.existsSync(indexHtml)) {
-      fs.rmSync(targetDir, { recursive: true, force: true });
-      fs.mkdirSync(targetDir, { recursive: true });
-      for (const [relPath, b64] of assetEntries) {
-        const destPath = path.join(targetDir, ...relPath.split('/'));
-        fs.mkdirSync(path.dirname(destPath), { recursive: true });
-        fs.writeFileSync(destPath, Buffer.from(b64, 'base64'));
+      fs.mkdirSync(homeDir, { recursive: true });
+      const suffix = `${process.pid}-${Date.now()}`;
+      const tmpDir = path.join(homeDir, `web-dist.tmp-${suffix}`);
+      const backupDir = path.join(homeDir, `web-dist.old-${suffix}`);
+
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.mkdirSync(tmpDir, { recursive: true });
+      try {
+        for (const [relPath, b64] of assetEntries) {
+          const destPath = path.join(tmpDir, ...relPath.split('/'));
+          fs.mkdirSync(path.dirname(destPath), { recursive: true });
+          fs.writeFileSync(destPath, Buffer.from(b64, 'base64'));
+        }
+        fs.writeFileSync(path.join(tmpDir, '.build-hash'), EMBEDDED_WEB_BUILD_HASH, 'utf8');
+
+        const hadExisting = fs.existsSync(targetDir);
+        if (hadExisting) {
+          fs.rmSync(backupDir, { recursive: true, force: true });
+          fs.renameSync(targetDir, backupDir);
+        }
+        try {
+          fs.renameSync(tmpDir, targetDir);
+        } catch (swapErr) {
+          if (hadExisting && fs.existsSync(backupDir) && !fs.existsSync(targetDir)) {
+            try {
+              fs.renameSync(backupDir, targetDir);
+            } catch {}
+          }
+          throw swapErr;
+        }
+        if (hadExisting) {
+          fs.rmSync(backupDir, { recursive: true, force: true });
+        }
+      } catch (err) {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+        throw err;
       }
-      fs.writeFileSync(hashFile, EMBEDDED_WEB_BUILD_HASH, 'utf8');
     }
     return targetDir;
   }
@@ -188,6 +217,25 @@ async function main(): Promise<void> {
 
   let hubServer: HubServerInstance | null = null;
   let workerDaemon: WorkerDaemon | null = null;
+  let shuttingDown = false;
+
+  const shutdown = async (signal: string): Promise<void> => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[dynamicode-daemon] Received ${signal}, shutting down gracefully...`);
+    try {
+      if (workerDaemon) {
+        await workerDaemon.stop();
+      }
+      if (hubServer) {
+        await hubServer.close();
+      }
+      process.exit(0);
+    } catch (err) {
+      console.error('[dynamicode-daemon] Shutdown error:', err);
+      process.exit(1);
+    }
+  };
 
   if (args.mode === 'standalone' || args.mode === 'hub') {
     const staticDir = resolveStaticDir(homeDir, args.staticDir);
@@ -202,6 +250,9 @@ async function main(): Promise<void> {
       },
       workerToken: args.token || undefined,
       env,
+      onShutdownRequested: () => {
+        void shutdown('ADMIN_SHUTDOWN');
+      },
     });
     console.log(
       `[dynamicode-daemon] Hub listening at ${hubServer.url} (mode=${args.mode}, channel=${args.channel}, home=${homeDir}, staticDir=${staticDir})`,
@@ -234,25 +285,6 @@ async function main(): Promise<void> {
       `[dynamicode-daemon] Worker "${discovered.device.name}" connected to ${workerHubWsUrl} (os=${discovered.device.os}/${discovered.device.arch}, clis=[${discovered.device.cliProviders.join(', ') || 'none'}])`,
     );
   }
-
-  let shuttingDown = false;
-  const shutdown = async (signal: string): Promise<void> => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    console.log(`[dynamicode-daemon] Received ${signal}, shutting down gracefully...`);
-    try {
-      if (workerDaemon) {
-        await workerDaemon.stop();
-      }
-      if (hubServer) {
-        await hubServer.close();
-      }
-      process.exit(0);
-    } catch (err) {
-      console.error('[dynamicode-daemon] Shutdown error:', err);
-      process.exit(1);
-    }
-  };
 
   process.on('SIGINT', () => {
     void shutdown('SIGINT');

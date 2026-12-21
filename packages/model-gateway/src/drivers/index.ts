@@ -1,4 +1,6 @@
 export * from './process-utils.js';
+export * from './tool-normalizer.js';
+export * from './session-pool.js';
 export * from './claude-cli.js';
 export * from './codex-cli.js';
 export * from './antigravity-cli.js';

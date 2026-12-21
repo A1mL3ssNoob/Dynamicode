@@ -45,12 +45,20 @@ export class SandboxCliDriver implements CliProviderAdapter {
   readonly sandbox = true as const;
   readonly provider: CliProviderKind;
   private readonly stepDelayMs: number;
-  private readonly prices?: Record<string, ModelPrice>;
+  private prices?: Record<string, ModelPrice>;
 
   constructor(options: SandboxCliDriverOptions = {}) {
     this.provider = options.provider ?? 'claude';
     this.stepDelayMs = options.stepDelayMs ?? 35;
     this.prices = options.prices;
+  }
+
+  updatePrices(prices: Record<string, ModelPrice>): void {
+    this.prices = prices;
+  }
+
+  dispose(): void {
+    // No external child processes to dispose
   }
 
   async probe(): Promise<CliProviderCapabilities> {

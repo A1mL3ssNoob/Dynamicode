@@ -1,28 +1,44 @@
-import type {
-  CliProviderAdapter,
-  CliProviderCapabilities,
-  CliStreamChunk,
-  CliTurnRequest,
-  CliTurnResult,
-  ModelPrice,
-  PlanStep,
-  ReasoningEffort,
-  SandboxMode,
-} from '@dynamic/protocol';
-import { detectCli } from '../cli-detector.js';
 import {
+  DYNAMICODE_VERSION,
+  type CliProviderAdapter,
+  type CliProviderCapabilities,
+  type CliStreamChunk,
+  type CliTurnRequest,
+  type CliTurnResult,
+  type ModelPrice,
+  type PlanStep,
+  type ReasoningEffort,
+  type SandboxMode,
+} from '@dynamic/protocol';
+import { detectCli, invalidateCliCache } from '../cli-detector.js';
+import {
+  AbortBeforeSpawnError,
   buildUsageSummary,
   composePromptWithContext,
   createLineSplitter,
+  createThinkingDeltaFilter,
   spawnCliProcess,
-  summarizeToolArgs,
   terminateChildProcess,
+  type SpawnedCliHandle,
 } from './process-utils.js';
+import { WarmSessionPool, type PoolableRuntime } from './session-pool.js';
+import {
+  createAcpToolStateTracker,
+  extractPlanStepsFromUpdateSteps,
+  extractToolExitCode,
+  isForwardedSubagentToolCall,
+  isUpdateStepsTool,
+  normalizeToolActivity,
+} from './tool-normalizer.js';
 
 export interface AntigravityCliDriverOptions {
   binaryName?: string;
   /** Override base CLI args (default: ['acp', '--stdio']) — useful for mock stdio ACP tests */
   args?: string[];
+  /** Enable persistent warm ACP session pool (defaults to true for real `antigravity` CLI) */
+  enablePool?: boolean;
+  /** Idle eviction TTL in ms for warm ACP sessions (default: 30 minutes) */
+  idleTtlMs?: number;
   prices?: Record<string, ModelPrice>;
 }
 
@@ -79,6 +95,13 @@ interface JsonRpcMessage {
   error?: { code?: number; message?: string; data?: unknown };
 }
 
+interface TurnUsageRaw {
+  input: number;
+  cache: number;
+  output: number;
+  costUsd?: number;
+}
+
 class JsonRpcError extends Error {
   readonly code?: number;
   readonly data?: unknown;
@@ -90,7 +113,11 @@ class JsonRpcError extends Error {
   }
 }
 
-function formatJsonRpcErrorMessage(error: { code?: number; message?: string; data?: unknown }): string {
+export function formatJsonRpcErrorMessage(error: {
+  code?: number;
+  message?: string;
+  data?: unknown;
+}): string {
   const base = error.message ?? `ACP RPC error ${error.code ?? ''}`.trim();
   if (error.data === undefined || error.data === null) return base;
   const detail =
@@ -116,6 +143,14 @@ const ALL_ANTIGRAVITY_EFFORTS: ReasoningEffort[] = [
   'max',
 ];
 
+const ANTIGRAVITY_SPEED_ENV: Record<string, string> = {
+  AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
+  PYTHONUNBUFFERED: '1',
+};
+
+const ANTIGRAVITY_POOL_IDLE_TTL_MS = 30 * 60_000;
+const ANTIGRAVITY_CANCEL_SETTLE_MS = 500;
+
 function normalizeEffortToken(raw: string): ReasoningEffort | undefined {
   const lowered = raw.trim().toLowerCase().replace(/[\s_-]+/g, '');
   if (lowered === 'none' || lowered === 'off' || lowered === 'disabled') return 'none';
@@ -136,7 +171,6 @@ function flattenConfigOptionValues(rawOptions: unknown): AcpConfigOptionValue[] 
     if (!entry || typeof entry !== 'object') continue;
     const obj = entry as Record<string, unknown>;
     if (Array.isArray(obj.options)) {
-      // Grouped option set: { group, name, options: [...] }
       out.push(...flattenConfigOptionValues(obj.options));
       continue;
     }
@@ -149,38 +183,44 @@ function flattenConfigOptionValues(rawOptions: unknown): AcpConfigOptionValue[] 
     if (!value) continue;
     out.push({
       value,
-      name: typeof obj.name === 'string' ? obj.name : typeof obj.label === 'string' ? obj.label : undefined,
+      name:
+        typeof obj.name === 'string'
+          ? obj.name
+          : typeof obj.label === 'string'
+            ? obj.label
+            : undefined,
       description: typeof obj.description === 'string' ? obj.description : undefined,
     });
   }
   return out;
 }
 
-/**
- * Pure parser extracting real models & configOptions from ACP `session/new` (or `session/load`) result.
- */
-export function extractModelsFromAcpSessionNew(
-  sessionResult: Record<string, unknown>,
-): AntigravityAcpSessionMeta {
-  const rawConfigOptions: AcpConfigOption[] = [];
-  if (Array.isArray(sessionResult.configOptions)) {
-    for (const item of sessionResult.configOptions) {
-      if (!item || typeof item !== 'object') continue;
-      const obj = item as Record<string, unknown>;
-      const id = typeof obj.id === 'string' ? obj.id : '';
-      if (!id) continue;
-      rawConfigOptions.push({
-        id,
-        category: typeof obj.category === 'string' ? obj.category : undefined,
-        name: typeof obj.name === 'string' ? obj.name : undefined,
-        currentValue: typeof obj.currentValue === 'string' ? obj.currentValue : undefined,
-        options: flattenConfigOptionValues(obj.options),
-      });
-    }
+function parseConfigOptionsArray(raw: unknown): AcpConfigOption[] {
+  const out: AcpConfigOption[] = [];
+  if (!Array.isArray(raw)) return out;
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const id = typeof obj.id === 'string' ? obj.id : '';
+    if (!id) continue;
+    out.push({
+      id,
+      category: typeof obj.category === 'string' ? obj.category : undefined,
+      name: typeof obj.name === 'string' ? obj.name : undefined,
+      currentValue: typeof obj.currentValue === 'string' ? obj.currentValue : undefined,
+      options: flattenConfigOptionValues(obj.options),
+    });
   }
+  return out;
+}
 
+function findConfigOptions(rawConfigOptions: AcpConfigOption[]): {
+  modelConfigOption?: AcpConfigOption;
+  effortConfigOption?: AcpConfigOption;
+} {
   const modelConfigOption = rawConfigOptions.find(
-    (opt) => opt.category === 'model' || /\bmodel\b/i.test(opt.id) || /\bmodel\b/i.test(opt.name ?? ''),
+    (opt) =>
+      opt.category === 'model' || /\bmodel\b/i.test(opt.id) || /\bmodel\b/i.test(opt.name ?? ''),
   );
   const effortConfigOption = rawConfigOptions.find(
     (opt) =>
@@ -189,12 +229,27 @@ export function extractModelsFromAcpSessionNew(
       /effort|thought|reasoning/i.test(opt.id) ||
       /effort|thought|reasoning/i.test(opt.name ?? ''),
   );
+  return { modelConfigOption, effortConfigOption };
+}
+
+/**
+ * Pure parser extracting real models & configOptions from ACP `session/new` (or `session/load`) result.
+ */
+export function extractModelsFromAcpSessionNew(
+  sessionResult: Record<string, unknown>,
+): AntigravityAcpSessionMeta {
+  const rawConfigOptions = parseConfigOptionsArray(sessionResult.configOptions);
+  const { modelConfigOption, effortConfigOption } = findConfigOptions(rawConfigOptions);
 
   const parsedEfforts = effortConfigOption
     ? Array.from(
         new Set(
           effortConfigOption.options
-            .map((o) => normalizeEffortToken(o.value) ?? (o.name ? normalizeEffortToken(o.name) : undefined))
+            .map(
+              (o) =>
+                normalizeEffortToken(o.value) ??
+                (o.name ? normalizeEffortToken(o.name) : undefined),
+            )
             .filter((e): e is ReasoningEffort => e !== undefined),
         ),
       )
@@ -269,12 +324,13 @@ export function matchAcpModelId(
   const raw = requestedModel.trim();
   if (!raw) return undefined;
 
-  const candidates = meta.models.length > 0
-    ? meta.models
-    : (meta.modelConfigOption?.options ?? []).map((o) => ({
-        id: o.value,
-        name: o.name ?? o.value,
-      }));
+  const candidates =
+    meta.models.length > 0
+      ? meta.models
+      : (meta.modelConfigOption?.options ?? []).map((o) => ({
+          id: o.value,
+          name: o.name ?? o.value,
+        }));
   if (candidates.length === 0) return undefined;
 
   const stripped = (s: string): string => {
@@ -292,21 +348,17 @@ export function matchAcpModelId(
   const reqStripped = stripped(raw);
   const reqNorm = norm(raw);
 
-  // 1. Exact ID match
   const exact = candidates.find((c) => c.id.toLowerCase() === reqLower);
   if (exact) return exact.id;
 
-  // 2. Stripped prefix / exact name match
   const byStripped = candidates.find(
     (c) => stripped(c.id) === reqStripped || c.name.toLowerCase() === reqLower,
   );
   if (byStripped) return byStripped.id;
 
-  // 3. Normalized slug match (handles dots vs hyphens, spaces vs hyphens)
   const byNorm = candidates.find((c) => norm(c.id) === reqNorm || norm(c.name) === reqNorm);
   if (byNorm) return byNorm.id;
 
-  // 4. Short-name token match (e.g. 'neon', 'carbon', 'hydrogen', 'orchestrator')
   const reqTokens = reqNorm.split('-').filter((t) => t.length >= 3);
   if (reqTokens.length > 0) {
     const tokenHit = candidates.find((c) => {
@@ -381,12 +433,7 @@ export function selectAcpPermissionOption(
     params.toolCall && typeof params.toolCall === 'object'
       ? (params.toolCall as Record<string, unknown>)
       : undefined;
-  const toolSummary = [
-    toolCall?.title,
-    toolCall?.kind,
-    params.title,
-    params.toolName,
-  ]
+  const toolSummary = [toolCall?.title, toolCall?.kind, params.title, params.toolName]
     .filter((x): x is string => typeof x === 'string')
     .join(' ');
 
@@ -443,14 +490,24 @@ function extractAcpContentText(obj: Record<string, unknown>): string {
   return '';
 }
 
+export interface ParseAcpUpdateOptions {
+  toolTracker?: ReturnType<typeof createAcpToolStateTracker>;
+  thinkingFilter?: ReturnType<typeof createThinkingDeltaFilter>;
+}
+
 /**
  * Pure parser for ACP `session/update` notifications (supporting both ACP v1 `sessionUpdate`
  * and v2 `type`, plus string or `{ type: 'text', text }` content blocks).
- * Strictly skips empty non-redacted thinking chunks!
+ * Preserves whitespace/newlines in thinking deltas once non-whitespace thinking starts,
+ * and normalizes all tool activities cleanly.
  */
-export function parseAcpSessionUpdate(params: Record<string, unknown>): {
+export function parseAcpSessionUpdate(
+  params: Record<string, unknown>,
+  options: ParseAcpUpdateOptions = {},
+): {
   chunks: CliStreamChunk[];
   textDelta?: string;
+  usage?: TurnUsageRaw;
 } {
   const chunks: CliStreamChunk[] = [];
   let textDelta: string | undefined;
@@ -467,6 +524,11 @@ export function parseAcpSessionUpdate(params: Record<string, unknown>): {
         ? update.type
         : '';
 
+  if (kind === 'usage_update') {
+    const usage = extractAcpPromptUsage(update);
+    return { chunks, usage };
+  }
+
   if (kind === 'redacted_thinking') {
     chunks.push({ kind: 'thinking', text: '', redacted: true });
     return { chunks };
@@ -476,6 +538,11 @@ export function parseAcpSessionUpdate(params: Record<string, unknown>): {
     const text = extractAcpContentText(update);
     if (update.redacted === true && text.trim().length === 0) {
       chunks.push({ kind: 'thinking', text: '', redacted: true });
+    } else if (options.thinkingFilter) {
+      const accepted = options.thinkingFilter.accept(text);
+      if (accepted !== undefined) {
+        chunks.push({ kind: 'thinking', text: accepted });
+      }
     } else if (text.trim().length > 0) {
       chunks.push({ kind: 'thinking', text });
     }
@@ -522,38 +589,59 @@ export function parseAcpSessionUpdate(params: Record<string, unknown>): {
   }
 
   if (kind === 'tool_call' || kind === 'tool_use') {
+    if (options.toolTracker) {
+      chunks.push(...options.toolTracker.handleToolCall(update));
+      return { chunks };
+    }
     const callId =
       (typeof update.toolCallId === 'string' && update.toolCallId) ||
       (typeof update.id === 'string' && update.id) ||
       `agy-tool-${Date.now()}`;
-    const verb =
-      (typeof update.title === 'string' && update.title) ||
+    if (isForwardedSubagentToolCall(callId)) return { chunks };
+    const rawName =
       (typeof update.tool_name === 'string' && update.tool_name) ||
       (typeof update.name === 'string' && update.name) ||
-      (typeof update.kind === 'string' && update.kind) ||
-      'Tool';
+      undefined;
+    const title = typeof update.title === 'string' ? update.title : undefined;
+    if (isUpdateStepsTool(rawName, title)) {
+      const steps = extractPlanStepsFromUpdateSteps(update.rawInput ?? update.input);
+      if (steps.length > 0) chunks.push({ kind: 'plan', items: steps });
+      return { chunks };
+    }
+    const normalized = normalizeToolActivity({
+      rawName,
+      kind: typeof update.kind === 'string' ? update.kind : undefined,
+      title,
+      input: update.rawInput ?? update.input ?? update.args,
+      locations: update.locations,
+    });
     chunks.push({
       kind: 'tool_start',
       callId,
-      verb,
-      arg: summarizeToolArgs(update.rawInput ?? update.input ?? update.locations ?? update.args),
+      verb: normalized.verb,
+      arg: normalized.arg,
     });
     return { chunks };
   }
 
   if (kind === 'tool_call_update' || kind === 'tool_result') {
+    const fallbackOut = extractAcpContentText(update);
+    if (options.toolTracker) {
+      chunks.push(...options.toolTracker.handleToolCallUpdate(update, fallbackOut));
+      return { chunks };
+    }
     const callId =
       (typeof update.toolCallId === 'string' && update.toolCallId) ||
       (typeof update.tool_use_id === 'string' && update.tool_use_id) ||
       (typeof update.id === 'string' && update.id) ||
       'agy-tool';
+    if (isForwardedSubagentToolCall(callId)) return { chunks };
     const status = typeof update.status === 'string' ? update.status.toLowerCase() : '';
+    const exitCode = extractToolExitCode(update.rawOutput);
     const out =
       typeof update.rawOutput === 'string'
         ? update.rawOutput
-        : update.rawOutput !== undefined && update.rawOutput !== null
-          ? JSON.stringify(update.rawOutput)
-          : extractAcpContentText(update);
+        : fallbackOut;
 
     if (
       kind === 'tool_result' ||
@@ -562,11 +650,16 @@ export function parseAcpSessionUpdate(params: Record<string, unknown>): {
       status === 'error' ||
       status === 'cancelled'
     ) {
+      const ok =
+        (status === 'completed' || (kind === 'tool_result' && status !== 'error')) &&
+        update.is_error !== true &&
+        (exitCode === undefined || exitCode === 0);
       chunks.push({
         kind: 'tool_end',
         callId,
+        meta: exitCode !== undefined ? `exit ${exitCode}` : undefined,
         out: out ? out.slice(0, 4000) : undefined,
-        ok: status === 'completed' || (kind === 'tool_result' && update.is_error !== true && status !== 'error'),
+        ok,
       });
     } else if (out) {
       chunks.push({
@@ -603,12 +696,13 @@ export function parseAntigravityStreamEvent(raw: unknown): {
   };
 }
 
-export function extractAcpPromptUsage(promptResult: Record<string, unknown>): {
-  input: number;
-  cache: number;
-  output: number;
-  costUsd?: number;
-} | undefined {
+/**
+ * Extract usage from ACP `session/prompt` result or `usage_update` notification.
+ * Sums `input + cache` so total input reflects both uncached + cached read tokens accurately.
+ */
+export function extractAcpPromptUsage(
+  promptResult: Record<string, unknown>,
+): TurnUsageRaw | undefined {
   const meta =
     promptResult._meta && typeof promptResult._meta === 'object'
       ? (promptResult._meta as Record<string, unknown>)
@@ -627,12 +721,22 @@ export function extractAcpPromptUsage(promptResult: Record<string, unknown>): {
       : undefined) ??
     (meta?.usage && typeof meta.usage === 'object'
       ? (meta.usage as Record<string, unknown>)
+      : undefined) ??
+    ('inputTokens' in promptResult ||
+    'input_tokens' in promptResult ||
+    'outputTokens' in promptResult ||
+    'output_tokens' in promptResult
+      ? promptResult
       : undefined);
 
   if (!usageObj) return undefined;
 
-  const input = Number(
-    usageObj.inputTokens ?? usageObj.input_tokens ?? usageObj.promptTokens ?? usageObj.prompt_tokens ?? 0,
+  const inputRaw = Number(
+    usageObj.inputTokens ??
+      usageObj.input_tokens ??
+      usageObj.promptTokens ??
+      usageObj.prompt_tokens ??
+      0,
   );
   const cache = Number(
     usageObj.cachedTokens ??
@@ -655,24 +759,24 @@ export function extractAcpPromptUsage(promptResult: Record<string, unknown>): {
         ? usageObj.totalCostUsd
         : undefined;
 
-  if (input <= 0 && output <= 0 && costUsd === undefined) return undefined;
+  if (inputRaw <= 0 && cache <= 0 && output <= 0 && costUsd === undefined) return undefined;
   return {
-    input: Math.max(input, cache),
+    input: inputRaw + cache,
     cache,
     output,
     costUsd,
   };
 }
 
+/**
+ * Official `agy acp --stdio` argument builder.
+ * Never passes Claude-only `--dangerously-skip-permissions` or `--sandbox`.
+ */
 export function buildAntigravityAcpArgs(
-  sandbox: SandboxMode = 'workspace-write',
+  _sandbox: SandboxMode = 'workspace-write',
   baseArgs: string[] = ['acp', '--stdio'],
 ): string[] {
-  const args = [...baseArgs];
-  if (sandbox === 'danger-full-access' && !args.includes('--dangerously-skip-permissions')) {
-    args.push('--dangerously-skip-permissions');
-  }
-  return args;
+  return [...baseArgs];
 }
 
 function isAcpAuthError(err: unknown): boolean {
@@ -681,8 +785,14 @@ function isAcpAuthError(err: unknown): boolean {
   return /auth|not signed in|sign.?in|login required|unauthenticated|-32000/i.test(msg);
 }
 
+function isEnoentError(err: unknown): boolean {
+  return Boolean(
+    err && typeof err === 'object' && 'code' in err && (err as { code?: unknown }).code === 'ENOENT',
+  );
+}
+
 /**
- * Spawn `agy acp --stdio` briefly (timeout 8s), perform `initialize` + `session/new`,
+ * Spawn `agy acp --stdio` briefly (default timeout 30s), perform `initialize` + `session/new`,
  * and discover Antigravity's real authenticated subscription models and reasoning effort options.
  */
 export async function discoverAntigravityAcpModels(
@@ -699,11 +809,11 @@ export async function discoverAntigravityAcpModels(
     };
   }
 
-  const timeoutMs = options.timeoutMs ?? 8_000;
+  const timeoutMs = options.timeoutMs ?? 30_000;
   const args = options.args ?? ['acp', '--stdio'];
   const spawned = spawnCliProcess(detected.binaryPath, args, {
     cwd: options.cwd ?? process.cwd(),
-    env: options.env,
+    env: { ...ANTIGRAVITY_SPEED_ENV, ...(options.env ?? {}) },
     timeoutMs,
   });
 
@@ -764,7 +874,6 @@ export async function discoverAntigravityAcpModels(
       return;
     }
 
-    // Never block server-to-client requests during discovery
     if (msg.id !== undefined && msg.id !== null && typeof msg.method === 'string') {
       writeMsg({
         jsonrpc: '2.0',
@@ -776,7 +885,13 @@ export async function discoverAntigravityAcpModels(
 
   spawned.child.stdout?.on('data', (buf: Buffer) => splitter.push(buf));
   spawned.child.stderr?.on('data', (buf: Buffer) => stderrChunks.push(buf.toString('utf8')));
-  spawned.child.on('error', (err) => rejectAll(err));
+  spawned.child.on('error', (err) => {
+    if (isEnoentError(err)) {
+      invalidateCliCache('antigravity');
+      invalidateCliCache('agy');
+    }
+    rejectAll(err);
+  });
   spawned.child.on('close', (code) => {
     splitter.flush();
     if (!settled) {
@@ -789,13 +904,28 @@ export async function discoverAntigravityAcpModels(
     await sendRequest('initialize', {
       protocolVersion: 1,
       clientCapabilities: {},
-      clientInfo: { name: 'dynamicode', version: '0.1.3' },
+      clientInfo: { name: 'dynamicode', version: DYNAMICODE_VERSION },
     });
 
-    const sessionRes = await sendRequest('session/new', {
-      cwd: options.cwd ?? process.cwd(),
-      mcpServers: [],
-    });
+    let sessionRes: Record<string, unknown>;
+    try {
+      sessionRes = await sendRequest('session/new', {
+        cwd: options.cwd ?? process.cwd(),
+        mcpServers: [],
+      });
+    } catch (err) {
+      if (!isAcpAuthError(err)) throw err;
+      // Try eager authenticate once before reporting login required
+      try {
+        await sendRequest('authenticate', { methodId: 'oauth-personal' });
+        sessionRes = await sendRequest('session/new', {
+          cwd: options.cwd ?? process.cwd(),
+          mcpServers: [],
+        });
+      } catch {
+        throw err;
+      }
+    }
 
     settled = true;
     const meta = extractModelsFromAcpSessionNew(sessionRes);
@@ -827,19 +957,276 @@ export async function discoverAntigravityAcpModels(
   }
 }
 
+interface ActiveTurnHooks {
+  sandbox: SandboxMode;
+  loadingHistory: boolean;
+  toolTracker: ReturnType<typeof createAcpToolStateTracker>;
+  thinkingFilter: ReturnType<typeof createThinkingDeltaFilter>;
+  onUpdate: (updateParams: Record<string, unknown>) => void;
+}
+
+class WarmAntigravityAcpRuntime implements PoolableRuntime {
+  private readonly spawned: SpawnedCliHandle;
+  private readonly pending = new Map<
+    number,
+    { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void }
+  >();
+  private readonly stderrChunks: string[] = [];
+  private nextRpcId = 1;
+  private alive = true;
+  private disposed = false;
+  private activeTurn?: ActiveTurnHooks;
+
+  acpSessionId?: string;
+  sessionMeta: AntigravityAcpSessionMeta = { models: [], rawConfigOptions: [] };
+  appliedModelId?: string;
+  appliedEffortValue?: string;
+
+  constructor(
+    binaryPath: string,
+    args: string[],
+    cwd: string,
+    env?: Record<string, string>,
+  ) {
+    this.spawned = spawnCliProcess(binaryPath, args, {
+      cwd,
+      env: { ...ANTIGRAVITY_SPEED_ENV, ...(env ?? {}) },
+    });
+
+    const splitter = createLineSplitter((line) => this.handleLine(line));
+    this.spawned.child.stdout?.on('data', (buf: Buffer) => splitter.push(buf));
+    this.spawned.child.stderr?.on('data', (buf: Buffer) => {
+      this.stderrChunks.push(buf.toString('utf8'));
+    });
+
+    this.spawned.child.on('error', (err) => {
+      this.alive = false;
+      if (isEnoentError(err)) {
+        invalidateCliCache('antigravity');
+        invalidateCliCache('agy');
+      }
+      this.rejectAllPending(err);
+    });
+
+    this.spawned.child.on('close', (code) => {
+      splitter.flush();
+      this.alive = false;
+      const detail = this.stderrChunks.join('').trim();
+      this.rejectAllPending(
+        new Error(detail || `agy acp exited unexpectedly with code ${code ?? 1}`),
+      );
+    });
+  }
+
+  isAlive(): boolean {
+    return this.alive && !this.disposed && this.spawned.child.exitCode === null;
+  }
+
+  setActiveTurn(hooks?: ActiveTurnHooks): void {
+    this.activeTurn = hooks;
+  }
+
+  writeJsonRpc(payload: Record<string, unknown>): void {
+    if (this.spawned.child.stdin && !this.spawned.child.stdin.destroyed) {
+      this.spawned.child.stdin.write(`${JSON.stringify(payload)}\n`, 'utf8');
+    }
+  }
+
+  sendRequest(
+    method: string,
+    params?: Record<string, unknown>,
+    timeoutMs?: number,
+  ): Promise<Record<string, unknown>> {
+    if (!this.isAlive()) {
+      return Promise.reject(new Error('agy acp 进程已退出'));
+    }
+    const id = this.nextRpcId++;
+    return new Promise((resolve, reject) => {
+      let timer: NodeJS.Timeout | undefined;
+      const cleanup = () => {
+        if (timer) clearTimeout(timer);
+      };
+      if (timeoutMs && timeoutMs > 0) {
+        timer = setTimeout(() => {
+          this.pending.delete(id);
+          reject(new Error(`agy acp ${method} 超时 (${timeoutMs}ms)`));
+        }, timeoutMs);
+        timer.unref();
+      }
+      this.pending.set(id, {
+        resolve: (v) => {
+          cleanup();
+          resolve(v);
+        },
+        reject: (e) => {
+          cleanup();
+          reject(e);
+        },
+      });
+      this.writeJsonRpc({ jsonrpc: '2.0', id, method, params });
+    });
+  }
+
+  sendCancel(): void {
+    if (!this.acpSessionId) return;
+    this.writeJsonRpc({
+      jsonrpc: '2.0',
+      method: 'session/cancel',
+      params: { sessionId: this.acpSessionId },
+    });
+  }
+
+  /**
+   * Wait briefly for any in-flight output/activity, resetting idle timer on stdout/stderr.
+   */
+  attachTurnTimeout(
+    timeoutMs: number | undefined,
+    onTimeout: () => void,
+  ): () => void {
+    if (!timeoutMs || timeoutMs <= 0) return () => {};
+    const useIdleMode = timeoutMs >= 30_000;
+    let idleHandle: NodeJS.Timeout | undefined;
+    let wallHandle: NodeJS.Timeout | undefined;
+
+    if (useIdleMode) {
+      const maxWallMs = Math.max(timeoutMs * 4, 900_000);
+      const resetIdle = (): void => {
+        if (idleHandle) clearTimeout(idleHandle);
+        idleHandle = setTimeout(onTimeout, timeoutMs);
+        idleHandle.unref();
+      };
+      resetIdle();
+      this.spawned.child.stdout?.on('data', resetIdle);
+      this.spawned.child.stderr?.on('data', resetIdle);
+      wallHandle = setTimeout(onTimeout, maxWallMs);
+      wallHandle.unref();
+
+      return () => {
+        if (idleHandle) clearTimeout(idleHandle);
+        if (wallHandle) clearTimeout(wallHandle);
+        this.spawned.child.stdout?.off('data', resetIdle);
+        this.spawned.child.stderr?.off('data', resetIdle);
+      };
+    }
+
+    wallHandle = setTimeout(onTimeout, timeoutMs);
+    wallHandle.unref();
+    return () => {
+      if (wallHandle) clearTimeout(wallHandle);
+    };
+  }
+
+  private rejectAllPending(err: Error): void {
+    for (const [, waiter] of this.pending) {
+      waiter.reject(err);
+    }
+    this.pending.clear();
+  }
+
+  private handleLine(line: string): void {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let msg: JsonRpcMessage;
+    try {
+      msg = JSON.parse(trimmed) as JsonRpcMessage;
+    } catch {
+      return;
+    }
+
+    if (typeof msg.id === 'number' && !msg.method && this.pending.has(msg.id)) {
+      const waiter = this.pending.get(msg.id)!;
+      this.pending.delete(msg.id);
+      if (msg.error) {
+        waiter.reject(
+          new JsonRpcError(
+            formatJsonRpcErrorMessage(msg.error),
+            msg.error.code,
+            msg.error.data,
+          ),
+        );
+      } else {
+        waiter.resolve(msg.result ?? {});
+      }
+      return;
+    }
+
+    // Bidirectional server-to-client JSON-RPC request (MUST ALWAYS reply so server never hangs!)
+    if (msg.id !== undefined && msg.id !== null && typeof msg.method === 'string') {
+      if (msg.method === 'session/request_permission') {
+        const optionId = selectAcpPermissionOption(
+          msg.params ?? {},
+          this.activeTurn?.sandbox ?? 'workspace-write',
+        );
+        this.writeJsonRpc({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            outcome: optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' },
+          },
+        });
+      } else {
+        this.writeJsonRpc({
+          jsonrpc: '2.0',
+          id: msg.id,
+          error: { code: -32601, message: 'Method not supported by client' },
+        });
+      }
+      return;
+    }
+
+    // Streaming notifications
+    if (msg.method === 'session/update' && msg.params) {
+      if (this.activeTurn && !this.activeTurn.loadingHistory) {
+        this.activeTurn.onUpdate(msg.params);
+      }
+    }
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.alive = false;
+    this.activeTurn = undefined;
+    this.rejectAllPending(new Error('agy acp runtime disposed'));
+    this.spawned.dispose();
+    try {
+      this.spawned.child.stdin?.end();
+    } catch {
+      // ignore
+    }
+    terminateChildProcess(this.spawned.child);
+  }
+}
+
 /**
- * Official Google Antigravity (`agy acp --stdio`) BYOS CLI adapter speaking JSON-RPC 2.0 ACP.
+ * Official Google Antigravity (`agy acp --stdio`) BYOS CLI adapter speaking JSON-RPC 2.0 ACP,
+ * backed by a 30-minute idle-evicted persistent warm session pool.
  */
 export class AntigravityCliDriver implements CliProviderAdapter {
   readonly provider = 'antigravity' as const;
   private readonly binaryName: string;
   private readonly baseArgs: string[];
-  private readonly prices?: Record<string, ModelPrice>;
+  private readonly enablePool: boolean;
+  private readonly pool: WarmSessionPool<WarmAntigravityAcpRuntime>;
+  private prices?: Record<string, ModelPrice>;
 
   constructor(options: AntigravityCliDriverOptions = {}) {
     this.binaryName = options.binaryName ?? 'antigravity';
     this.baseArgs = options.args ?? ['acp', '--stdio'];
+    this.enablePool =
+      options.enablePool ?? (this.binaryName === 'antigravity' && options.args === undefined);
+    this.pool = new WarmSessionPool<WarmAntigravityAcpRuntime>(
+      options.idleTtlMs ?? ANTIGRAVITY_POOL_IDLE_TTL_MS,
+    );
     this.prices = options.prices;
+  }
+
+  updatePrices(prices: Record<string, ModelPrice>): void {
+    this.prices = prices;
+  }
+
+  dispose(): void {
+    this.pool.disposeAll();
   }
 
   async probe(): Promise<CliProviderCapabilities> {
@@ -856,11 +1243,152 @@ export class AntigravityCliDriver implements CliProviderAdapter {
     };
   }
 
+  private async initializeRuntime(
+    runtime: WarmAntigravityAcpRuntime,
+    req: CliTurnRequest,
+    turnHooks: ActiveTurnHooks,
+  ): Promise<void> {
+    await runtime.sendRequest(
+      'initialize',
+      {
+        protocolVersion: 1,
+        clientCapabilities: {},
+        clientInfo: { name: 'dynamicode', version: DYNAMICODE_VERSION },
+      },
+      30_000,
+    );
+
+    const newSessionParams = (): Record<string, unknown> => {
+      const p: Record<string, unknown> = { cwd: req.cwd, mcpServers: [] };
+      if (req.systemPrompt?.trim()) {
+        p._meta = {
+          antigravity: {
+            systemPrompt: { append: req.systemPrompt.trim() },
+          },
+        };
+      }
+      return p;
+    };
+
+    const openNewSession = async (): Promise<Record<string, unknown>> => {
+      try {
+        return await runtime.sendRequest('session/new', newSessionParams(), 30_000);
+      } catch (err) {
+        if (!isAcpAuthError(err)) throw err;
+        try {
+          await runtime.sendRequest('authenticate', { methodId: 'oauth-personal' }, 4_000);
+          return await runtime.sendRequest('session/new', newSessionParams(), 30_000);
+        } catch {
+          throw err;
+        }
+      }
+    };
+
+    let sessionRes: Record<string, unknown>;
+    if (req.resumeSessionId) {
+      try {
+        // Prefer `session/resume` (no history replay)
+        sessionRes = await runtime.sendRequest(
+          'session/resume',
+          { sessionId: req.resumeSessionId, cwd: req.cwd, mcpServers: [] },
+          30_000,
+        );
+      } catch (resumeErr) {
+        if (isAcpAuthError(resumeErr)) throw resumeErr;
+        // Fall back to `session/load` with replay gated by `loadingHistory = true`
+        turnHooks.loadingHistory = true;
+        try {
+          sessionRes = await runtime.sendRequest(
+            'session/load',
+            { sessionId: req.resumeSessionId, cwd: req.cwd, mcpServers: [] },
+            30_000,
+          );
+        } catch (loadErr) {
+          if (isAcpAuthError(loadErr)) throw loadErr;
+          sessionRes = await openNewSession();
+        } finally {
+          turnHooks.loadingHistory = false;
+        }
+      }
+    } else {
+      sessionRes = await openNewSession();
+    }
+
+    runtime.acpSessionId =
+      typeof sessionRes.sessionId === 'string' && sessionRes.sessionId
+        ? sessionRes.sessionId
+        : req.resumeSessionId ?? req.sessionId;
+    runtime.sessionMeta = extractModelsFromAcpSessionNew(sessionRes);
+    runtime.appliedModelId = runtime.sessionMeta.currentModelId;
+    runtime.appliedEffortValue = runtime.sessionMeta.effortConfigOption?.currentValue;
+  }
+
+  private async syncModelAndEffort(
+    runtime: WarmAntigravityAcpRuntime,
+    req: CliTurnRequest,
+  ): Promise<void> {
+    const acpSessionId = runtime.acpSessionId!;
+
+    // 1. Model selection (re-read configOptions from response BEFORE matching thought_level!)
+    const matchedModelId = matchAcpModelId(req.model, runtime.sessionMeta);
+    if (matchedModelId && matchedModelId !== runtime.appliedModelId) {
+      if (runtime.sessionMeta.modelConfigOption) {
+        const res = await runtime.sendRequest('session/set_config_option', {
+          sessionId: acpSessionId,
+          configId: runtime.sessionMeta.modelConfigOption.id,
+          value: matchedModelId,
+        });
+        runtime.appliedModelId = matchedModelId;
+        // Re-read refreshed configOptions if returned by the server
+        if (Array.isArray(res.configOptions)) {
+          const updatedOpts = parseConfigOptionsArray(res.configOptions);
+          const found = findConfigOptions(updatedOpts);
+          runtime.sessionMeta = {
+            ...runtime.sessionMeta,
+            currentModelId: matchedModelId,
+            rawConfigOptions: updatedOpts,
+            modelConfigOption: found.modelConfigOption ?? runtime.sessionMeta.modelConfigOption,
+            effortConfigOption: found.effortConfigOption ?? runtime.sessionMeta.effortConfigOption,
+          };
+          runtime.appliedEffortValue = runtime.sessionMeta.effortConfigOption?.currentValue;
+        }
+      } else {
+        await runtime.sendRequest('session/set_model', {
+          sessionId: acpSessionId,
+          modelId: matchedModelId,
+        });
+        runtime.appliedModelId = matchedModelId;
+      }
+    }
+
+    // 2. Reasoning effort selection using the active model's refreshed configOptions
+    const matchedEffort = matchAcpEffortValue(req.effort, runtime.sessionMeta.effortConfigOption);
+    if (
+      matchedEffort &&
+      runtime.sessionMeta.effortConfigOption &&
+      matchedEffort !== runtime.appliedEffortValue
+    ) {
+      await runtime.sendRequest('session/set_config_option', {
+        sessionId: acpSessionId,
+        configId: runtime.sessionMeta.effortConfigOption.id,
+        value: matchedEffort,
+      });
+      runtime.appliedEffortValue = matchedEffort;
+    }
+  }
+
   async runTurn(
     req: CliTurnRequest,
     onChunk: (chunk: CliStreamChunk) => void,
     signal?: AbortSignal,
   ): Promise<CliTurnResult> {
+    if (signal?.aborted) {
+      const msg = '任务已取消';
+      onChunk({ kind: 'error', message: msg, code: 'ABORTED' });
+      onChunk({ kind: 'done', exitCode: 130 });
+      return { ok: false, text: '', exitCode: 130, error: msg };
+    }
+
     const caps = await this.probe();
     if (!caps.installed || !caps.binaryPath) {
       const error = 'CLI agy 未安装或未登录';
@@ -868,124 +1396,45 @@ export class AntigravityCliDriver implements CliProviderAdapter {
       return { ok: false, text: '', error };
     }
 
-    const args = buildAntigravityAcpArgs(req.sandbox, this.baseArgs);
-    const fullPrompt = composePromptWithContext(req, { includeSystemPrompt: true });
-    const startMs = Date.now();
-    let firstTokenMs: number | undefined;
-    let acpSessionId: string | undefined;
-    let streamedText = '';
-    let settled = false;
+    const poolKey = `${caps.binaryPath}\0${req.sessionId}\0${req.cwd}\0${req.sandbox}`;
+    let runtime = this.enablePool ? this.pool.get(poolKey) : undefined;
+    let isFreshRuntime = false;
 
-    const spawned = spawnCliProcess(caps.binaryPath, args, {
-      cwd: req.cwd,
-      env: req.env,
-      signal,
-      timeoutMs: req.timeoutMs,
-    });
-
-    const stderrChunks: string[] = [];
-    let nextRpcId = 1;
-    const pending = new Map<
-      number,
-      { resolve: (val: Record<string, unknown>) => void; reject: (err: Error) => void }
-    >();
-
-    const writeJsonRpc = (payload: Record<string, unknown>): void => {
-      if (spawned.child.stdin && !spawned.child.stdin.destroyed) {
-        spawned.child.stdin.write(`${JSON.stringify(payload)}\n`, 'utf8');
-      }
-    };
-
-    const sendRequest = (
-      method: string,
-      params?: Record<string, unknown>,
-    ): Promise<Record<string, unknown>> => {
-      const id = nextRpcId++;
-      return new Promise((resolve, reject) => {
-        pending.set(id, { resolve, reject });
-        writeJsonRpc({ jsonrpc: '2.0', id, method, params });
-      });
-    };
-
-    const rejectAllPending = (err: Error): void => {
-      for (const [, waiter] of pending) {
-        waiter.reject(err);
-      }
-      pending.clear();
-    };
-
-    const onAbortNotify = (): void => {
-      if (acpSessionId) {
-        writeJsonRpc({
-          jsonrpc: '2.0',
-          method: 'session/cancel',
-          params: { sessionId: acpSessionId },
-        });
-      }
-      rejectAllPending(new Error('任务已取消'));
-    };
-
-    if (signal) {
-      if (signal.aborted) {
-        onAbortNotify();
-      } else {
-        signal.addEventListener('abort', onAbortNotify, { once: true });
+    if (!runtime) {
+      try {
+        const args = buildAntigravityAcpArgs(req.sandbox, this.baseArgs);
+        runtime = new WarmAntigravityAcpRuntime(caps.binaryPath, args, req.cwd, req.env);
+        isFreshRuntime = true;
+      } catch (err) {
+        if (err instanceof AbortBeforeSpawnError) {
+          const msg = '任务已取消';
+          onChunk({ kind: 'error', message: msg, code: 'ABORTED' });
+          onChunk({ kind: 'done', exitCode: 130 });
+          return { ok: false, text: '', exitCode: 130, error: msg };
+        }
+        throw err;
       }
     }
 
-    const splitter = createLineSplitter((line) => {
-      const trimmed = line.trim();
-      if (!trimmed) return;
-      let msg: JsonRpcMessage;
-      try {
-        msg = JSON.parse(trimmed) as JsonRpcMessage;
-      } catch {
-        return;
-      }
+    const startMs = Date.now();
+    let firstTokenMs: number | undefined;
+    let streamedText = '';
+    let streamedUsage: TurnUsageRaw | undefined;
+    let aborted = false;
+    let timedOut = false;
 
-      // Response to one of our outgoing JSON-RPC requests
-      if (typeof msg.id === 'number' && !msg.method && pending.has(msg.id)) {
-        const waiter = pending.get(msg.id)!;
-        pending.delete(msg.id);
-        if (msg.error) {
-          waiter.reject(
-            new JsonRpcError(
-              msg.error.message ?? `ACP RPC error ${msg.error.code ?? ''}`,
-              msg.error.code,
-            ),
-          );
-        } else {
-          waiter.resolve(msg.result ?? {});
+    const toolTracker = createAcpToolStateTracker();
+    const thinkingFilter = createThinkingDeltaFilter();
+    const turnHooks: ActiveTurnHooks = {
+      sandbox: req.sandbox,
+      loadingHistory: false,
+      toolTracker,
+      thinkingFilter,
+      onUpdate: (updateParams) => {
+        const mapped = parseAcpSessionUpdate(updateParams, { toolTracker, thinkingFilter });
+        if (mapped.usage) {
+          streamedUsage = mapped.usage;
         }
-        return;
-      }
-
-      // Bidirectional server-to-client JSON-RPC request (MUST ALWAYS reply so server never hangs!)
-      if (msg.id !== undefined && msg.id !== null && typeof msg.method === 'string') {
-        if (msg.method === 'session/request_permission') {
-          const optionId = selectAcpPermissionOption(msg.params ?? {}, req.sandbox);
-          writeJsonRpc({
-            jsonrpc: '2.0',
-            id: msg.id,
-            result: {
-              outcome: optionId
-                ? { outcome: 'selected', optionId }
-                : { outcome: 'cancelled' },
-            },
-          });
-        } else {
-          writeJsonRpc({
-            jsonrpc: '2.0',
-            id: msg.id,
-            error: { code: -32601, message: 'Method not supported by client' },
-          });
-        }
-        return;
-      }
-
-      // Streaming server-to-client notification
-      if (msg.method === 'session/update' && msg.params) {
-        const mapped = parseAcpSessionUpdate(msg.params);
         for (const chunk of mapped.chunks) {
           if (!firstTokenMs && (chunk.kind === 'text' || chunk.kind === 'thinking')) {
             firstTokenMs = Date.now();
@@ -995,103 +1444,58 @@ export class AntigravityCliDriver implements CliProviderAdapter {
         if (mapped.textDelta) {
           streamedText += mapped.textDelta;
         }
-      }
-    });
+      },
+    };
+    runtime.setActiveTurn(turnHooks);
 
-    spawned.child.stdout?.on('data', (buf: Buffer) => splitter.push(buf));
-    spawned.child.stderr?.on('data', (buf: Buffer) => {
-      stderrChunks.push(buf.toString('utf8'));
+    let abortReject!: (err: Error) => void;
+    const abortRacePromise = new Promise<never>((_res, rej) => {
+      abortReject = rej;
     });
-    spawned.child.on('error', (err) => rejectAllPending(err));
-    spawned.child.on('close', (code) => {
-      splitter.flush();
-      if (!settled) {
-        const detail = stderrChunks.join('').trim();
-        rejectAllPending(
-          new Error(detail || `agy acp exited unexpectedly with code ${code ?? 1}`),
-        );
-      }
+    abortRacePromise.catch(() => {});
+
+    const onAbort = (): void => {
+      aborted = true;
+      // Send `session/cancel` FIRST, wait briefly for graceful settle, then evict/kill!
+      runtime!.sendCancel();
+      setTimeout(() => {
+        abortReject(new Error('任务已取消'));
+      }, Math.min(ANTIGRAVITY_CANCEL_SETTLE_MS, 250)).unref();
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    const clearTurnTimeout = runtime.attachTurnTimeout(req.timeoutMs, () => {
+      timedOut = true;
+      abortReject(new Error(`agy acp 执行超时 (${req.timeoutMs}ms)`));
     });
 
     try {
-      // 1. Initialize handshake
-      await sendRequest('initialize', {
-        protocolVersion: 1,
-        clientCapabilities: {},
-        clientInfo: { name: 'dynamicode', version: '0.1.3' },
-      });
-
-      // 2. Open or resume ACP session
-      let sessionRes: Record<string, unknown>;
-      if (req.resumeSessionId) {
-        try {
-          sessionRes = await sendRequest('session/load', {
-            sessionId: req.resumeSessionId,
-            cwd: req.cwd,
-            mcpServers: [],
-          });
-          acpSessionId =
-            typeof sessionRes.sessionId === 'string' ? sessionRes.sessionId : req.resumeSessionId;
-        } catch (resumeErr) {
-          if (isAcpAuthError(resumeErr)) throw resumeErr;
-          sessionRes = await sendRequest('session/new', {
-            cwd: req.cwd,
-            mcpServers: [],
-          });
-          acpSessionId = typeof sessionRes.sessionId === 'string' ? sessionRes.sessionId : req.sessionId;
+      if (isFreshRuntime) {
+        await Promise.race([this.initializeRuntime(runtime, req, turnHooks), abortRacePromise]);
+        if (this.enablePool) {
+          this.pool.set(poolKey, runtime);
         }
       } else {
-        sessionRes = await sendRequest('session/new', {
-          cwd: req.cwd,
-          mcpServers: [],
-        });
-        acpSessionId = typeof sessionRes.sessionId === 'string' ? sessionRes.sessionId : req.sessionId;
+        this.pool.touch(poolKey);
       }
 
-      // 3. Apply matched model & effort via configOptions / set_model
-      const meta = extractModelsFromAcpSessionNew(sessionRes);
-      const matchedModelId = matchAcpModelId(req.model, meta);
-      if (matchedModelId && matchedModelId !== meta.currentModelId) {
-        try {
-          if (meta.modelConfigOption) {
-            await sendRequest('session/set_config_option', {
-              sessionId: acpSessionId,
-              configId: meta.modelConfigOption.id,
-              value: matchedModelId,
-            });
-          } else {
-            await sendRequest('session/set_model', {
-              sessionId: acpSessionId,
-              modelId: matchedModelId,
-            });
-          }
-        } catch {
-          // Keep proceeding with session default if server rejects non-critical model switch
-        }
-      }
+      await Promise.race([this.syncModelAndEffort(runtime, req), abortRacePromise]);
 
-      const matchedEffort = matchAcpEffortValue(req.effort, meta.effortConfigOption);
-      if (matchedEffort && meta.effortConfigOption && matchedEffort !== meta.effortConfigOption.currentValue) {
-        try {
-          await sendRequest('session/set_config_option', {
-            sessionId: acpSessionId,
-            configId: meta.effortConfigOption.id,
-            value: matchedEffort,
-          });
-        } catch {
-          // Non-fatal if effort option is unsupported on the active model
-        }
-      }
+      // Never re-prepend systemPrompt on Turn 2+ (already injected once on session/new `_meta`)
+      const promptText = composePromptWithContext(req, { includeSystemPrompt: false });
+      const promptRes = await Promise.race([
+        runtime.sendRequest('session/prompt', {
+          sessionId: runtime.acpSessionId,
+          prompt: [{ type: 'text', text: promptText }],
+        }),
+        abortRacePromise,
+      ]);
 
-      // 4. Send prompt and stream live notifications until completion
-      const promptRes = await sendRequest('session/prompt', {
-        sessionId: acpSessionId,
-        prompt: [{ type: 'text', text: fullPrompt }],
-      });
-
-      settled = true;
       const endMs = Date.now();
-      const rawUsage = extractAcpPromptUsage(promptRes);
+      const rawUsage = extractAcpPromptUsage(promptRes) ?? streamedUsage;
       const usage = rawUsage
         ? buildUsageSummary({
             startMs,
@@ -1117,49 +1521,61 @@ export class AntigravityCliDriver implements CliProviderAdapter {
         });
       }
 
-      onChunk({ kind: 'done', providerSessionId: acpSessionId, exitCode: 0 });
+      if (this.enablePool) {
+        this.pool.touch(poolKey);
+      }
+
+      onChunk({ kind: 'done', providerSessionId: runtime.acpSessionId, exitCode: 0 });
       return {
         ok: true,
         text: streamedText,
-        providerSessionId: acpSessionId,
+        providerSessionId: runtime.acpSessionId,
         exitCode: 0,
         usage,
       };
     } catch (err) {
-      settled = true;
-      const message = spawned.wasAborted()
+      // On abort, timeout, or fatal process error, evict/kill runtime cleanly (`restartRuntimeAfterInterrupt`)
+      if (this.enablePool) {
+        this.pool.evict(poolKey);
+      } else {
+        runtime.dispose();
+      }
+
+      const message = aborted
         ? '任务已取消'
-        : spawned.wasTimedOut()
+        : timedOut
           ? `agy acp 执行超时 (${req.timeoutMs}ms)`
           : isAcpAuthError(err)
             ? 'Antigravity 尚未登录，请先运行 agy login 完成 Google 登录'
             : err instanceof Error
               ? err.message
               : String(err);
-      const code = spawned.wasAborted()
+      const code = aborted
         ? 'ABORTED'
-        : spawned.wasTimedOut()
+        : timedOut
           ? 'TIMEOUT'
           : isAcpAuthError(err)
             ? 'AUTH_REQUIRED'
             : 'ANTIGRAVITY_ACP_ERROR';
 
       onChunk({ kind: 'error', message, code });
-      onChunk({ kind: 'done', providerSessionId: acpSessionId, exitCode: 1 });
+      onChunk({ kind: 'done', providerSessionId: runtime.acpSessionId, exitCode: 1 });
       return {
         ok: false,
         text: streamedText,
-        providerSessionId: acpSessionId,
+        providerSessionId: runtime.acpSessionId,
         exitCode: 1,
         error: message,
       };
     } finally {
+      clearTurnTimeout();
       if (signal) {
-        signal.removeEventListener('abort', onAbortNotify);
+        signal.removeEventListener('abort', onAbort);
       }
-      spawned.dispose();
-      spawned.child.stdin?.end();
-      terminateChildProcess(spawned.child);
+      runtime.setActiveTurn(undefined);
+      if (!this.enablePool) {
+        runtime.dispose();
+      }
     }
   }
 }

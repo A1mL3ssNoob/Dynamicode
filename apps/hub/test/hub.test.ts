@@ -724,7 +724,8 @@ describe('@dynamic/hub integration', () => {
     );
     expect(termMsg.data).toBe('hello from remote pty\r\n');
 
-    // Heartbeat & disconnect offline sync
+    // Heartbeat emits transient ws:device.telemetry without spamming SQLite event seq
+    const seqBeforeHeartbeat = hub.kernel.eventStore.getHeadSeq();
     workerWs.send(
       JSON.stringify({
         type: 'ws:worker.heartbeat',
@@ -735,13 +736,32 @@ describe('@dynamic/hub integration', () => {
         latency: '7ms',
       }),
     );
-    await webCollector.waitFor(
-      (m) =>
-        m.type === 'ws:event' &&
-        (m.event as { type?: string; entityId?: string }).type === 'device.status.updated' &&
-        (m.event as { entityId?: string }).entityId === 'worker-mac-test',
+    const telemetryMsg = await webCollector.waitFor(
+      (m) => m.type === 'ws:device.telemetry' && m.deviceId === 'worker-mac-test',
     );
-    expect(hub.kernel.getSnapshot().devices.find((d) => d.id === 'worker-mac-test')?.cpu).toBe(42);
+    expect(telemetryMsg.cpu).toBe(42);
+    expect(telemetryMsg.latency).toBe(7);
+    expect(hub.kernel.eventStore.getHeadSeq()).toBe(seqBeforeHeartbeat);
+
+    // /api/snapshot overlays live in-memory telemetry without SQLite writes
+    const snapAfterHb = await getJson<{ snapshot: WorkspaceSnapshot }>(hub.url, '/api/snapshot');
+    expect(
+      snapAfterHb.data.snapshot.devices.find((d) => d.id === 'worker-mac-test')?.cpu,
+    ).toBe(42);
+
+    // Terminal exit relay: Worker -> Hub -> Web client
+    workerWs.send(
+      JSON.stringify({
+        type: 'ws:terminal.exit',
+        ptyId: 'pty-1',
+        deviceId: 'worker-mac-test',
+        exitCode: 0,
+      }),
+    );
+    const termExitMsg = await webCollector.waitFor(
+      (m) => m.type === 'ws:terminal.exit' && m.ptyId === 'pty-1',
+    );
+    expect(termExitMsg.exitCode).toBe(0);
 
     workerWs.close();
     await webCollector.waitFor(
@@ -1095,9 +1115,14 @@ describe('@dynamic/hub integration', () => {
 
     await hub.syncLiveCatalog(true);
 
-    // Health reports bumped version 0.1.4
-    const health = await getJson<{ version: string }>(hub.url, '/api/health');
-    expect(health.data.version).toBe('0.1.4');
+    // Health reports bumped version 0.1.5 + runtime identity
+    const health = await getJson<{ version: string; pid: number; channel: string }>(
+      hub.url,
+      '/api/health',
+    );
+    expect(health.data.version).toBe('0.1.5');
+    expect(health.data.pid).toBe(process.pid);
+    expect(health.data.channel).toBeTruthy();
 
     // Connect Worker with multi-disk diskVolumes and inspect effort + thinking chunks
     const workerDevice: DeviceNode = {
@@ -1199,7 +1224,7 @@ describe('@dynamic/hub integration', () => {
       check();
     });
 
-    // Heartbeat updates diskVolumes cleanly
+    // Heartbeat updates live diskVolumes cleanly via overlaid snapshot without SQLite spam
     workerWs.send(
       JSON.stringify({
         type: 'ws:worker.heartbeat',
@@ -1214,8 +1239,9 @@ describe('@dynamic/hub integration', () => {
       }),
     );
     await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    const snapWithDisk = await getJson<{ snapshot: WorkspaceSnapshot }>(hub.url, '/api/snapshot');
     expect(
-      hub.kernel.getSnapshot().devices.find((d) => d.id === workerDevice.id)?.diskVolumes?.[0]
+      snapWithDisk.data.snapshot.devices.find((d) => d.id === workerDevice.id)?.diskVolumes?.[0]
         ?.usedGb,
     ).toBe(460);
 
@@ -1544,7 +1570,7 @@ describe('@dynamic/hub integration', () => {
     });
 
     const reconciledSnap = hub.kernel.getSnapshot();
-    expect(reconciledSnap.release.currentVersion).toBe('0.1.4');
+    expect(reconciledSnap.release.currentVersion).toBe('0.1.5');
     expect(reconciledSnap.release.availableVersion).toBeNull();
     expect(reconciledSnap.release.phase).toBeNull();
     expect(reconciledSnap.release.downloadedPath).toBeUndefined();
@@ -1898,5 +1924,386 @@ describe('@dynamic/hub integration', () => {
 
     workerWs.close();
     webWs.close();
+  });
+
+  it('v0.1.5: recovers zombie run/downloading/online states on startup and blocks untrusted cross-origin mutations with 403', async () => {
+    const store = new EventStore({ dbPath: ':memory:' });
+    const preKernel = new KernelHost({ eventStore: store });
+
+    // Seed zombie states left behind by an abrupt crash
+    await preKernel.commitEvent(
+      {
+        type: 'thread.created',
+        actor: { kind: 'system', id: 'test' },
+        entityType: 'thread',
+        entityId: 'T-zombie',
+        payload: {
+          thread: {
+            id: 'T-zombie',
+            title: 'Zombie Thread',
+            channel: 'main',
+            status: 'run',
+            model: 'anthropic/claude-opus-4.6',
+            device: 'dev-zombie',
+            progress: 0.4,
+            tokens: '1K',
+            cache: '0%',
+            started: '10:00',
+            sessions: ['S-zombie'],
+          },
+        },
+      },
+      { dispatch: false },
+    );
+    await preKernel.commitEvent(
+      {
+        type: 'session.created',
+        actor: { kind: 'system', id: 'test' },
+        entityType: 'session',
+        entityId: 'S-zombie',
+        payload: {
+          session: {
+            id: 'S-zombie',
+            thread: 'T-zombie',
+            title: 'Zombie Session',
+            model: 'anthropic/claude-opus-4.6',
+            device: 'dev-zombie',
+            status: 'run',
+            time: '10:00',
+            state: '执行中',
+          },
+        },
+      },
+      { dispatch: false },
+    );
+    await preKernel.commitEvent(
+      {
+        type: 'review.started',
+        actor: { kind: 'system', id: 'test' },
+        entityType: 'review',
+        entityId: '99',
+        payload: { pr: 99, title: 'Zombie Review', thread: 'T-zombie' },
+      },
+      { dispatch: false },
+    );
+    await preKernel.commitEvent(
+      {
+        type: 'schedule.created',
+        actor: { kind: 'system', id: 'test' },
+        entityType: 'schedule',
+        entityId: 'sch-zombie',
+        payload: {
+          schedule: {
+            id: 'sch-zombie',
+            name: 'Zombie Cron',
+            prompt: 'check',
+            freq: 'daily',
+            time: '09:00',
+            channel: 'main',
+            model: 'anthropic/claude-opus-4.6',
+            device: 'dev-zombie',
+            notify: 'found',
+            until: 'never',
+            on: true,
+            runs: [{ id: 'run-z1', time: '09:00', st: 'run', sum: 'running' }],
+          },
+        },
+      },
+      { dispatch: false },
+    );
+    await preKernel.commitEvent(
+      {
+        type: 'device.registered',
+        actor: { kind: 'worker', id: 'dev-zombie' },
+        entityType: 'device',
+        entityId: 'dev-zombie',
+        payload: {
+          device: {
+            id: 'dev-zombie',
+            name: 'Zombie Box',
+            role: 'Worker',
+            icon: 'monitor',
+            os: 'windows',
+            osVersion: 'Windows 11',
+            arch: 'x64',
+            status: 'online',
+            cpu: 10,
+            mem: [8, 32],
+            disk: [100, 512],
+            uptime: '1h',
+            latency: '2ms',
+            capabilities: [],
+            tools: [],
+            cliProviders: [],
+            repos: [],
+          },
+        },
+      },
+      { dispatch: false },
+    );
+    await preKernel.commitEvent(
+      {
+        type: 'release.updated',
+        actor: { kind: 'system', id: 'test' },
+        entityType: 'release',
+        entityId: 'release',
+        payload: {
+          phase: 'downloading',
+          downloadProgress: 0.45,
+          downloadedPath: '/tmp/incomplete.exe',
+        },
+      },
+      { dispatch: false },
+    );
+
+    let shutdownHookCalls = 0;
+    const hub = await startTestHub({
+      kernel: preKernel,
+      onShutdownRequested: async () => {
+        shutdownHookCalls += 1;
+        await hub.close();
+      },
+    });
+    const recovered = hub.kernel.getSnapshot();
+
+    expect(recovered.sessions.find((s) => s.id === 'S-zombie')?.status).toBe('fail');
+    expect(recovered.sessions.find((s) => s.id === 'S-zombie')?.state).toBe('服务重启中断');
+    expect(recovered.threads.find((t) => t.id === 'T-zombie')?.status).toBe('fail');
+    expect(recovered.reviews['99']?.state).toBe('done');
+    expect(
+      recovered.schedules.find((s) => s.id === 'sch-zombie')?.runs.find((r) => r.id === 'run-z1')
+        ?.st,
+    ).toBe('fail');
+    expect(recovered.devices.find((d) => d.id === 'dev-zombie')?.status).toBe('offline');
+    expect(recovered.release.phase).toBeNull();
+    expect(recovered.release.downloadProgress).toBeUndefined();
+    expect(recovered.release.downloadedPath).toBeUndefined();
+
+    // Untrusted cross-origin POST /api/commands is rejected with 403 and no ACAO header
+    const evilPost = await fetch(`${hub.url}/api/commands`, {
+      method: 'POST',
+      headers: {
+        Origin: 'https://evil.example.com',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ type: 'settings.update', payload: { font: 'mono' } }),
+    });
+    expect(evilPost.status).toBe(403);
+    expect(evilPost.headers.get('access-control-allow-origin')).toBeNull();
+    expect(evilPost.headers.get('access-control-allow-private-network')).toBeNull();
+
+    // Untrusted OPTIONS preflight also rejected with 403
+    const evilPreflight = await fetch(`${hub.url}/api/commands`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'https://evil.example.com',
+        'Access-Control-Request-Method': 'POST',
+      },
+    });
+    expect(evilPreflight.status).toBe(403);
+    expect(evilPreflight.headers.get('access-control-allow-origin')).toBeNull();
+
+    // Loopback POST /api/admin/shutdown responds 200 and shuts down cleanly
+    const shutdownRes = await postJson<{ ok: boolean; shuttingDown: boolean; pid: number }>(
+      hub.url,
+      '/api/admin/shutdown',
+    );
+    expect(shutdownRes.status).toBe(200);
+    expect(shutdownRes.data.ok).toBe(true);
+    expect(shutdownRes.data.shuttingDown).toBe(true);
+    expect(shutdownRes.data.pid).toBe(process.pid);
+
+    await new Promise<void>((resolve) => setTimeout(resolve, 60));
+    expect(shutdownHookCalls).toBe(1);
+    preKernel.close();
+    store.close();
+  });
+
+  it('v0.1.5: replays mid-turn status & chunks on WS connect, preserves partial chunks on cancelJob, and respects pause/delete abort reasons', async () => {
+    const hub = await startTestHub({ autoDispatchJobs: true });
+    await hub.syncLiveCatalog(true);
+
+    const workerDevice: DeviceNode = {
+      id: 'worker-v015-ctrl',
+      name: 'V015 Control Worker',
+      role: 'Worker',
+      icon: 'monitor',
+      os: 'windows',
+      osVersion: 'Windows 11',
+      arch: 'x64',
+      status: 'online',
+      cpu: 10,
+      mem: [8, 32],
+      disk: [100, 512],
+      uptime: '1h',
+      latency: '2ms',
+      capabilities: ['Git'],
+      tools: ['powershell', 'git', 'claude'],
+      cliProviders: ['claude'],
+      cliAccounts: CLAUDE_AUTH_ACCOUNTS,
+      repos: [],
+      tailscaleIp: '100.64.0.77',
+    };
+
+    // Unregistered worker sending a non-register frame gets UNAUTHORIZED
+    const unauthWs = new WebSocket(hub.workerWsUrl);
+    const unauthCollector = createMessageCollector(unauthWs);
+    await waitForWsOpen(unauthWs);
+    unauthWs.send(
+      JSON.stringify({
+        type: 'ws:worker.heartbeat',
+        deviceId: 'spoofed',
+        cpu: 1,
+        mem: [1, 8],
+        disk: [1, 100],
+      }),
+    );
+    const errMsg = await unauthCollector.waitFor((m) => m.type === 'ws:error');
+    expect(errMsg.code).toBe('UNAUTHORIZED');
+    unauthWs.close();
+
+    // Connect registered Worker that streams chunks and holds the turn open until released/cancelled
+    const workerWs = new WebSocket(hub.workerWsUrl);
+    await waitForWsOpen(workerWs);
+
+    const activeJobs = new Map<string, { sessionId?: string }>();
+    workerWs.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+      if (msg.type === 'ws:worker.job') {
+        const job = msg.job as { id: string; sessionId?: string; payload: { prompt?: string } };
+        activeJobs.set(job.id, { sessionId: job.sessionId });
+        workerWs.send(
+          JSON.stringify({
+            type: 'ws:worker.chunk',
+            jobId: job.id,
+            sessionId: job.sessionId,
+            chunk: { kind: 'thinking', text: 'Analyzing partial state' },
+          }),
+        );
+        workerWs.send(
+          JSON.stringify({
+            type: 'ws:worker.chunk',
+            jobId: job.id,
+            sessionId: job.sessionId,
+            chunk: { kind: 'tool_start', callId: 'tc-1', verb: 'Read', arg: 'src/app.ts' },
+          }),
+        );
+        workerWs.send(
+          JSON.stringify({
+            type: 'ws:worker.chunk',
+            jobId: job.id,
+            sessionId: job.sessionId,
+            chunk: { kind: 'text', text: 'Partial streamed answer' },
+          }),
+        );
+      }
+    });
+
+    workerWs.send(JSON.stringify({ type: 'ws:worker.register', device: workerDevice }));
+    await new Promise<void>((resolve, reject) => {
+      const deadline = Date.now() + 3000;
+      const check = () => {
+        if (hub.getConnectedWorkers().some((w) => w.deviceId === workerDevice.id)) {
+          resolve();
+          return;
+        }
+        if (Date.now() > deadline) {
+          reject(new Error('Worker did not register in time'));
+          return;
+        }
+        setTimeout(check, 20);
+      };
+      check();
+    });
+
+    // 1. Partial chunks preserved on workerHub.cancelJob
+    const cancelJobPromise = hub.workerHub.dispatchJob(workerDevice.id, {
+      id: 'job-cancel-partial',
+      kind: 'cli.turn',
+      sessionId: 'S-cancel-partial',
+      payload: { prompt: 'hold-open', provider: 'claude' },
+    });
+    await new Promise<void>((resolve) => setTimeout(resolve, 60));
+    expect(hub.workerHub.cancelJob('job-cancel-partial')).toBe(true);
+    const cancelledRes = await cancelJobPromise;
+    expect(cancelledRes.ok).toBe(false);
+    expect(Array.isArray((cancelledRes.data as { chunks?: unknown[] })?.chunks)).toBe(true);
+    expect((cancelledRes.data as { chunks?: unknown[] }).chunks?.length).toBe(3);
+
+    // 2. Start a streaming session -> connect a fresh Web `/ws` mid-turn -> verify replay frames!
+    const sPause = await postJson<{ ok: boolean; data: { sessionId: string } }>(
+      hub.url,
+      '/api/commands',
+      {
+        type: 'session.create',
+        payload: {
+          prompt: 'long-turn-for-replay-and-pause',
+          model: 'anthropic/claude-opus-4.6',
+        },
+      },
+    );
+    expect(sPause.data.ok).toBe(true);
+    const pauseSid = sPause.data.data.sessionId;
+    await new Promise<void>((resolve) => setTimeout(resolve, 80));
+
+    const lateWebWs = new WebSocket(hub.wsUrl);
+    const lateCollector = createMessageCollector(lateWebWs);
+    await waitForWsOpen(lateWebWs);
+    await lateCollector.waitFor((m) => m.type === 'ws:snapshot');
+    const replayedStatus = await lateCollector.waitFor(
+      (m) => m.type === 'ws:turn.status' && m.sessionId === pauseSid,
+    );
+    expect(replayedStatus.phase).toBe('streaming');
+    const replayedText = await lateCollector.waitFor(
+      (m) =>
+        m.type === 'ws:session.chunk' &&
+        m.sessionId === pauseSid &&
+        (m.chunk as { kind?: string; text?: string })?.kind === 'text',
+    );
+    expect((replayedText.chunk as { text?: string }).text).toBe('Partial streamed answer');
+    lateWebWs.close();
+
+    // 3. `session.pause` flushes partial chunks & keeps `status === 'pause'` (NEVER overwritten to 'done'!)
+    const pauseRes = await postJson<{ ok: boolean; snapshot: WorkspaceSnapshot }>(
+      hub.url,
+      '/api/commands',
+      { type: 'session.pause', payload: { id: pauseSid } },
+    );
+    expect(pauseRes.data.ok).toBe(true);
+    await new Promise<void>((resolve) => setTimeout(resolve, 60));
+    const snapAfterPause = hub.kernel.getSnapshot();
+    expect(snapAfterPause.sessions.find((s) => s.id === pauseSid)?.status).toBe('pause');
+    expect(
+      snapAfterPause.transcripts[pauseSid]?.some(
+        (it) => it.k === 'assistant' && it.text.includes('Partial streamed answer'),
+      ),
+    ).toBe(true);
+
+    // 4. `session.delete` mid-turn does NOT resurrect transcripts or session state
+    const sDel = await postJson<{ ok: boolean; data: { sessionId: string } }>(
+      hub.url,
+      '/api/commands',
+      {
+        type: 'session.create',
+        payload: {
+          prompt: 'long-turn-for-delete',
+          model: 'anthropic/claude-opus-4.6',
+        },
+      },
+    );
+    const delSid = sDel.data.data.sessionId;
+    await new Promise<void>((resolve) => setTimeout(resolve, 60));
+
+    const delRes = await postJson<{ ok: boolean }>(hub.url, '/api/commands', {
+      type: 'session.delete',
+      payload: { id: delSid },
+    });
+    expect(delRes.data.ok).toBe(true);
+    await new Promise<void>((resolve) => setTimeout(resolve, 60));
+    const snapAfterDel = hub.kernel.getSnapshot();
+    expect(snapAfterDel.sessions.some((s) => s.id === delSid)).toBe(false);
+    expect(snapAfterDel.transcripts[delSid]).toBeUndefined();
+
+    workerWs.close();
   });
 });

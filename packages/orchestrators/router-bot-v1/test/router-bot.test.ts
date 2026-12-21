@@ -1410,6 +1410,36 @@ describe('5. Output Projection & Noise Filter (docs/00 §1.1 & docs/03 §4.2)', 
       expect(normalItem.redacted).toBeUndefined();
     }
   });
+
+  it('preserves ok: false on failed tool_end transcript items', () => {
+    const chunks: CliStreamChunk[] = [
+      { kind: 'tool_start', callId: 'fail-1', verb: 'Read', arg: 'missing-file.ts' },
+      { kind: 'tool_end', callId: 'fail-1', ok: false, out: 'ENOENT: file not found' },
+      { kind: 'tool_start', callId: 'ok-1', verb: 'Read', arg: 'existing.ts' },
+      { kind: 'tool_end', callId: 'ok-1', ok: true, out: 'export const x = 1;' },
+    ];
+
+    const projected = projectWorkerStream(chunks, {
+      threadId: 'T-140',
+      sessionId: 'S-196',
+      time: '10:40',
+    });
+
+    const failedTool = projected.transcriptItems.find((it) => it.id === 'tr-tool-fail-1');
+    expect(failedTool?.k).toBe('tool');
+    if (failedTool?.k === 'tool') {
+      expect(failedTool.ok).toBe(false);
+      expect(failedTool.running).toBe(false);
+      expect(failedTool.out).toContain('ENOENT');
+    }
+
+    const okTool = projected.transcriptItems.find((it) => it.id === 'tr-tool-ok-1');
+    expect(okTool?.k).toBe('tool');
+    if (okTool?.k === 'tool') {
+      expect(okTool.ok).toBeUndefined();
+      expect(okTool.running).toBe(false);
+    }
+  });
 });
 
 describe('6. Independent Diff-Only Review Agent (docs/00 §2.4)', () => {
@@ -1769,7 +1799,7 @@ describe('8. Model-Driven Main Bot Directive & RouterBotV1Engine Orchestration',
     expect(dispatched.sessionId).toBe('S-205');
     expect(dispatched.issueId).toBe('DYN-19');
     expect(dispatched.model).toBe('anthropic/claude-opus-4.6');
-    expect(dispatched.effort).toBe('high');
+    expect(dispatched.effort).toBe('medium');
     expect(dispatched.device).toBe('win-desk');
 
     const threadEvt = mock.emittedEvents.find((e) => e.type === 'thread.created');

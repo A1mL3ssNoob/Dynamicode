@@ -71,19 +71,6 @@ export const REVIEW_VERDICT_META: Record<
   run: { icon: null, label: '审查中', cls: 'run' },
 };
 
-export const SAMPLE_TOOL_CALLS: string[] = [
-  'Read design/tokens.json',
-  'Read design/components/Button.json',
-  'Read design/components/Field.json',
-  'Read apps/mobile/src/auth/LoginScreen.tsx',
-  'Grep "RememberMe" apps/',
-  'Read apps/mobile/src/auth/useLogin.ts',
-  'Read apps/mobile/src/theme/index.ts',
-  'Glob apps/mobile/src/components/**',
-  'Read apps/mobile/src/components/Button.tsx',
-  'Read apps/mobile/src/components/TextField.tsx',
-];
-
 const SCHEDULE_FREQ_LABEL: Record<string, string> = {
   daily: '每天',
   weekdays: '工作日',

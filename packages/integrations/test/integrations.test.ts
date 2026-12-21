@@ -877,6 +877,74 @@ describe('ReleaseManager (idle gating, rollback, GitHub check, SHA-256)', () => 
     }
   });
 
+  it('deduplicates concurrent downloadUpdate() calls so they share one fetch and valid SHA-256', async () => {
+    const chunk1 = Buffer.from('concurrent-installer-chunk-1-');
+    const chunk2 = Buffer.from('concurrent-installer-chunk-2');
+    const fullBytes = Buffer.concat([chunk1, chunk2]);
+    const validSha256 = computeSha256(fullBytes);
+
+    let fetchCount = 0;
+    const delayedFetch: FetchLike = async () => {
+      fetchCount += 1;
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      return {
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        headers: {
+          get: (name: string) =>
+            name.toLowerCase() === 'content-length' ? String(fullBytes.byteLength) : null,
+        },
+        body: new ReadableStream<Uint8Array>({
+          async start(controller) {
+            controller.enqueue(chunk1);
+            await new Promise((resolve) => setTimeout(resolve, 25));
+            controller.enqueue(chunk2);
+            controller.close();
+          },
+        }),
+        json: async () => ({}),
+      };
+    };
+
+    const dir = mkdtempSync(join(tmpdir(), 'dynamic-concurrent-upd-'));
+    try {
+      const mgr = new ReleaseManager({
+        initialState: makeReleaseState(),
+        fetchImpl: delayedFetch,
+      });
+
+      const opts = {
+        downloadUrl: 'https://objects.example.test/Dynamicode_0.1.5_x64-setup.exe',
+        updatesDir: dir,
+        tag: 'v0.1.5',
+        assetName: 'Dynamicode_0.1.5_x64-setup.exe',
+        expectedSha256: validSha256,
+      };
+
+      const p1 = mgr.downloadUpdate(opts);
+      const p2 = mgr.downloadUpdate(opts);
+      expect(p1).toBe(p2);
+
+      const [r1, r2] = await Promise.all([p1, p2]);
+      expect(fetchCount).toBe(1);
+      expect(r1).toEqual(r2);
+      expect(r1.verified).toBe(true);
+      expect(r1.sha256).toBe(validSha256);
+      expect(r1.bytes).toBe(fullBytes.byteLength);
+      expect(existsSync(r1.downloadedPath)).toBe(true);
+      expect(readFileSync(r1.downloadedPath).equals(fullBytes)).toBe(true);
+
+      // After settlement, a subsequent call starts a fresh download cleanly
+      const r3 = await mgr.downloadUpdate(opts);
+      expect(fetchCount).toBe(2);
+      expect(r3.verified).toBe(true);
+      expect(r3.sha256).toBe(validSha256);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('verifies SHA-256 checksums for buffers and files', async () => {
     const payload = 'dynamic-ade-release-artifact-v0.9.5';
     const digest = computeSha256(payload);

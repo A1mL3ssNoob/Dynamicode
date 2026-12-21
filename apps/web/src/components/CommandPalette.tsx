@@ -228,6 +228,7 @@ export const CommandPalette: React.FC = () => {
             setActiveIndex(0);
           }}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing) return;
             if (e.key === 'ArrowDown') {
               e.preventDefault();
               setActiveIndex((i) => Math.min(items.length - 1, i + 1));

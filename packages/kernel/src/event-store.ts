@@ -175,6 +175,7 @@ export class EventStore {
     }
 
     this.db = new DatabaseSync(this.dbPath);
+    this.db.exec('PRAGMA busy_timeout = 5000;');
 
     if (this.dbPath !== ':memory:') {
       this.db.exec('PRAGMA journal_mode = WAL;');
@@ -201,6 +202,7 @@ export class EventStore {
     const currentVersion = currentVersionRaw ? Number(currentVersionRaw) : 0;
 
     if (currentVersion > 0 && currentVersion < EVENT_STORE_SCHEMA_VERSION) {
+      this.checkpointWal();
       backupDatabase(this.dbPath, {
         backupsDir: this.backupsDir,
         label: `pre-v${EVENT_STORE_SCHEMA_VERSION}`,
@@ -506,6 +508,18 @@ export class EventStore {
   deleteSecret(key: string): void {
     this.assertOpen();
     this.deleteMeta(`${VAULT_PREFIX}${key}`);
+  }
+
+  /**
+   * Flushes and truncates the SQLite WAL file into the main database file.
+   * No-op for `:memory:` databases.
+   */
+  checkpointWal(): void {
+    this.assertOpen();
+    if (this.dbPath === ':memory:') {
+      return;
+    }
+    this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
   }
 
   close(): void {

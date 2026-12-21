@@ -52,6 +52,61 @@ export function formatElapsed(ms: number): string {
   return `${mins}m ${String(secs).padStart(2, '0')}s`;
 }
 
+function extractMessageFromJson(value: unknown): string | null {
+  if (!value || typeof value !== 'object') return null;
+  const obj = value as Record<string, unknown>;
+  if (typeof obj.message === 'string' && obj.message.trim()) {
+    return obj.message.trim();
+  }
+  if (obj.error) {
+    if (typeof obj.error === 'string' && obj.error.trim()) return obj.error.trim();
+    const nested = extractMessageFromJson(obj.error);
+    if (nested) return nested;
+  }
+  if (obj.detail && typeof obj.detail === 'string' && obj.detail.trim()) {
+    return obj.detail.trim();
+  }
+  return null;
+}
+
+/**
+ * Unwraps nested JSON error payloads (e.g. `API Error: 400 {"error":{"message":"..."}}`)
+ * into concise, human-readable text.
+ */
+export function formatReadableError(raw: string | undefined): string {
+  if (!raw) return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+
+  // Direct JSON payload
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const msg = extractMessageFromJson(JSON.parse(trimmed));
+      if (msg) return msg;
+    } catch {
+      // fall through
+    }
+  }
+
+  // Embedded JSON payload after prefix (e.g. "API Error: 429 {...}")
+  const braceIdx = trimmed.indexOf('{');
+  const lastBraceIdx = trimmed.lastIndexOf('}');
+  if (braceIdx >= 0 && lastBraceIdx > braceIdx) {
+    const prefix = trimmed.slice(0, braceIdx).trim().replace(/[:：]\s*$/, '');
+    const jsonPart = trimmed.slice(braceIdx, lastBraceIdx + 1);
+    try {
+      const msg = extractMessageFromJson(JSON.parse(jsonPart));
+      if (msg) {
+        return prefix && prefix.length <= 32 ? `${prefix}：${msg}` : msg;
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  return trimmed.replace(/\\n/g, ' ').replace(/\s+/g, ' ');
+}
+
 function stageLabelFor(turn: ClientTurnState): string {
   switch (turn.phase) {
     case 'sending':
@@ -120,19 +175,20 @@ export const TurnStatusPill: React.FC<TurnStatusPillProps> = ({
   const label = stageLabelFor(turn);
 
   if (isError || isAborted) {
+    const readableErr = formatReadableError(turn.error || turn.detail);
     return (
       <div className={`turn-pill turn-pill-err ${className}`.trim()} role="status">
         <div className="turn-pill-row">
           <span className={`turn-pill-dot ${isError ? 'err' : 'muted'}`} />
           <span className={`turn-pill-stage ${isError ? 'err' : ''}`}>{label}</span>
-          {(turn.error || turn.detail) && (
-            <span className="turn-pill-inline-err">{turn.error || turn.detail}</span>
+          {readableErr && (
+            <span className="turn-pill-inline-err">{readableErr}</span>
           )}
           {onRetry && turn.optimisticPrompt && (
             <button
               type="button"
               className="text-btn"
-              style={{ fontSize: 12.5, marginLeft: 4 }}
+              style={{ fontSize: 12.5, marginLeft: 4, flex: 'none', whiteSpace: 'nowrap' }}
               onClick={() => onRetry(turn.optimisticPrompt!)}
             >
               <Icon name="refresh" size="xs" />

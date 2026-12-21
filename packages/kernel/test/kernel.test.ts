@@ -1,8 +1,10 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { DatabaseSync } from 'node:sqlite';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  DYNAMICODE_VERSION,
   WorkspaceSnapshotSchema,
   type CanonicalEvent,
   type CliAccountStatus,
@@ -675,7 +677,7 @@ describe('Projection Determinism & Full Domain Coverage', () => {
         actor: USER_ACTOR,
         entityType: 'release',
         entityId: 'release',
-        payload: { targetVersion: '0.1.2' },
+        payload: { targetVersion: DYNAMICODE_VERSION },
       });
       await host.commitEvent({
         type: 'setting.updated',
@@ -727,7 +729,7 @@ describe('Projection Determinism & Full Domain Coverage', () => {
       expect(liveState.settings.benchmarks.updatedAt).toBe('2026-12-21T10:05:00.000Z');
 
       // Release rolled back & auto-update paused; legacy sandbox field stripped
-      expect(liveState.release.currentVersion).toBe('0.1.2');
+      expect(liveState.release.currentVersion).toBe(DYNAMICODE_VERSION);
       expect(liveState.settings.release.auto).toBe(false);
       expect(liveState.settings.theme).toBe('dark');
       expect(liveState.settings.notify.urgent).toBe(false);
@@ -1045,6 +1047,329 @@ describe('Projection Determinism & Full Domain Coverage', () => {
       expect(host2.rebuildFromEventLog()).toEqual(reconciled);
     } finally {
       host2.close();
+    }
+  });
+
+  it('recovers automatically from corrupt snapshot cache and checkpoints WAL frames on backupDatabase()', async () => {
+    const tmpDir = makeTempDir('dynamic-kernel-corrupt-');
+    const dbPath = path.join(tmpDir, 'resilience.db');
+
+    const h1 = new KernelHost({ config: { dbPath } });
+    try {
+      await h1.commitEvent({
+        type: 'project.created',
+        actor: USER_ACTOR,
+        entityType: 'project',
+        entityId: 'p-survive',
+        payload: { name: 'Survives Corrupt Cache' },
+      });
+      // Backup while live connection is open (WAL mode) — must checkpoint WAL frames into backup
+      const backupPath = backupDatabase(dbPath, { backupsDir: path.join(tmpDir, 'backups') });
+      expect(backupPath).not.toBeNull();
+
+      const backupHost = new KernelHost({ config: { dbPath: backupPath! } });
+      try {
+        expect(backupHost.getContextStore().getProject('p-survive')?.name).toBe(
+          'Survives Corrupt Cache',
+        );
+      } finally {
+        backupHost.close();
+      }
+    } finally {
+      h1.close();
+    }
+
+    // Corrupt the cached snapshot directly in SQLite
+    const rawDb = new DatabaseSync(dbPath);
+    try {
+      rawDb
+        .prepare("UPDATE snapshots SET state_json = '{not valid json' WHERE id = 'primary'")
+        .run();
+    } finally {
+      rawDb.close();
+    }
+
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const h2 = new KernelHost({ config: { dbPath } });
+    try {
+      expect(warnSpy).toHaveBeenCalled();
+      expect(h2.getContextStore().getProject('p-survive')?.name).toBe('Survives Corrupt Cache');
+      expect(() => WorkspaceSnapshotSchema.parse(h2.getSnapshot())).not.toThrow();
+    } finally {
+      warnSpy.mockRestore();
+      h2.close();
+    }
+  });
+
+  it('persists tool ok:false, clears providerSessionId on model switch, upserts schedule runs, reconciles models on visibility/auth, and caps usageLogs at 2000', async () => {
+    const host = new KernelHost({ config: { dbPath: ':memory:' } });
+    try {
+      // 1. Sync models across claude + codex with both authenticated
+      await host.commitEvent({
+        type: 'catalog.synced',
+        actor: SYSTEM_ACTOR,
+        entityType: 'catalog',
+        entityId: 'catalog',
+        payload: {
+          vendors: [
+            { id: 'anthropic', name: 'Anthropic' },
+            { id: 'openai', name: 'OpenAI' },
+          ],
+          models: [
+            {
+              id: 'anthropic/claude-sonnet-4.5',
+              vendor: 'anthropic',
+              name: 'Claude Sonnet 4.5',
+              note: '',
+            },
+            {
+              id: 'openai/gpt-5.2-codex',
+              vendor: 'openai',
+              name: 'GPT-5.2 Codex',
+              note: '',
+            },
+          ],
+          cliAccounts: [
+            {
+              provider: 'claude',
+              cliName: 'claude',
+              installed: true,
+              authenticated: true,
+              checkedAt: '2026-12-21T21:00:00.000Z',
+            },
+            {
+              provider: 'codex',
+              cliName: 'codex',
+              installed: true,
+              authenticated: true,
+              checkedAt: '2026-12-21T21:00:00.000Z',
+            },
+          ],
+        },
+      });
+      expect(host.getSnapshot().settings.mainModel).toBe('anthropic/claude-sonnet-4.5');
+      expect(host.getSnapshot().bots.main.workStyle.model).toBe('anthropic/claude-sonnet-4.5');
+
+      // Hiding claude agent switches mainModel to codex model
+      await host.commitEvent({
+        type: 'setting.updated',
+        actor: USER_ACTOR,
+        entityType: 'setting',
+        entityId: 'settings',
+        payload: { hiddenAgents: ['claude'] },
+      });
+      expect(host.getSnapshot().settings.mainModel).toBe('openai/gpt-5.2-codex');
+      expect(host.getSnapshot().bots.main.workStyle.model).toBe('openai/gpt-5.2-codex');
+
+      // Hiding the remaining codex model clears mainModel to ''
+      await host.commitEvent({
+        type: 'setting.updated',
+        actor: USER_ACTOR,
+        entityType: 'setting',
+        entityId: 'settings',
+        payload: { hiddenModels: ['openai/gpt-5.2-codex'] },
+      });
+      expect(host.getSnapshot().settings.mainModel).toBe('');
+
+      // Unhide all, then register device where ONLY codex is authenticated -> selects codex
+      await host.commitEvent({
+        type: 'setting.updated',
+        actor: USER_ACTOR,
+        entityType: 'setting',
+        entityId: 'settings',
+        payload: { hiddenAgents: [], hiddenModels: [] },
+      });
+      await host.commitEvent({
+        type: 'device.registered',
+        actor: SYSTEM_ACTOR,
+        entityType: 'device',
+        entityId: 'w-auth',
+        payload: {
+          device: {
+            id: 'w-auth',
+            name: 'w-auth',
+            role: 'Worker',
+            icon: 'monitor',
+            os: 'windows',
+            osVersion: 'Windows 11',
+            arch: 'x64',
+            status: 'online',
+            tailscaleIp: '127.0.0.1',
+            latency: '1 ms',
+            cpu: 10,
+            mem: [8, 32],
+            disk: [100, 512],
+            capabilities: [],
+            tools: ['git'],
+            cliProviders: ['claude', 'codex'],
+            cliAccounts: [
+              {
+                provider: 'claude',
+                cliName: 'claude',
+                installed: true,
+                authenticated: false,
+                checkedAt: '2026-12-21T21:05:00.000Z',
+              },
+              {
+                provider: 'codex',
+                cliName: 'codex',
+                installed: true,
+                authenticated: true,
+                checkedAt: '2026-12-21T21:05:00.000Z',
+              },
+            ],
+            repos: [],
+            uptime: '刚刚',
+          },
+        },
+      });
+      expect(host.getSnapshot().settings.mainModel).toBe('openai/gpt-5.2-codex');
+
+      // 2. Session providerSessionId persistence, clear on model switch, tool ok:false, session.stopped
+      await host.commitEvent({
+        type: 'session.created',
+        actor: BOT_ACTOR,
+        entityType: 'session',
+        entityId: 'S-77',
+        payload: {
+          title: 'Resume Test',
+          model: 'anthropic/claude-sonnet-4.5',
+          device: 'w-auth',
+          cliProvider: 'claude',
+          providerSessionId: 'cli-sess-abc',
+        },
+      });
+      expect(host.getSnapshot().sessions.find((s) => s.id === 'S-77')?.providerSessionId).toBe(
+        'cli-sess-abc',
+      );
+
+      // Effort-only change preserves providerSessionId
+      await host.commitEvent({
+        type: 'session.model.switched',
+        actor: USER_ACTOR,
+        entityType: 'session',
+        entityId: 'S-77',
+        payload: { effort: 'high' },
+      });
+      expect(host.getSnapshot().sessions.find((s) => s.id === 'S-77')?.providerSessionId).toBe(
+        'cli-sess-abc',
+      );
+
+      // Switching model clears providerSessionId
+      await host.commitEvent({
+        type: 'session.model.switched',
+        actor: USER_ACTOR,
+        entityType: 'session',
+        entityId: 'S-77',
+        payload: { model: 'openai/gpt-5.2-codex', cliProvider: 'codex' },
+      });
+      expect(
+        host.getSnapshot().sessions.find((s) => s.id === 'S-77')?.providerSessionId,
+      ).toBeUndefined();
+
+      // Update providerSessionId via session.updated, then stop cleanly with fail state
+      await host.commitEvent({
+        type: 'session.updated',
+        actor: SYSTEM_ACTOR,
+        entityType: 'session',
+        entityId: 'S-77',
+        payload: { providerSessionId: 'codex-sess-999' },
+      });
+      expect(host.getSnapshot().sessions.find((s) => s.id === 'S-77')?.providerSessionId).toBe(
+        'codex-sess-999',
+      );
+      await host.commitEvent({
+        type: 'session.stopped',
+        actor: SYSTEM_ACTOR,
+        entityType: 'session',
+        entityId: 'S-77',
+        payload: { status: 'fail', state: '服务重启中断' },
+      });
+      expect(host.getSnapshot().sessions.find((s) => s.id === 'S-77')).toMatchObject({
+        status: 'fail',
+        state: '服务重启中断',
+      });
+
+      // Tool transcript entry with ok: false persists through update & replay
+      await host.commitEvent({
+        type: 'transcript.entry.appended',
+        actor: BOT_ACTOR,
+        entityType: 'transcript',
+        entityId: 'S-77',
+        payload: {
+          id: 'tr-tool-fail',
+          k: 'tool',
+          verb: 'Run',
+          arg: 'pnpm test',
+          running: true,
+        },
+      });
+      await host.commitEvent({
+        type: 'transcript.entry.updated',
+        actor: BOT_ACTOR,
+        entityType: 'transcript',
+        entityId: 'S-77',
+        payload: {
+          itemId: 'tr-tool-fail',
+          running: false,
+          ok: false,
+          meta: 'exit 1',
+        },
+      });
+      expect(host.getSnapshot().transcripts['S-77'][0]).toMatchObject({
+        id: 'tr-tool-fail',
+        k: 'tool',
+        running: false,
+        ok: false,
+        meta: 'exit 1',
+      });
+
+      // 3. Schedule run upsert transitions 'run' -> 'ok' in place without duplicating
+      await host.commitEvent({
+        type: 'schedule.created',
+        actor: USER_ACTOR,
+        entityType: 'schedule',
+        entityId: 'sch-upsert',
+        payload: { name: '巡检', prompt: '检查健康' },
+      });
+      await host.commitEvent({
+        type: 'schedule.run.recorded',
+        actor: SYSTEM_ACTOR,
+        entityType: 'schedule',
+        entityId: 'sch-upsert',
+        payload: { id: 'run-1', st: 'run', sum: '执行中…' },
+      });
+      await host.commitEvent({
+        type: 'schedule.run.recorded',
+        actor: SYSTEM_ACTOR,
+        entityType: 'schedule',
+        entityId: 'sch-upsert',
+        payload: { id: 'run-1', st: 'ok', sum: '全部通过' },
+      });
+      const sch = host.getSnapshot().schedules.find((s) => s.id === 'sch-upsert');
+      expect(sch?.runs).toHaveLength(1);
+      expect(sch?.runs[0]).toMatchObject({ id: 'run-1', st: 'ok', sum: '全部通过' });
+
+      const snap = host.getSnapshot();
+      expect(() => WorkspaceSnapshotSchema.parse(snap)).not.toThrow();
+      expect(host.rebuildFromEventLog()).toEqual(snap);
+
+      // 4. Verify usageLogs 2000-entry cap via pure rebuildProjection
+      const bulkEvents: CanonicalEvent[] = Array.from({ length: 2005 }, (_, i) => ({
+        id: `evt-u-${i}`,
+        seq: i + 1,
+        ts: '2026-12-21T21:10:00.000Z',
+        type: 'usage.logged',
+        actor: SYSTEM_ACTOR,
+        entityType: 'usage',
+        entityId: `req-${i}`,
+        payload: { session: 'S-77', model: 'openai/gpt-5.2-codex', input: 100, cache: 0, output: 20 },
+      }));
+      const capped = rebuildProjection(snap, bulkEvents);
+      expect(capped.usageLogs).toHaveLength(2000);
+      expect(capped.usageLogs[0].id).toBe('req-2004');
+    } finally {
+      host.close();
     }
   });
 

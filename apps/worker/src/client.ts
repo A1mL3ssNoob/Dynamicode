@@ -238,6 +238,8 @@ export class WorkerDaemon {
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private lastPongAt = 0;
+  private startPromise: Promise<DiscoveredCapabilities> | null = null;
   private stopped = false;
   private readonly activeJobs = new Map<string, AbortController>();
 
@@ -251,7 +253,7 @@ export class WorkerDaemon {
       this.reconnectInitialDelayMs,
       options.reconnectMaxDelayMs ?? 30_000,
     );
-    this.heartbeatIntervalMs = Math.max(250, options.heartbeatIntervalMs ?? 15_000);
+    this.heartbeatIntervalMs = Math.max(50, options.heartbeatIntervalMs ?? 15_000);
     this.transportFactory = options.transportFactory ?? defaultWebSocketFactory;
     this.cliRunner = options.cliRunner ?? new WorkerCliRunner(options.cliRunnerOptions);
     this.logger = options.logger ?? NOOP_LOGGER;
@@ -283,6 +285,12 @@ export class WorkerDaemon {
           ptyId,
           deviceId,
           data: `\r\n[process exited with code ${exitCode}]\r\n`,
+        });
+        this.sendMessage({
+          type: 'ws:terminal.exit',
+          ptyId,
+          deviceId,
+          exitCode,
         });
       },
     });
@@ -322,20 +330,56 @@ export class WorkerDaemon {
 
   /**
    * Start the Worker daemon: probe local capabilities and connect to Hub WebSocket.
+   * Guarded against duplicate `start()` calls when already connecting/connected/reconnecting.
    */
   async start(): Promise<DiscoveredCapabilities> {
+    if (
+      !this.stopped &&
+      (this.state === 'connecting' || this.state === 'connected' || this.state === 'reconnecting')
+    ) {
+      if (this.discovered) return this.discovered;
+      if (this.startPromise) return this.startPromise;
+    }
+    if (this.startPromise) {
+      return this.startPromise;
+    }
+
     this.stopped = false;
     this.reconnectAttempt = 0;
-    const discovered = await this.refreshCapabilities();
-    this.connect();
-    return discovered;
+
+    const pending = (async () => {
+      const discovered = await this.refreshCapabilities();
+      if (!this.stopped) {
+        this.connect();
+      }
+      return discovered;
+    })();
+    this.startPromise = pending;
+
+    try {
+      return await pending;
+    } finally {
+      if (this.startPromise === pending) {
+        this.startPromise = null;
+      }
+    }
+  }
+
+  private abortAllActiveJobs(): void {
+    for (const [jobId, controller] of this.activeJobs) {
+      controller.abort();
+      this.activeJobs.delete(jobId);
+    }
+    this.cliRunner.abortAll();
   }
 
   /**
-   * Gracefully stop the Worker daemon, aborting active jobs and closing terminals & socket.
+   * Gracefully stop the Worker daemon, aborting active jobs, disposing pooled CLI
+   * processes, and closing terminals & socket.
    */
   async stop(): Promise<void> {
     this.stopped = true;
+    this.startPromise = null;
     this.setState('stopped');
 
     if (this.reconnectTimer) {
@@ -344,11 +388,8 @@ export class WorkerDaemon {
     }
     this.clearHeartbeat();
 
-    for (const [jobId, controller] of this.activeJobs) {
-      controller.abort();
-      this.activeJobs.delete(jobId);
-    }
-    this.cliRunner.abortAll();
+    this.abortAllActiveJobs();
+    this.cliRunner.dispose();
     this.terminalManager.closeAll();
 
     if (this.socket) {
@@ -390,6 +431,7 @@ export class WorkerDaemon {
     ws.addEventListener('open', () => {
       if (this.stopped || this.socket !== ws) return;
       this.reconnectAttempt = 0;
+      this.lastPongAt = Date.now();
       this.setState('connected');
       this.logger.info(`[worker] Connected to Hub at ${this.hubUrl} as ${this.getDeviceId()}`);
       this.sendRegister();
@@ -407,11 +449,14 @@ export class WorkerDaemon {
     });
 
     ws.addEventListener('close', (event) => {
-      if (this.socket === ws) {
+      const isCurrentSocket = this.socket === ws;
+      if (isCurrentSocket) {
         this.socket = null;
+        this.clearHeartbeat();
+        // Abort any orphaned in-flight jobs so detached CLI/exec processes do not leak after disconnect
+        this.abortAllActiveJobs();
       }
-      this.clearHeartbeat();
-      if (this.stopped) return;
+      if (this.stopped || !isCurrentSocket) return;
       this.logger.warn(
         `[worker] Disconnected from Hub (code=${event?.code ?? 'unknown'}). Scheduling reconnect...`,
       );
@@ -443,8 +488,33 @@ export class WorkerDaemon {
 
   private startHeartbeat(): void {
     this.clearHeartbeat();
+    this.lastPongAt = Date.now();
     this.heartbeatTimer = setInterval(() => {
+      if (this.stopped || !this.socket) return;
+
+      const staleThresholdMs = this.heartbeatIntervalMs * 2.5;
+      if (this.lastPongAt > 0 && Date.now() - this.lastPongAt > staleThresholdMs) {
+        this.logger.warn(
+          `[worker] Hub liveness timeout (no pong/activity for >${Math.round(staleThresholdMs)}ms). Forcing reconnect...`,
+        );
+        const staleSocket = this.socket;
+        this.socket = null;
+        this.clearHeartbeat();
+        this.abortAllActiveJobs();
+        try {
+          staleSocket.close(4000, 'pong timeout');
+        } catch {
+          // Ignore close errors on stale socket
+        }
+        this.scheduleReconnect();
+        return;
+      }
+
       this.sendHeartbeat();
+      this.sendMessage({
+        type: 'ws:ping',
+        ts: new Date().toISOString(),
+      });
     }, this.heartbeatIntervalMs);
     this.heartbeatTimer.unref?.();
   }
@@ -498,12 +568,21 @@ export class WorkerDaemon {
     if (!this.socket || this.socket.readyState !== WS_OPEN_READY_STATE) {
       return false;
     }
-    const validated = WsClientMessageSchema.parse(message);
-    this.socket.send(JSON.stringify(validated));
-    return true;
+    try {
+      const validated = WsClientMessageSchema.parse(message);
+      this.socket.send(JSON.stringify(validated));
+      return true;
+    } catch (err) {
+      this.logger.warn(
+        `[worker] Failed to send WebSocket message (${message.type}): ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return false;
+    }
   }
 
   private async handleRawMessage(rawData: unknown): Promise<void> {
+    this.lastPongAt = Date.now();
+
     let text: string;
     if (typeof rawData === 'string') {
       text = rawData;
@@ -577,6 +656,18 @@ export class WorkerDaemon {
       const ptyId = typeof msg.ptyId === 'string' ? msg.ptyId : '';
       if (ptyId) {
         this.terminalManager.close(ptyId);
+      }
+      return;
+    }
+
+    if (msgType === 'ws:pong') {
+      this.lastPongAt = Date.now();
+      if (typeof msg.ts === 'string' && this.device) {
+        const sentMs = Date.parse(msg.ts);
+        if (Number.isFinite(sentMs)) {
+          const rttMs = Math.max(0, Date.now() - sentMs);
+          this.device = { ...this.device, latency: `${rttMs}ms` };
+        }
       }
       return;
     }

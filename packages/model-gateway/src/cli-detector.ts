@@ -39,6 +39,8 @@ export interface CliDetectOptions {
   timeoutMs?: number;
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
+  /** Bypass the 5-minute TTL detection cache */
+  forceRefresh?: boolean;
 }
 
 export interface CodingAgentUpdateOptions extends CliDetectOptions {
@@ -149,6 +151,30 @@ const CLI_SPECS: Record<string, CliSpec> = {
 };
 
 const DEFAULT_TIMEOUT_MS = 2500;
+const CLI_DETECT_CACHE_TTL_MS = 5 * 60_000;
+
+const cliDetectCache = new Map<string, { result: CliDetectionResult; expiresAt: number }>();
+
+function getCliCacheKey(name: string): string {
+  const pathEnv = process.env.PATH ?? process.env.Path ?? '';
+  return `${name}\0${pathEnv}`;
+}
+
+/**
+ * Clear cached `detectCli` results (either for a single CLI name or the entire cache).
+ */
+export function invalidateCliCache(name?: string): void {
+  if (!name) {
+    cliDetectCache.clear();
+    return;
+  }
+  const prefix = `${name}\0`;
+  for (const key of Array.from(cliDetectCache.keys())) {
+    if (key.startsWith(prefix)) {
+      cliDetectCache.delete(key);
+    }
+  }
+}
 
 function runExecFileSafe(
   command: string,
@@ -320,31 +346,55 @@ export async function detectCli(
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const spec = CLI_SPECS[name];
 
+  const canUseCache =
+    options.env === undefined && options.platform === undefined && options.forceRefresh !== true;
+  const cacheKey = canUseCache ? getCliCacheKey(name) : '';
+
+  if (canUseCache) {
+    const cached = cliDetectCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return { ...cached.result };
+    }
+    if (cached) {
+      cliDetectCache.delete(cacheKey);
+    }
+  }
+
+  const cacheAndReturn = (result: CliDetectionResult): CliDetectionResult => {
+    if (canUseCache) {
+      cliDetectCache.set(cacheKey, {
+        result: { ...result },
+        expiresAt: Date.now() + CLI_DETECT_CACHE_TTL_MS,
+      });
+    }
+    return result;
+  };
+
   if (name === 'xcrun' && platform !== 'darwin') {
-    return {
+    return cacheAndReturn({
       name,
       installed: false,
       authHint: spec.authHint,
       providerKind: spec.providerKind,
       platform,
-    };
+    });
   }
 
   const binaryPath = await resolveBinaryPath(name, options);
   if (!binaryPath) {
-    return {
+    return cacheAndReturn({
       name,
       installed: false,
       authHint: buildAuthHint(name, false),
       providerKind: spec?.providerKind,
       platform,
-    };
+    });
   }
 
   const versionArgs = spec?.versionArgs ?? ['--version'];
   const version = await probeVersion(binaryPath, versionArgs, timeoutMs, platform, options.env);
 
-  return {
+  return cacheAndReturn({
     name,
     installed: true,
     binaryPath,
@@ -352,7 +402,7 @@ export async function detectCli(
     authHint: buildAuthHint(name, true),
     providerKind: spec?.providerKind,
     platform,
-  };
+  });
 }
 
 export async function detectAllClis(
@@ -838,7 +888,11 @@ export async function updateCodingAgentCli(
   }
 
   const run = await runBinarySafe(binaryToRun, args, updateTimeoutMs, platform, options.env);
-  const after = await detectCliAuth(provider, options);
+  invalidateCliCache(provider);
+  if (provider === 'antigravity') {
+    invalidateCliCache('agy');
+  }
+  const after = await detectCliAuth(provider, { ...options, forceRefresh: true });
 
   return {
     ok: run.ok,

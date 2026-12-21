@@ -487,7 +487,7 @@ export async function fetchLiveModelsForProviders(
   let agyDiscovery: AntigravityAcpDiscoveryResult | undefined;
   if (hasAntigravity) {
     const discoverFn =
-      options.discoverAntigravityModels ?? (() => discoverAntigravityAcpModels({ timeoutMs: 8_000 }));
+      options.discoverAntigravityModels ?? (() => discoverAntigravityAcpModels({ timeoutMs: 30_000 }));
     try {
       agyDiscovery = await discoverFn();
     } catch (err) {

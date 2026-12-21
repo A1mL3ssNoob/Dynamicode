@@ -547,7 +547,7 @@ export const AskCardView: React.FC<AskCardViewProps> = ({
               value={secretVal}
               onChange={(e) => setSecretVal(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter') {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
                   e.preventDefault();
                   void handleSecretSave();
                 }

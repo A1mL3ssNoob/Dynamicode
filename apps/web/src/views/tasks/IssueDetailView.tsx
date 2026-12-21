@@ -553,7 +553,9 @@ export const IssueDetailView: React.FC<IssueDetailViewProps> = ({ issue, snapsho
               onChange={(e) => setTitle(e.target.value)}
               onBlur={commitTitle}
               onKeyDown={(e) => {
-                if (e.key === 'Enter') e.currentTarget.blur();
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                  e.currentTarget.blur();
+                }
               }}
             />
             <textarea
@@ -592,7 +594,7 @@ export const IssueDetailView: React.FC<IssueDetailViewProps> = ({ issue, snapsho
                 value={newSub}
                 onChange={(e) => setNewSub(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
                     e.preventDefault();
                     addSub();
                   }
@@ -730,7 +732,7 @@ export const IssueDetailView: React.FC<IssueDetailViewProps> = ({ issue, snapsho
                       placeholder="写评论，或者 @ 一个模型让它处理"
                       onChange={(e) => setDraft(commentKey, e.target.value)}
                       onKeyDown={(e) => {
-                        if (e.key === 'Enter' && !e.shiftKey) {
+                        if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                           e.preventDefault();
                           void submitComment();
                         }

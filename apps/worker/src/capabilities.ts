@@ -60,7 +60,47 @@ export interface DiscoveredCapabilities {
 const BYTES_PER_GB = 1024 ** 3;
 const KB_PER_GB = 1024 ** 2;
 
+export interface CpuTickSnapshot {
+  busy: number;
+  total: number;
+}
+
 let cachedDiskAggregate: DiskAggregate | null = null;
+let previousCpuSnapshot: CpuTickSnapshot | null = null;
+
+/**
+ * Compute CPU usage percentage (0..100) from two consecutive `os.cpus()` tick snapshots.
+ */
+export function computeCpuPercentFromDeltas(
+  prev: CpuTickSnapshot,
+  curr: CpuTickSnapshot,
+): number {
+  const totalDelta = curr.total - prev.total;
+  if (totalDelta <= 0) return 0;
+  const busyDelta = Math.max(0, curr.busy - prev.busy);
+  return Math.min(100, Math.max(0, Math.round((busyDelta / totalDelta) * 100)));
+}
+
+/**
+ * Reset the cached CPU delta baseline (primarily for deterministic unit tests).
+ */
+export function resetCpuSampleBaseline(baseline: CpuTickSnapshot | null = null): void {
+  previousCpuSnapshot = baseline;
+}
+
+function readCpuTickSnapshot(): CpuTickSnapshot | null {
+  const cpus = os.cpus();
+  if (!cpus || cpus.length === 0) return null;
+  let busy = 0;
+  let total = 0;
+  for (const cpu of cpus) {
+    const t = cpu.times;
+    const coreTotal = t.user + t.nice + t.sys + t.idle + t.irq;
+    busy += coreTotal - t.idle;
+    total += coreTotal;
+  }
+  return { busy, total };
+}
 
 /**
  * Map Node's `process.platform` to Dynamic's canonical `DeviceOs`.
@@ -111,17 +151,18 @@ function estimateCpuPercent(): number {
       }
     }
 
-    // Fallback / Windows: ratio of busy ticks vs total ticks across cores
-    let busy = 0;
-    let total = 0;
-    for (const cpu of cpus) {
-      const t = cpu.times;
-      const coreTotal = t.user + t.nice + t.sys + t.idle + t.irq;
-      busy += coreTotal - t.idle;
-      total += coreTotal;
+    // Windows / fallback: compute delta ticks since previous sample instead of cumulative boot average
+    const curr = readCpuTickSnapshot();
+    if (!curr || curr.total <= 0) return 0;
+
+    if (previousCpuSnapshot && curr.total > previousCpuSnapshot.total) {
+      const pct = computeCpuPercentFromDeltas(previousCpuSnapshot, curr);
+      previousCpuSnapshot = curr;
+      return pct;
     }
-    if (total <= 0) return 0;
-    return Math.min(100, Math.max(0, Math.round((busy / total) * 100)));
+
+    previousCpuSnapshot = curr;
+    return Math.min(100, Math.max(0, Math.round((curr.busy / curr.total) * 100)));
   } catch {
     return 0;
   }

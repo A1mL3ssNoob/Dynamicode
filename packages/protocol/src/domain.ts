@@ -304,6 +304,7 @@ export const SessionSchema = z.object({
   sandbox: z.enum(['none', 'workspace-write', 'read-only', 'danger-full-access']).optional(),
   viewMode: SessionViewModeSchema.optional(),
   effort: ReasoningEffortSchema.optional(),
+  providerSessionId: z.string().optional(),
 });
 export type Session = z.infer<typeof SessionSchema>;
 
@@ -363,6 +364,7 @@ export const TranscriptItemSchema = z.discriminatedUnion('k', [
     out: z.string().optional(),
     diff: z.array(DiffLineSchema).optional(),
     running: z.boolean().optional(),
+    ok: z.boolean().optional(),
     ts: z.string().optional(),
   }),
   z.object({

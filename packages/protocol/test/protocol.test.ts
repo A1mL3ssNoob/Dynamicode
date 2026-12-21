@@ -4,6 +4,7 @@ import {
   CliAccountStatusSchema,
   CliStreamChunkSchema,
   CliTurnRequestSchema,
+  DYNAMICODE_VERSION,
   DeviceNodeSchema,
   DiskVolumeSchema,
   IssueCommentSchema,
@@ -13,6 +14,7 @@ import {
   ReasoningEffortSchema,
   ReleaseStateSchema,
   ResolveAskRequestSchema,
+  SessionSchema,
   TranscriptItemSchema,
   TurnPhaseSchema,
   UpdateSettingsRequestSchema,
@@ -101,8 +103,9 @@ describe('@dynamic/protocol', () => {
       expect(Object.keys(rule.weights)).toHaveLength(0);
     }
 
+    expect(DYNAMICODE_VERSION).toBe('0.1.5');
     expect(parsed.settings.mainModel).toBe('');
-    expect(parsed.settings.mainEffort).toBe('high');
+    expect(parsed.settings.mainEffort).toBe('medium');
     expect(parsed.settings.hiddenAgents).toEqual([]);
     expect(parsed.settings.hiddenModels).toEqual([]);
     expect(parsed.settings.review.model).toBe('');
@@ -115,8 +118,9 @@ describe('@dynamic/protocol', () => {
     });
     expect('sandbox' in parsed.settings).toBe(false);
     expect(parsed.release.repo).toBe('A1mL3ssNoob/Dynamicode');
-    expect(parsed.release.currentVersion).toBe('0.1.4');
-    expect(parsed.release.releases[0].notes).toContain('Dynamicode v0.1.4');
+    expect(parsed.release.currentVersion).toBe('0.1.5');
+    expect(parsed.release.releases[0].notes).toContain('Dynamicode v0.1.5');
+    expect(parsed.release.devBuild.ver).toBe('0.1.5-dev');
 
     const liveRelease = ReleaseStateSchema.parse({
       ...parsed.release,
@@ -228,6 +232,27 @@ describe('@dynamic/protocol', () => {
     });
     expect(redactedThink.k === 'think' && redactedThink.redacted).toBe(true);
 
+    const failedTool = TranscriptItemSchema.parse({
+      id: 'tl-1',
+      k: 'tool',
+      verb: 'Run',
+      arg: 'pnpm test',
+      ok: false,
+    });
+    expect(failedTool.k === 'tool' && failedTool.ok).toBe(false);
+
+    const sessWithResume = SessionSchema.parse({
+      id: 'S-1',
+      title: 'Resume Session',
+      model: 'anthropic/claude-sonnet-4',
+      device: 'dev-1',
+      status: 'run',
+      time: '刚刚',
+      state: '执行中',
+      providerSessionId: 'cli-sess-abc123',
+    });
+    expect(sessWithResume.providerSessionId).toBe('cli-sess-abc123');
+
     const cost = calculateRequestCost(
       'anthropic/claude-sonnet-4',
       100_000,
@@ -324,11 +349,31 @@ describe('@dynamic/protocol', () => {
     });
     expect(turnStatusMsg.type).toBe('ws:turn.status');
 
+    const telemetryMsg = WsServerMessageSchema.parse({
+      type: 'ws:device.telemetry',
+      deviceId: 'dev-1',
+      cpu: 24.5,
+      mem: [12.3, 32],
+      disk: [400, 1000],
+      diskVolumes: [{ mount: 'C:', usedGb: 120, totalGb: 256 }],
+      latency: 4,
+      ts: '2026-12-21T13:15:00.000Z',
+    });
+    expect(telemetryMsg.type).toBe('ws:device.telemetry');
+
     const clientMsg = WsClientMessageSchema.parse({
       type: 'ws:subscribe',
       sinceSeq: 0,
     });
     expect(clientMsg.type).toBe('ws:subscribe');
+
+    const ptyExitClientMsg = WsClientMessageSchema.parse({
+      type: 'ws:terminal.exit',
+      ptyId: 'pty-1',
+      deviceId: 'dev-1',
+      exitCode: 0,
+    });
+    expect(ptyExitClientMsg.type).toBe('ws:terminal.exit');
 
     const resolveAsk = ResolveAskRequestSchema.parse({
       decision: 'approve',

@@ -696,6 +696,7 @@ export class ReleaseManager {
   private readonly downloadTimeoutMs: number;
   private readonly platform: NodeJS.Platform;
   private readonly arch: string;
+  private downloadInFlight: Promise<DownloadUpdateResult> | null = null;
 
   constructor(options: ReleaseManagerOptions) {
     this.state = structuredClone(options.initialState);
@@ -1108,9 +1109,27 @@ export class ReleaseManager {
    * Stream-download a release installer into `<updatesDir>/<sanitizedTag>/<assetName>`,
    * report download progress `0..1`, and verify its SHA-256 digest if provided.
    *
-   * On SHA-256 mismatch, deletes the downloaded file and throws an explicit integrity error.
+   * Deduplicates concurrent calls via an in-flight promise so simultaneous triggers never
+   * corrupt `${targetPath}.part`. On SHA-256 mismatch, deletes the downloaded file and
+   * throws an explicit integrity error.
    */
-  async downloadUpdate(options: DownloadUpdateOptions): Promise<DownloadUpdateResult> {
+  downloadUpdate(options: DownloadUpdateOptions): Promise<DownloadUpdateResult> {
+    if (this.downloadInFlight) {
+      return this.downloadInFlight;
+    }
+
+    const run = this.executeDownloadUpdate(options).finally(() => {
+      if (this.downloadInFlight === run) {
+        this.downloadInFlight = null;
+      }
+    });
+    this.downloadInFlight = run;
+    return run;
+  }
+
+  private async executeDownloadUpdate(
+    options: DownloadUpdateOptions,
+  ): Promise<DownloadUpdateResult> {
     if (!this.fetchImpl) {
       throw new Error('当前运行环境不支持 fetch，无法下载更新包');
     }

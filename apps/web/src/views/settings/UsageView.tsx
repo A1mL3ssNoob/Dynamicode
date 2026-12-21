@@ -34,6 +34,93 @@ const RANGE_LABELS: Record<UsageRangeId, string> = {
   month: '本月',
 };
 
+function matchesUsageRange(
+  timeStr: string,
+  range: UsageRangeId,
+  now: Date = new Date(),
+): boolean {
+  const raw = timeStr.trim();
+  if (!raw) return true;
+
+  // Short time-of-day only (e.g. "14:20" or "14:20:05") has no calendar date — treat as today
+  if (/^\d{1,2}:\d{2}(:\d{2})?$/.test(raw)) {
+    return true;
+  }
+
+  // Chinese relative date hints
+  if (/^(刚刚|今天)/.test(raw) || /(分钟前|小时前)/.test(raw)) {
+    return true;
+  }
+  if (/^(昨天|前天)/.test(raw)) {
+    return range !== 'today';
+  }
+  const daysAgoMatch = raw.match(/(\d+)\s*天前/);
+  if (daysAgoMatch) {
+    const days = Number(daysAgoMatch[1]);
+    if (range === 'today') return days === 0;
+    if (range === 'week') return days <= 7;
+    return days <= 30;
+  }
+  const weeksAgoMatch = raw.match(/(\d+)\s*周前/);
+  if (weeksAgoMatch) {
+    const weeks = Number(weeksAgoMatch[1]);
+    if (range === 'today') return false;
+    if (range === 'week') return weeks <= 1;
+    return weeks <= 4;
+  }
+  if (/^上周/.test(raw)) {
+    return range === 'month';
+  }
+
+  // Parse explicit calendar dates: YYYY-MM-DD / YYYY/MM/DD / ISO-8601 / MM-DD / MM/DD
+  let parsedMs: number | null = null;
+  if (/\d{4}[-/]\d{1,2}[-/]\d{1,2}/.test(raw) || raw.includes('T')) {
+    const ts = Date.parse(raw.replace(/\//g, '-'));
+    if (!Number.isNaN(ts)) parsedMs = ts;
+  } else {
+    const mdMatch = raw.match(/^(\d{1,2})[-/](\d{1,2})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?/);
+    if (mdMatch) {
+      const month = Number(mdMatch[1]) - 1;
+      const day = Number(mdMatch[2]);
+      const hour = mdMatch[3] ? Number(mdMatch[3]) : 0;
+      const min = mdMatch[4] ? Number(mdMatch[4]) : 0;
+      const sec = mdMatch[5] ? Number(mdMatch[5]) : 0;
+      const candidate = new Date(now.getFullYear(), month, day, hour, min, sec);
+      if (candidate.getTime() - now.getTime() > 86_400_000) {
+        candidate.setFullYear(now.getFullYear() - 1);
+      }
+      parsedMs = candidate.getTime();
+    }
+  }
+
+  if (parsedMs === null) {
+    return true;
+  }
+
+  const startOfToday = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate(),
+  ).getTime();
+  const dayMs = 86_400_000;
+  if (range === 'today') return parsedMs >= startOfToday;
+  if (range === 'week') return parsedMs >= startOfToday - 6 * dayMs;
+  return parsedMs >= startOfToday - 29 * dayMs;
+}
+
+function parseTokenEstimate(raw?: string): number | null {
+  if (!raw) return null;
+  const cleaned = raw.trim().replace(/,/g, '');
+  const m = cleaned.match(/^([\d.]+)\s*([kKmM])?$/);
+  if (!m) return null;
+  const num = Number(m[1]);
+  if (Number.isNaN(num) || num <= 0) return null;
+  const suffix = m[2]?.toLowerCase();
+  if (suffix === 'm') return Math.round(num * 1_000_000);
+  if (suffix === 'k') return Math.round(num * 1_000);
+  return Math.round(num);
+}
+
 function computeRecordedSummary(snapshot: WorkspaceSnapshot): {
   count: number;
   recordedCost: number;
@@ -241,23 +328,27 @@ export const UsageView: React.FC<UsageViewProps> = ({ snapshot, tab }) => {
     ));
   };
 
+  const rangeFilteredLogs = useMemo(
+    () => snapshot.usageLogs.filter((x) => matchesUsageRange(x.time, range)),
+    [snapshot.usageLogs, range],
+  );
+
   const filteredLogs = useMemo(() => {
-    const list = snapshot.usageLogs.filter(
+    return rangeFilteredLogs.filter(
       (x) => modelFilter === 'all' || x.model === modelFilter,
     );
-    return list;
-  }, [snapshot.usageLogs, modelFilter]);
+  }, [rangeFilteredLogs, modelFilter]);
 
   const modelStatsRows = useMemo(() => {
     const modelIds = Array.from(
       new Set([
         ...snapshot.models.map((m) => m.id),
-        ...snapshot.usageLogs.map((x) => x.model),
+        ...rangeFilteredLogs.map((x) => x.model),
       ]),
     );
     return modelIds
       .map((modelId) => {
-        const all = snapshot.usageLogs.filter((x) => x.model === modelId);
+        const all = rangeFilteredLogs.filter((x) => x.model === modelId);
         if (all.length === 0) return null;
         const ok = all.filter((x) => x.ok);
         const avg = (fn: (x: UsageRequestLog) => number) =>
@@ -278,7 +369,7 @@ export const UsageView: React.FC<UsageViewProps> = ({ snapshot, tab }) => {
       })
       .filter((r): r is NonNullable<typeof r> => r !== null)
       .sort((a, b) => b.count - a.count);
-  }, [snapshot.models, snapshot.usageLogs, getModelName]);
+  }, [snapshot.models, rangeFilteredLogs, getModelName]);
 
   const navTab = (next: UsageTabId) => navigate(`#/settings/usage/${next}`);
 
@@ -906,7 +997,7 @@ export const UsageView: React.FC<UsageViewProps> = ({ snapshot, tab }) => {
     );
   }
 
-  const totalOkCost = snapshot.usageLogs
+  const totalOkCost = rangeFilteredLogs
     .filter((x) => x.ok)
     .reduce((acc, x) => acc + x.cost, 0);
 
@@ -914,7 +1005,7 @@ export const UsageView: React.FC<UsageViewProps> = ({ snapshot, tab }) => {
     string,
     { id: string; title: string; model: string; input: number; cache: number; cost: number }
   >();
-  for (const log of snapshot.usageLogs) {
+  for (const log of rangeFilteredLogs) {
     if (!log.ok) continue;
     const prev = sessionMap.get(log.session);
     if (prev) {
@@ -952,19 +1043,69 @@ export const UsageView: React.FC<UsageViewProps> = ({ snapshot, tab }) => {
       return [s.title, s.model, hitPct, sharePct, handoffCount];
     });
 
-  const handoffRows = handoffList.map((pkt) => ({
-    time: pkt.taskId,
-    label:
-      pkt.fromModel && pkt.toModel
-        ? `${getModelName(pkt.fromModel)} → ${getModelName(pkt.toModel)}`
-        : pkt.header,
-    mode: '交接包',
-    inject: pkt.tokensEstimate ?? '2.9K',
-    diff: '−92%',
-    taskId: pkt.taskId,
-  }));
+  // Compute real handoff token average from actual HandoffPacket entries
+  const measuredHandoffTokens = handoffList
+    .map((pkt) => parseTokenEstimate(pkt.tokensEstimate))
+    .filter((n): n is number => n !== null);
+  const avgHandoffTokens =
+    measuredHandoffTokens.length > 0
+      ? Math.round(
+          measuredHandoffTokens.reduce((a, b) => a + b, 0) /
+            measuredHandoffTokens.length,
+        )
+      : null;
 
-  const hasDevTelemetry = sessMetrics.length > 0 || handoffRows.length > 0;
+  // Compute real cache eviction cold-start cost across observed in-session model switches
+  const switchColdCosts: number[] = [];
+  const lastModelBySession = new Map<string, string>();
+  for (let i = rangeFilteredLogs.length - 1; i >= 0; i -= 1) {
+    const log = rangeFilteredLogs[i];
+    if (!log.ok) continue;
+    const prevModel = lastModelBySession.get(log.session);
+    if (prevModel && prevModel !== log.model) {
+      const price = snapshot.modelPrices[log.model];
+      const uncached = Math.max(0, log.input - log.cache);
+      if (price && uncached > 0) {
+        switchColdCosts.push((uncached / 1_000_000) * price.inputPerM);
+      }
+    }
+    lastModelBySession.set(log.session, log.model);
+  }
+  const avgSwitchColdCost =
+    switchColdCosts.length > 0
+      ? switchColdCosts.reduce((a, b) => a + b, 0) / switchColdCosts.length
+      : null;
+
+  const totalLockedDecisions = handoffList.reduce(
+    (acc, pkt) => acc + pkt.lockedDecisions.length,
+    0,
+  );
+  const totalFailedAttempts = handoffList.reduce(
+    (acc, pkt) => acc + pkt.failedAttempts.length,
+    0,
+  );
+
+  const handoffRows = handoffList.map((pkt) => {
+    const matchingSess = snapshot.sessions.find((x) => x.thread === pkt.taskId);
+    const sessTotals = matchingSess ? sessionMap.get(matchingSess.id) : undefined;
+    const pktTokens = parseTokenEstimate(pkt.tokensEstimate);
+    let diffText = '—';
+    if (sessTotals && sessTotals.input > 0 && pktTokens !== null && sessTotals.input > pktTokens) {
+      const savedPct = Math.round((1 - pktTokens / sessTotals.input) * 100);
+      if (savedPct > 0) diffText = `−${savedPct}%`;
+    }
+    return {
+      time: pkt.taskId,
+      label:
+        pkt.fromModel && pkt.toModel
+          ? `${getModelName(pkt.fromModel)} → ${getModelName(pkt.toModel)}`
+          : pkt.header,
+      mode: '交接包',
+      inject: pkt.tokensEstimate || '—',
+      diff: diffText,
+      taskId: pkt.taskId,
+    };
+  });
 
   return (
     <>
@@ -1006,30 +1147,42 @@ export const UsageView: React.FC<UsageViewProps> = ({ snapshot, tab }) => {
           <div className="grid c4">
             <div className="card stat" style={{ minHeight: 96 }}>
               <span className="k">单次交接成本</span>
-              <span className="v num">{hasDevTelemetry ? '2.9K' : '—'}</span>
+              <span className="v num">
+                {avgHandoffTokens !== null ? formatKCount(avgHandoffTokens) : '—'}
+              </span>
               <span className="d">
-                {hasDevTelemetry ? '对比全量重放节省 92%' : '暂无交接记录'}
+                {avgHandoffTokens !== null
+                  ? `基于 ${measuredHandoffTokens.length} 次交接包实测平均注入`
+                  : '暂无交接记录'}
               </span>
             </div>
             <div className="card stat" style={{ minHeight: 96 }}>
               <span className="k">缓存驱逐开销</span>
-              <span className="v num">{hasDevTelemetry ? '+$0.18' : '—'}</span>
+              <span className="v num">
+                {avgSwitchColdCost !== null ? `+${formatUsd(avgSwitchColdCost)}` : '—'}
+              </span>
               <span className="d">
-                {hasDevTelemetry ? '平均每次切换冷启动增量' : '暂无切换数据'}
+                {avgSwitchColdCost !== null
+                  ? `基于 ${switchColdCosts.length} 次会话内模型切换实测`
+                  : '暂无切换数据'}
               </span>
             </div>
             <div className="card stat" style={{ minHeight: 96 }}>
               <span className="k">约束遵循率</span>
-              <span className="v num">{hasDevTelemetry ? '97.4%' : '—'}</span>
+              <span className="v num">—</span>
               <span className="d">
-                {hasDevTelemetry ? '交接后锁定决策未违背比例' : '暂无统计'}
+                {totalLockedDecisions > 0
+                  ? `已记录 ${totalLockedDecisions} 条锁定决策（暂无自动违背校验）`
+                  : '暂无统计'}
               </span>
             </div>
             <div className="card stat" style={{ minHeight: 96 }}>
               <span className="k">重复失败率</span>
-              <span className="v num">{hasDevTelemetry ? '4.0%' : '—'}</span>
+              <span className="v num">—</span>
               <span className="d">
-                {hasDevTelemetry ? '交接后踩到已记录失败尝试' : '暂无统计'}
+                {totalFailedAttempts > 0
+                  ? `已记录 ${totalFailedAttempts} 条失败尝试（暂无重复踩坑统计）`
+                  : '暂无统计'}
               </span>
             </div>
           </div>

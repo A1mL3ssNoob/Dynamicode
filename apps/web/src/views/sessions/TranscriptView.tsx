@@ -14,6 +14,7 @@ import type { ClientTurnState } from '../../types/view-context';
 import { AskCardView } from '../chat/AskCardView';
 import { getAskById, useChatUiState } from '../chat/chatHelpers';
 import { LiveThinkingBlock, LiveToolsList } from '../chat/LiveStreamBlocks';
+import { formatToolDisplay } from '../../utils/toolFormat';
 import {
   groupTranscriptIntoBlocks,
   summarizeWorkSteps,
@@ -28,21 +29,25 @@ const DiffBlock: React.FC<{
   <div className="diff">
     <div className="diff-head">
       <Icon name="fileCode" size="xs" />
-      <span className="grow ellipsis">{title}</span>
+      <span className="grow ellipsis" title={title}>
+        {title}
+      </span>
       {meta && <span className="muted">{meta}</span>}
     </div>
-    {lines.map((line, i) => (
-      <div
-        key={i}
-        className={`diff-line ${line.kind === 'add' ? 'add' : line.kind === 'del' ? 'del' : ''}`}
-      >
-        <span className="ln">{line.line}</span>
-        <span className="sg">
-          {line.kind === 'add' ? '+' : line.kind === 'del' ? '−' : ' '}
-        </span>
-        <span>{line.code}</span>
-      </div>
-    ))}
+    <div className="diff-body">
+      {lines.map((line, i) => (
+        <div
+          key={i}
+          className={`diff-line ${line.kind === 'add' ? 'add' : line.kind === 'del' ? 'del' : ''}`}
+        >
+          <span className="ln">{line.line}</span>
+          <span className="sg">
+            {line.kind === 'add' ? '+' : line.kind === 'del' ? '−' : ' '}
+          </span>
+          <span>{line.code}</span>
+        </div>
+      ))}
+    </div>
   </div>
 );
 
@@ -164,49 +169,79 @@ const TranscriptItemNode: React.FC<TranscriptItemNodeProps> = ({
       );
 
     case 'tool': {
+      const formatted = formatToolDisplay(item.verb, item.arg);
       const hasBody = Boolean(item.out || (item.diff && item.diff.length > 0));
+      const hasLongArg =
+        formatted.fullArg.includes('\n') || formatted.fullArg.length > 120;
+      const canExpand = hasBody || hasLongArg;
       const defaultOpen =
         mode === 'full' ? hasBody : Boolean(item.diff && item.diff.length > 0);
-      const isOpen = openKeys[key] ?? defaultOpen;
+      const isOpen = canExpand && (openKeys[key] ?? defaultOpen);
       const isRunning = Boolean(item.running && !paused);
+      const isFailed = !item.running && item.ok === false;
 
-      return (
-        <div className="tr-tool">
-          <button
-            type="button"
-            className="tr-tool-head"
-            onClick={() => {
-              if (hasBody) toggleOpenKey(key, defaultOpen);
-            }}
-          >
-            <span
-              className={`bullet ${isRunning ? 'run' : ''}`}
-              style={
-                item.running && paused ? { background: 'var(--text-400)' } : undefined
-              }
-            />
-            <span className="verb">{item.verb}</span>
-            <span className="grow ellipsis">{item.arg}</span>
+      const headInner = (
+        <>
+          <span
+            className={`bullet ${isRunning ? 'run' : ''}`}
+            style={
+              isFailed
+                ? { background: 'var(--danger)' }
+                : item.running && paused
+                  ? { background: 'var(--text-400)' }
+                  : undefined
+            }
+          />
+          <span className="verb">{formatted.verb}</span>
+          <span className="grow ellipsis" title={formatted.fullArg || formatted.arg}>
+            {formatted.arg}
+          </span>
+          <span className="tr-tool-status">
             {isRunning ? (
               <>
                 <span className="spinner" />
                 <span className="muted">运行中</span>
               </>
+            ) : isFailed ? (
+              <>
+                <span style={{ color: 'var(--danger)' }}>失败</span>
+                {item.meta ? <span className="muted">{item.meta}</span> : null}
+              </>
             ) : item.meta ? (
               <span className="muted">{item.meta}</span>
             ) : null}
-            {hasBody && <Icon name={isOpen ? 'up' : 'down'} size="xs" />}
-          </button>
+            {canExpand && <Icon name={isOpen ? 'up' : 'down'} size="xs" />}
+          </span>
+        </>
+      );
+
+      return (
+        <div className="tr-tool">
+          {canExpand ? (
+            <button
+              type="button"
+              className="tr-tool-head"
+              onClick={() => toggleOpenKey(key, defaultOpen)}
+            >
+              {headInner}
+            </button>
+          ) : (
+            <div className="tr-tool-head static">{headInner}</div>
+          )}
 
           {isOpen && item.diff && item.diff.length > 0 && (
             <div className="tr-tool-out">
-              <DiffBlock title={item.arg} meta={item.meta} lines={item.diff} />
+              <DiffBlock title={formatted.arg || item.arg} meta={item.meta} lines={item.diff} />
             </div>
           )}
 
-          {isOpen && (!item.diff || item.diff.length === 0) && item.out && (
+          {isOpen && (!item.diff || item.diff.length === 0) && (
             <div className="tr-tool-out">
-              <div className="code">{item.out}</div>
+              {item.out ? (
+                <div className="code">{item.out}</div>
+              ) : hasLongArg ? (
+                <div className="code">{formatted.fullArg}</div>
+              ) : null}
             </div>
           )}
         </div>
@@ -217,10 +252,15 @@ const TranscriptItemNode: React.FC<TranscriptItemNodeProps> = ({
       return <DiffBlock title={item.file} meta={item.meta} lines={item.lines} />;
 
     case 'cmd': {
+      const formatted = formatToolDisplay('Run', item.command);
       const hasOut = Boolean(item.out);
+      const hasLongCmd =
+        formatted.fullArg.includes('\n') || formatted.fullArg.length > 120;
+      const canExpand = hasOut || hasLongCmd;
       const defaultOpen = mode === 'full' && hasOut;
-      const isOpen = openKeys[key] ?? defaultOpen;
+      const isOpen = canExpand && (openKeys[key] ?? defaultOpen);
       const isRunning = Boolean(item.running && !paused);
+      const isFailed = typeof item.exitCode === 'number' && item.exitCode !== 0;
       const exitMeta =
         typeof item.exitCode === 'number'
           ? item.exitCode === 0
@@ -228,40 +268,61 @@ const TranscriptItemNode: React.FC<TranscriptItemNodeProps> = ({
             : `exit ${item.exitCode}`
           : undefined;
 
-      return (
-        <div className="tr-tool">
-          <button
-            type="button"
-            className="tr-tool-head"
-            onClick={() => {
-              if (hasOut) toggleOpenKey(key, defaultOpen);
-            }}
-          >
-            <span
-              className={`bullet ${isRunning ? 'run' : ''}`}
-              style={
-                typeof item.exitCode === 'number' && item.exitCode !== 0
-                  ? { background: 'var(--danger)' }
-                  : item.running && paused
-                    ? { background: 'var(--text-400)' }
-                    : undefined
-              }
-            />
-            <span className="verb">Cmd</span>
-            <span className="grow ellipsis">{item.command}</span>
+      const headInner = (
+        <>
+          <span
+            className={`bullet ${isRunning ? 'run' : ''}`}
+            style={
+              isFailed
+                ? { background: 'var(--danger)' }
+                : item.running && paused
+                  ? { background: 'var(--text-400)' }
+                  : undefined
+            }
+          />
+          <span className="verb">Cmd</span>
+          <span className="grow ellipsis" title={formatted.fullArg || item.command}>
+            {formatted.arg || item.command}
+          </span>
+          <span className="tr-tool-status">
             {isRunning ? (
               <>
                 <span className="spinner" />
                 <span className="muted">运行中</span>
               </>
             ) : exitMeta ? (
-              <span className="muted">{exitMeta}</span>
+              <span
+                className={isFailed ? undefined : 'muted'}
+                style={isFailed ? { color: 'var(--danger)' } : undefined}
+              >
+                {exitMeta}
+              </span>
             ) : null}
-            {hasOut && <Icon name={isOpen ? 'up' : 'down'} size="xs" />}
-          </button>
-          {isOpen && item.out && (
+            {canExpand && <Icon name={isOpen ? 'up' : 'down'} size="xs" />}
+          </span>
+        </>
+      );
+
+      return (
+        <div className="tr-tool">
+          {canExpand ? (
+            <button
+              type="button"
+              className="tr-tool-head"
+              onClick={() => toggleOpenKey(key, defaultOpen)}
+            >
+              {headInner}
+            </button>
+          ) : (
+            <div className="tr-tool-head static">{headInner}</div>
+          )}
+          {isOpen && (
             <div className="tr-tool-out">
-              <div className="code">{item.out}</div>
+              {item.out ? (
+                <div className="code">{item.out}</div>
+              ) : hasLongCmd ? (
+                <div className="code">{formatted.fullArg}</div>
+              ) : null}
             </div>
           )}
         </div>

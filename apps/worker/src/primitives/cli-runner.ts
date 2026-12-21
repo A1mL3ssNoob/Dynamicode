@@ -154,4 +154,13 @@ export class WorkerCliRunner {
       this.abortJob(jobId);
     }
   }
+
+  /**
+   * Abort all active turns and tear down warm pooled CLI processes across both registries.
+   */
+  dispose(): void {
+    this.abortAll();
+    this.nativeRegistry.dispose();
+    this.sandboxRegistry.dispose();
+  }
 }

@@ -11,6 +11,7 @@ import type {
 } from './domain.js';
 
 export const PROTOCOL_SCHEMA_VERSION = 1;
+export const DYNAMICODE_VERSION = '0.1.5';
 
 export const DEFAULT_ORCHESTRATION_GUIDE = `一、分工
 · 权重由主 Bot 写：每类工作看哪几项评测、各占多少。
@@ -179,7 +180,7 @@ function buildDefaultSettings(): AppSettings {
     sessView: 'auto',
     lang: '简体中文',
     mainModel: '',
-    mainEffort: 'high',
+    mainEffort: 'medium',
     handoffMode: 'packet',
     packetLimit: '3.5K',
     autoSwitch: true,
@@ -348,13 +349,13 @@ export function createEmptySeedState(): WorkspaceSnapshot {
     },
     release: {
       repo: 'A1mL3ssNoob/Dynamicode',
-      currentVersion: '0.1.4',
+      currentVersion: DYNAMICODE_VERSION,
       availableVersion: null,
       phase: null,
       keptVersions: [],
-      releases: [{ ver: '0.1.4', date: '今天', prs: [], notes: ['Dynamicode v0.1.4'] }],
+      releases: [{ ver: DYNAMICODE_VERSION, date: '今天', prs: [], notes: [`Dynamicode v${DYNAMICODE_VERSION}`] }],
       devBuild: {
-        ver: '0.1.4-dev',
+        ver: `${DYNAMICODE_VERSION}-dev`,
         branch: 'main',
         device: 'local',
         port: 5174,

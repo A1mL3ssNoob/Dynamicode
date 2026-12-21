@@ -10,6 +10,7 @@ import {
 import { isTurnActive } from '../../components/TurnStatusPill';
 import { useApp } from '../../store/AppContext';
 import type { ClientTurnState } from '../../types/view-context';
+import { useSmartAutoScroll } from '../../utils/useSmartAutoScroll';
 import { ChatComposer } from '../chat/ChatComposer';
 import {
   getSessionById,
@@ -134,15 +135,13 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
 
   const trackedTurn = session ? turnStates[session.id] : undefined;
   const turnPhaseKey = trackedTurn ? `${trackedTurn.phase}:${trackedTurn.updatedAt}` : '';
+  const scrollTriggerKey = `${transcript.length}:${ui.typingSessionId ?? ''}:${liveStreamLen}:${turnPhaseKey}`;
 
-  // Stick scroll to bottom when switching sessions, sending turns, or receiving streamed chunks
-  useEffect(() => {
-    if (chatUi.jumpToId) return;
-    const sc = scrollRef.current;
-    if (sc) {
-      sc.scrollTop = sc.scrollHeight;
-    }
-  }, [session?.id, transcript.length, ui.typingSessionId, chatUi.jumpToId, liveStreamLen, turnPhaseKey]);
+  const { showScrollToBottom, scrollToBottom, pinToBottom } = useSmartAutoScroll(
+    scrollRef,
+    chatUi.jumpToId ? '' : scrollTriggerKey,
+    session?.id ?? '',
+  );
 
   if (!session) {
     return (
@@ -250,6 +249,7 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
       : undefined;
 
   const handleSend = async (text: string) => {
+    pinToBottom();
     startOptimisticTurn(session.id, {
       sessionId: session.id,
       prompt: text,
@@ -379,22 +379,43 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
       />
 
       <div
-        ref={scrollRef}
-        className="main-body scroll"
-        data-scroll={`tr-${session.id}`}
+        style={{
+          position: 'relative',
+          flex: 1,
+          minHeight: 0,
+          display: 'flex',
+          flexDirection: 'column',
+        }}
       >
-        <TranscriptView
-          session={session}
-          items={transcript}
-          mode={viewMode}
-          paused={isPaused}
-          typing={ui.typingSessionId === session.id && !isTurnActive(effectiveTurnState?.phase)}
-          snapshot={snapshot}
-          turnState={effectiveTurnState}
-          wsDisconnected={wsDisconnected}
-          onRetryTurn={(retryText) => void handleSend(retryText)}
-          onDismissTurn={() => clearTurnState(session.id)}
-        />
+        <div
+          ref={scrollRef}
+          className="main-body scroll"
+          data-scroll={`tr-${session.id}`}
+        >
+          <TranscriptView
+            session={session}
+            items={transcript}
+            mode={viewMode}
+            paused={isPaused}
+            typing={ui.typingSessionId === session.id && !isTurnActive(effectiveTurnState?.phase)}
+            snapshot={snapshot}
+            turnState={effectiveTurnState}
+            wsDisconnected={wsDisconnected}
+            onRetryTurn={(retryText) => void handleSend(retryText)}
+            onDismissTurn={() => clearTurnState(session.id)}
+          />
+        </div>
+
+        {showScrollToBottom && (
+          <button
+            type="button"
+            className="scroll-bottom-btn"
+            onClick={() => scrollToBottom('smooth')}
+          >
+            回到底部
+            <Icon name="down" size="xs" />
+          </button>
+        )}
       </div>
 
       <JumpScrubber sessionId={session.id} items={transcript} scrollRef={scrollRef} />

@@ -6,18 +6,29 @@ import type {
   CliTurnResult,
   ModelPrice,
 } from '@dynamic/protocol';
-import { detectCli } from '../cli-detector.js';
+import { detectCli, invalidateCliCache } from '../cli-detector.js';
 import {
+  AbortBeforeSpawnError,
   buildUsageSummary,
   composePromptWithContext,
   createLineSplitter,
+  createThinkingDeltaFilter,
   mapModelAliasToCliModel,
   spawnCliProcess,
-  summarizeToolArgs,
+  terminateChildProcess,
+  type SpawnedCliHandle,
 } from './process-utils.js';
+import { WarmSessionPool, type PoolableRuntime } from './session-pool.js';
+import { normalizeToolActivity } from './tool-normalizer.js';
 
 export interface ClaudeCliDriverOptions {
   binaryName?: string;
+  /** Force one-shot `-p` mode (disables persistent stdin stream-json pool) */
+  oneShot?: boolean;
+  /** Explicitly enable persistent stdin stream-json pool (defaults to true for real `claude` CLI) */
+  enablePool?: boolean;
+  /** Idle eviction TTL in ms for warm Claude processes (default: 10 minutes) */
+  idleTtlMs?: number;
   prices?: Record<string, ModelPrice>;
 }
 
@@ -32,12 +43,30 @@ export interface ParsedClaudeEvent {
     costUsd?: number;
   };
   errorMessage?: string;
+  isResult?: boolean;
+}
+
+const CLAUDE_POOL_IDLE_TTL_MS = 10 * 60_000;
+
+const CLAUDE_SPEED_ENV: Record<string, string | undefined> = {
+  FORCE_CODE_TERMINAL: undefined,
+  CLAUDE_CODE_AUTO_CONNECT_IDE: '0',
+  CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL: '1',
+};
+
+function isEnoentError(err: unknown): boolean {
+  return Boolean(
+    err && typeof err === 'object' && 'code' in err && (err as { code?: unknown }).code === 'ENOENT',
+  );
 }
 
 /**
  * Pure parser for official Claude Code `--output-format stream-json --verbose` NDJSON events.
  */
-export function parseClaudeStreamEvent(raw: unknown): ParsedClaudeEvent {
+export function parseClaudeStreamEvent(
+  raw: unknown,
+  thinkingFilter?: ReturnType<typeof createThinkingDeltaFilter>,
+): ParsedClaudeEvent {
   const result: ParsedClaudeEvent = { chunks: [] };
   if (!raw || typeof raw !== 'object') return result;
 
@@ -55,12 +84,15 @@ export function parseClaudeStreamEvent(raw: unknown): ParsedClaudeEvent {
       if (delta.type === 'text_delta' && typeof delta.text === 'string' && delta.text.length > 0) {
         result.chunks.push({ kind: 'text', text: delta.text, delta: true });
         result.assistantText = delta.text;
-      } else if (
-        delta.type === 'thinking_delta' &&
-        typeof delta.thinking === 'string' &&
-        delta.thinking.trim().length > 0
-      ) {
-        result.chunks.push({ kind: 'thinking', text: delta.thinking });
+      } else if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string') {
+        const accepted = thinkingFilter
+          ? thinkingFilter.accept(delta.thinking)
+          : delta.thinking.trim().length > 0
+            ? delta.thinking
+            : undefined;
+        if (accepted !== undefined) {
+          result.chunks.push({ kind: 'thinking', text: accepted });
+        }
       }
     }
     return result;
@@ -85,12 +117,13 @@ export function parseClaudeStreamEvent(raw: unknown): ParsedClaudeEvent {
         textParts.push(b.text);
       } else if (b.type === 'tool_use') {
         const callId = typeof b.id === 'string' && b.id ? b.id : `tool-${Date.now()}`;
-        const verb = typeof b.name === 'string' && b.name ? b.name : 'Tool';
+        const rawName = typeof b.name === 'string' && b.name ? b.name : 'Tool';
+        const normalized = normalizeToolActivity({ rawName, input: b.input });
         result.chunks.push({
           kind: 'tool_start',
           callId,
-          verb,
-          arg: summarizeToolArgs(b.input),
+          verb: normalized.verb,
+          arg: normalized.arg,
         });
       }
     }
@@ -134,6 +167,7 @@ export function parseClaudeStreamEvent(raw: unknown): ParsedClaudeEvent {
   }
 
   if (type === 'result') {
+    result.isResult = true;
     const usageObj =
       event.usage && typeof event.usage === 'object'
         ? (event.usage as Record<string, unknown>)
@@ -143,8 +177,7 @@ export function parseClaudeStreamEvent(raw: unknown): ParsedClaudeEvent {
     const cacheCreate = Number(usageObj?.cache_creation_input_tokens ?? 0);
     const output = Number(usageObj?.output_tokens ?? 0);
     const totalInput = inputRaw + cacheRead + cacheCreate;
-    const costUsd =
-      typeof event.total_cost_usd === 'number' ? event.total_cost_usd : undefined;
+    const costUsd = typeof event.total_cost_usd === 'number' ? event.total_cost_usd : undefined;
 
     if (totalInput > 0 || output > 0 || costUsd !== undefined) {
       result.usage = {
@@ -173,17 +206,26 @@ export function parseClaudeStreamEvent(raw: unknown): ParsedClaudeEvent {
 /**
  * Stateful stream normalizer for Claude Code `--output-format stream-json --verbose --include-partial-messages`.
  * Deduplicates summary `assistant` text/thinking blocks whenever incremental `stream_event` deltas
- * have already been emitted for the current assistant turn step.
+ * have already been emitted for the current assistant turn step, AND preserves single-space/newline
+ * thinking tokens after the first non-whitespace thinking token!
  */
 export function createClaudeStreamNormalizer(): {
   process: (raw: unknown) => ParsedClaudeEvent;
+  reset: () => void;
 } {
   let hasStreamedTextDeltas = false;
   let hasStreamedThinkingDeltas = false;
+  const thinkingFilter = createThinkingDeltaFilter();
+
+  const reset = (): void => {
+    hasStreamedTextDeltas = false;
+    hasStreamedThinkingDeltas = false;
+    thinkingFilter.reset();
+  };
 
   return {
     process(raw: unknown): ParsedClaudeEvent {
-      const parsed = parseClaudeStreamEvent(raw);
+      const parsed = parseClaudeStreamEvent(raw, thinkingFilter);
       if (!raw || typeof raw !== 'object') return parsed;
 
       const event = raw as Record<string, unknown>;
@@ -210,9 +252,9 @@ export function createClaudeStreamNormalizer(): {
           }
           return true;
         });
-        // Reset delta flags after consuming the summary assistant message for this step
         hasStreamedTextDeltas = false;
         hasStreamedThinkingDeltas = false;
+        thinkingFilter.reset();
         return {
           ...parsed,
           chunks: filteredChunks,
@@ -220,26 +262,16 @@ export function createClaudeStreamNormalizer(): {
       }
 
       if (type === 'user' || type === 'result') {
-        hasStreamedTextDeltas = false;
-        hasStreamedThinkingDeltas = false;
+        reset();
       }
 
       return parsed;
     },
+    reset,
   };
 }
 
-export function buildClaudeCliArgs(req: CliTurnRequest): string[] {
-  const prompt = composePromptWithContext(req, { includeSystemPrompt: false });
-  const args: string[] = [
-    '-p',
-    prompt,
-    '--output-format',
-    'stream-json',
-    '--verbose',
-    '--include-partial-messages',
-  ];
-
+function appendClaudeCommonFlags(args: string[], req: CliTurnRequest): void {
   const mappedModel = mapModelAliasToCliModel('claude', req.model);
   if (mappedModel) {
     args.push('--model', mappedModel);
@@ -263,7 +295,7 @@ export function buildClaudeCliArgs(req: CliTurnRequest): string[] {
         '--permission-mode',
         'acceptEdits',
         '--allowedTools',
-        'WebSearch,WebFetch,Read,Glob,Grep',
+        'WebSearch,WebFetch,Read,Glob,Grep,Edit,Write,Bash',
       );
       break;
     case 'danger-full-access':
@@ -273,22 +305,184 @@ export function buildClaudeCliArgs(req: CliTurnRequest): string[] {
     default:
       break;
   }
+}
 
+export function buildClaudeCliArgs(req: CliTurnRequest): string[] {
+  const prompt = composePromptWithContext(req, { includeSystemPrompt: false });
+  const args: string[] = [
+    '-p',
+    prompt,
+    '--output-format',
+    'stream-json',
+    '--verbose',
+    '--include-partial-messages',
+  ];
+  appendClaudeCommonFlags(args, req);
   return args;
+}
+
+export function buildClaudePersistentArgs(req: CliTurnRequest): string[] {
+  const args: string[] = [
+    '--print',
+    '--input-format',
+    'stream-json',
+    '--output-format',
+    'stream-json',
+    '--verbose',
+    '--include-partial-messages',
+  ];
+  appendClaudeCommonFlags(args, req);
+  return args;
+}
+
+interface ActiveClaudeTurn {
+  onLine: (line: string) => void;
+  onExit: (code: number | null, stderr: string) => void;
+  onError: (err: Error) => void;
+}
+
+class WarmClaudeStreamRuntime implements PoolableRuntime {
+  private readonly spawned: SpawnedCliHandle;
+  private readonly stderrChunks: string[] = [];
+  private alive = true;
+  private disposed = false;
+  private activeTurn?: ActiveClaudeTurn;
+  readonly sessionId: string;
+  providerSessionId?: string;
+
+  constructor(
+    sessionId: string,
+    binaryPath: string,
+    args: string[],
+    cwd: string,
+    env?: Record<string, string>,
+  ) {
+    this.sessionId = sessionId;
+    this.spawned = spawnCliProcess(binaryPath, args, {
+      cwd,
+      env: { ...CLAUDE_SPEED_ENV, ...(env ?? {}) },
+    });
+
+    const splitter = createLineSplitter((line) => {
+      this.activeTurn?.onLine(line);
+    });
+    this.spawned.child.stdout?.on('data', (buf: Buffer) => splitter.push(buf));
+    this.spawned.child.stderr?.on('data', (buf: Buffer) => {
+      this.stderrChunks.push(buf.toString('utf8'));
+    });
+    this.spawned.child.on('error', (err) => {
+      this.alive = false;
+      if (isEnoentError(err)) {
+        invalidateCliCache('claude');
+      }
+      this.activeTurn?.onError(err);
+    });
+    this.spawned.child.on('close', (code) => {
+      splitter.flush();
+      this.alive = false;
+      const stderrText = this.stderrChunks.join('').trim();
+      this.activeTurn?.onExit(code, stderrText);
+    });
+  }
+
+  isAlive(): boolean {
+    return this.alive && !this.disposed && this.spawned.child.exitCode === null;
+  }
+
+  setActiveTurn(turn?: ActiveClaudeTurn): void {
+    this.activeTurn = turn;
+  }
+
+  sendUserMessage(prompt: string): void {
+    const frame = JSON.stringify({
+      type: 'user',
+      message: {
+        role: 'user',
+        content: prompt,
+      },
+    });
+    if (this.spawned.child.stdin && !this.spawned.child.stdin.destroyed) {
+      this.spawned.child.stdin.write(`${frame}\n`, 'utf8');
+    }
+  }
+
+  attachTurnTimeout(timeoutMs: number | undefined, onTimeout: () => void): () => void {
+    if (!timeoutMs || timeoutMs <= 0) return () => {};
+    const useIdleMode = timeoutMs >= 30_000;
+    let idleHandle: NodeJS.Timeout | undefined;
+    let wallHandle: NodeJS.Timeout | undefined;
+
+    if (useIdleMode) {
+      const maxWallMs = Math.max(timeoutMs * 4, 900_000);
+      const resetIdle = (): void => {
+        if (idleHandle) clearTimeout(idleHandle);
+        idleHandle = setTimeout(onTimeout, timeoutMs);
+        idleHandle.unref();
+      };
+      resetIdle();
+      this.spawned.child.stdout?.on('data', resetIdle);
+      this.spawned.child.stderr?.on('data', resetIdle);
+      wallHandle = setTimeout(onTimeout, maxWallMs);
+      wallHandle.unref();
+      return () => {
+        if (idleHandle) clearTimeout(idleHandle);
+        if (wallHandle) clearTimeout(wallHandle);
+        this.spawned.child.stdout?.off('data', resetIdle);
+        this.spawned.child.stderr?.off('data', resetIdle);
+      };
+    }
+
+    wallHandle = setTimeout(onTimeout, timeoutMs);
+    wallHandle.unref();
+    return () => {
+      if (wallHandle) clearTimeout(wallHandle);
+    };
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.alive = false;
+    this.activeTurn = undefined;
+    this.spawned.dispose();
+    try {
+      this.spawned.child.stdin?.end();
+    } catch {
+      // ignore
+    }
+    terminateChildProcess(this.spawned.child);
+  }
 }
 
 /**
  * Official Claude Code BYOS CLI adapter.
- * Spawns local `claude` CLI via child_process with `--output-format stream-json --verbose`.
+ * Primary mode: persistent bidirectional `--input-format stream-json --output-format stream-json`
+ * warm pool (10-minute idle eviction) eliminating cold startup & Windows argv escaping limits.
+ * Fallback mode: one-shot `claude -p <prompt> --output-format stream-json --verbose --include-partial-messages`.
  */
 export class ClaudeCliDriver implements CliProviderAdapter {
   readonly provider = 'claude' as const;
   private readonly binaryName: string;
-  private readonly prices?: Record<string, ModelPrice>;
+  private readonly enablePool: boolean;
+  private readonly pool: WarmSessionPool<WarmClaudeStreamRuntime>;
+  private prices?: Record<string, ModelPrice>;
 
   constructor(options: ClaudeCliDriverOptions = {}) {
     this.binaryName = options.binaryName ?? 'claude';
+    this.enablePool =
+      options.oneShot === true ? false : (options.enablePool ?? this.binaryName === 'claude');
+    this.pool = new WarmSessionPool<WarmClaudeStreamRuntime>(
+      options.idleTtlMs ?? CLAUDE_POOL_IDLE_TTL_MS,
+    );
     this.prices = options.prices;
+  }
+
+  updatePrices(prices: Record<string, ModelPrice>): void {
+    this.prices = prices;
+  }
+
+  dispose(): void {
+    this.pool.disposeAll();
   }
 
   async probe(): Promise<CliProviderCapabilities> {
@@ -310,6 +504,13 @@ export class ClaudeCliDriver implements CliProviderAdapter {
     onChunk: (chunk: CliStreamChunk) => void,
     signal?: AbortSignal,
   ): Promise<CliTurnResult> {
+    if (signal?.aborted) {
+      const msg = '任务已取消';
+      onChunk({ kind: 'error', message: msg, code: 'ABORTED' });
+      onChunk({ kind: 'done', exitCode: 130 });
+      return { ok: false, text: '', exitCode: 130, error: msg };
+    }
+
     const caps = await this.probe();
     if (!caps.installed || !caps.binaryPath) {
       const error = `CLI ${this.binaryName} 未安装或未登录`;
@@ -317,6 +518,257 @@ export class ClaudeCliDriver implements CliProviderAdapter {
       return { ok: false, text: '', error };
     }
 
+    if (this.enablePool) {
+      const persistentOutcome = await this.runViaPersistentPool(
+        caps.binaryPath,
+        req,
+        onChunk,
+        signal,
+      );
+      if (persistentOutcome.kind === 'result') {
+        return persistentOutcome.result;
+      }
+      if (signal?.aborted) {
+        const msg = '任务已取消';
+        onChunk({ kind: 'error', message: msg, code: 'ABORTED' });
+        onChunk({ kind: 'done', exitCode: 130 });
+        return { ok: false, text: '', exitCode: 130, error: msg };
+      }
+    }
+
+    return this.runOneShot(caps.binaryPath, req, onChunk, signal);
+  }
+
+  private async runViaPersistentPool(
+    binaryPath: string,
+    req: CliTurnRequest,
+    onChunk: (chunk: CliStreamChunk) => void,
+    signal?: AbortSignal,
+  ): Promise<{ kind: 'result'; result: CliTurnResult } | { kind: 'fallback'; reason: string }> {
+    const mappedModel = mapModelAliasToCliModel('claude', req.model);
+    const poolKey = `${binaryPath}\0${req.sessionId}\0${req.cwd}\0${mappedModel}\0${req.effort ?? ''}\0${req.sandbox}`;
+
+    let runtime = this.pool.get(poolKey);
+    const isFresh = !runtime;
+    if (!runtime) {
+      // Evict any stale warm process for the same sessionId if model/effort/sandbox/cwd changed
+      this.pool.evictMatching((k, rt) => k !== poolKey && rt.sessionId === req.sessionId);
+      const args = buildClaudePersistentArgs(req);
+      runtime = new WarmClaudeStreamRuntime(req.sessionId, binaryPath, args, req.cwd, req.env);
+      this.pool.set(poolKey, runtime);
+    } else {
+      this.pool.touch(poolKey);
+    }
+
+    const startMs = Date.now();
+    let firstTokenMs: number | undefined;
+    let streamedText = '';
+    let finalResultText: string | undefined;
+    let errorMessage: string | undefined;
+    let usageRaw: ParsedClaudeEvent['usage'];
+    let emittedAnyChunk = false;
+    const normalizer = createClaudeStreamNormalizer();
+
+    return new Promise((resolve) => {
+      let finished = false;
+      const finish = (
+        outcome: { kind: 'result'; result: CliTurnResult } | { kind: 'fallback'; reason: string },
+      ): void => {
+        if (finished) return;
+        finished = true;
+        clearTurnTimeout();
+        if (signal) signal.removeEventListener('abort', onAbort);
+        runtime!.setActiveTurn(undefined);
+        resolve(outcome);
+      };
+
+      const onAbort = (): void => {
+        this.pool.evict(poolKey);
+        const msg = '任务已取消';
+        onChunk({ kind: 'error', message: msg, code: 'ABORTED' });
+        onChunk({ kind: 'done', providerSessionId: runtime!.providerSessionId, exitCode: 130 });
+        finish({
+          kind: 'result',
+          result: {
+            ok: false,
+            text: streamedText,
+            providerSessionId: runtime!.providerSessionId,
+            exitCode: 130,
+            error: msg,
+          },
+        });
+      };
+
+      if (signal) {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      const clearTurnTimeout = runtime!.attachTurnTimeout(req.timeoutMs, () => {
+        this.pool.evict(poolKey);
+        const msg = `claude CLI 执行超时 (${req.timeoutMs}ms)`;
+        onChunk({ kind: 'error', message: msg, code: 'TIMEOUT' });
+        onChunk({ kind: 'done', providerSessionId: runtime!.providerSessionId, exitCode: 1 });
+        finish({
+          kind: 'result',
+          result: {
+            ok: false,
+            text: streamedText,
+            providerSessionId: runtime!.providerSessionId,
+            exitCode: 1,
+            error: msg,
+          },
+        });
+      });
+
+      runtime!.setActiveTurn({
+        onLine: (line) => {
+          const trimmed = line.trim();
+          if (!trimmed) return;
+          try {
+            const parsedJson: unknown = JSON.parse(trimmed);
+            const parsed = normalizer.process(parsedJson);
+            if (parsed.providerSessionId) {
+              runtime!.providerSessionId = parsed.providerSessionId;
+            }
+            if (parsed.usage) {
+              usageRaw = parsed.usage;
+            }
+            if (parsed.errorMessage) {
+              errorMessage = parsed.errorMessage;
+            }
+            for (const chunk of parsed.chunks) {
+              if (!firstTokenMs && (chunk.kind === 'text' || chunk.kind === 'thinking')) {
+                firstTokenMs = Date.now();
+              }
+              if (chunk.kind === 'text') {
+                streamedText = chunk.delta ? streamedText + chunk.text : chunk.text;
+              }
+              emittedAnyChunk = true;
+              onChunk(chunk);
+            }
+            if (parsed.assistantText && parsed.chunks.length === 0) {
+              finalResultText = parsed.assistantText;
+            }
+
+            if (parsed.isResult) {
+              const endMs = Date.now();
+              const text = streamedText || finalResultText || '';
+              const usage = usageRaw
+                ? buildUsageSummary({
+                    startMs,
+                    firstTokenMs,
+                    endMs,
+                    input: usageRaw.input,
+                    cache: usageRaw.cache,
+                    output: usageRaw.output,
+                    explicitCostUsd: usageRaw.costUsd,
+                    price: this.prices?.[req.model],
+                  })
+                : undefined;
+
+              if (usage) {
+                onChunk({
+                  kind: 'usage',
+                  input: usage.input,
+                  cache: usage.cache,
+                  output: usage.output,
+                  ttft: usage.ttft,
+                  tps: usage.tps,
+                  cost: usage.cost,
+                });
+              }
+
+              if (errorMessage) {
+                this.pool.evict(poolKey);
+              } else {
+                this.pool.touch(poolKey);
+              }
+
+              const ok = !errorMessage;
+              onChunk({
+                kind: 'done',
+                providerSessionId: runtime!.providerSessionId,
+                exitCode: ok ? 0 : 1,
+              });
+              finish({
+                kind: 'result',
+                result: {
+                  ok,
+                  text,
+                  providerSessionId: runtime!.providerSessionId,
+                  exitCode: ok ? 0 : 1,
+                  usage,
+                  error: errorMessage,
+                },
+              });
+            }
+          } catch {
+            if (!firstTokenMs) firstTokenMs = Date.now();
+            streamedText += `${trimmed}\n`;
+            emittedAnyChunk = true;
+            onChunk({ kind: 'text', text: `${trimmed}\n`, delta: true });
+          }
+        },
+        onError: (err) => {
+          this.pool.evict(poolKey);
+          if (isFresh && !emittedAnyChunk) {
+            finish({ kind: 'fallback', reason: err.message });
+            return;
+          }
+          const msg = `claude CLI 进程异常: ${err.message}`;
+          onChunk({ kind: 'error', message: msg, code: 'SPAWN_ERROR' });
+          onChunk({ kind: 'done', providerSessionId: runtime!.providerSessionId, exitCode: 1 });
+          finish({
+            kind: 'result',
+            result: {
+              ok: false,
+              text: streamedText,
+              providerSessionId: runtime!.providerSessionId,
+              exitCode: 1,
+              error: msg,
+            },
+          });
+        },
+        onExit: (code, stderrText) => {
+          this.pool.evict(poolKey);
+          if (isFresh && !emittedAnyChunk && code !== 0) {
+            finish({
+              kind: 'fallback',
+              reason: stderrText || `claude persistent exited with code ${code ?? 1}`,
+            });
+            return;
+          }
+          const exitCode = typeof code === 'number' ? code : 1;
+          const msg =
+            errorMessage || stderrText || `claude CLI exited unexpectedly with code ${exitCode}`;
+          if (exitCode !== 0 && !errorMessage) {
+            onChunk({ kind: 'error', message: msg, code: 'NON_ZERO_EXIT' });
+          }
+          onChunk({ kind: 'done', providerSessionId: runtime!.providerSessionId, exitCode });
+          finish({
+            kind: 'result',
+            result: {
+              ok: exitCode === 0 && !errorMessage,
+              text: streamedText || finalResultText || '',
+              providerSessionId: runtime!.providerSessionId,
+              exitCode,
+              error: exitCode === 0 ? errorMessage : msg,
+            },
+          });
+        },
+      });
+
+      const prompt = composePromptWithContext(req, { includeSystemPrompt: false });
+      runtime!.sendUserMessage(prompt);
+    });
+  }
+
+  private async runOneShot(
+    binaryPath: string,
+    req: CliTurnRequest,
+    onChunk: (chunk: CliStreamChunk) => void,
+    signal?: AbortSignal,
+  ): Promise<CliTurnResult> {
     const args = buildClaudeCliArgs(req);
     const startMs = Date.now();
     let firstTokenMs: number | undefined;
@@ -326,12 +778,23 @@ export class ClaudeCliDriver implements CliProviderAdapter {
     let errorMessage: string | undefined;
     let usageRaw: ParsedClaudeEvent['usage'];
 
-    const spawned = spawnCliProcess(caps.binaryPath, args, {
-      cwd: req.cwd,
-      env: req.env,
-      signal,
-      timeoutMs: req.timeoutMs,
-    });
+    let spawned: SpawnedCliHandle;
+    try {
+      spawned = spawnCliProcess(binaryPath, args, {
+        cwd: req.cwd,
+        env: { ...CLAUDE_SPEED_ENV, ...(req.env ?? {}) },
+        signal,
+        timeoutMs: req.timeoutMs,
+      });
+    } catch (err) {
+      if (err instanceof AbortBeforeSpawnError) {
+        const msg = '任务已取消';
+        onChunk({ kind: 'error', message: msg, code: 'ABORTED' });
+        onChunk({ kind: 'done', exitCode: 130 });
+        return { ok: false, text: '', exitCode: 130, error: msg };
+      }
+      throw err;
+    }
 
     const stderrChunks: string[] = [];
     const normalizer = createClaudeStreamNormalizer();
@@ -365,7 +828,6 @@ export class ClaudeCliDriver implements CliProviderAdapter {
             finalResultText = parsed.assistantText;
           }
         } catch {
-          // Non-JSON informational line on stdout — emit cleanly as text
           if (!firstTokenMs) firstTokenMs = Date.now();
           streamedText += `${trimmed}\n`;
           onChunk({ kind: 'text', text: `${trimmed}\n`, delta: true });
@@ -381,6 +843,9 @@ export class ClaudeCliDriver implements CliProviderAdapter {
 
       spawned.child.on('error', (err) => {
         spawned.dispose();
+        if (isEnoentError(err)) {
+          invalidateCliCache('claude');
+        }
         const msg = `启动 claude CLI 失败: ${err.message}`;
         onChunk({ kind: 'error', message: msg, code: 'SPAWN_ERROR' });
         resolve({ ok: false, text: streamedText, error: msg });

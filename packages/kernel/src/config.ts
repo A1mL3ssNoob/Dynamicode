@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 
 export const KernelChannelSchema = z.enum(['stable', 'dev']);
@@ -192,6 +193,23 @@ export function backupDatabase(
   const stamp = formatBackupTimestamp(new Date());
   const backupFileName = `${baseName}${safeLabel}.${stamp}.bak.db`;
   const backupPath = path.join(backupsDir, backupFileName);
+
+  // Checkpoint WAL frames into the main database file before copying so the
+  // backup is self-contained and never loses uncheckpointed WAL transactions.
+  let checkpointDb: DatabaseSync | null = null;
+  try {
+    checkpointDb = new DatabaseSync(dbPath);
+    checkpointDb.exec('PRAGMA busy_timeout = 5000;');
+    checkpointDb.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+  } catch {
+    // Best-effort checkpoint; still proceed with file copy if locked/read-only
+  } finally {
+    try {
+      checkpointDb?.close();
+    } catch {
+      // Ignore close errors
+    }
+  }
 
   fs.copyFileSync(dbPath, backupPath);
 
