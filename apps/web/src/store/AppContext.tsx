@@ -26,6 +26,7 @@ import {
   subscribeHubUrlChange,
   type WsEnvelope,
 } from '../api/client';
+import { trace } from '../utils/trace';
 import type {
   AppContextValue,
   BoardViewMode,
@@ -63,7 +64,10 @@ export type {
   WsSocketState,
 };
 
+/** First-paint cache only: the engine's settings own the theme. */
 const THEME_STORAGE_KEY = 'dade-theme';
+/** Set once a theme chosen before the engine stored it has been handed over. */
+const THEME_SYNCED_KEY = 'dade-theme-synced';
 
 export function parseHashRoute(hash: string): RouteState {
   const clean = (hash || '#/chat').replace(/^#\/?/, '');
@@ -82,17 +86,30 @@ export function parseHashRoute(hash: string): RouteState {
   };
 }
 
-function readInitialTheme(): ThemeMode {
-  const qs = new URLSearchParams(window.location.search);
-  const fromQs = qs.get('theme');
-  if (fromQs === 'light' || fromQs === 'dark' || fromQs === 'system') return fromQs;
+const asTheme = (value: string | null): ThemeMode | null =>
+  value === 'light' || value === 'dark' || value === 'system' ? value : null;
+
+const readUrlTheme = (): ThemeMode | null =>
+  asTheme(new URLSearchParams(window.location.search).get('theme'));
+
+function readStorage(key: string): string | null {
   try {
-    const stored = window.localStorage.getItem(THEME_STORAGE_KEY);
-    if (stored === 'light' || stored === 'dark' || stored === 'system') return stored;
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeStorage(key: string, value: string): void {
+  try {
+    window.localStorage.setItem(key, value);
   } catch {
     // ignore storage restriction
   }
-  return 'light';
+}
+
+function readInitialTheme(): ThemeMode {
+  return readUrlTheme() ?? asTheme(readStorage(THEME_STORAGE_KEY)) ?? 'light';
 }
 
 function getSystemDark(): boolean {
@@ -113,6 +130,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [streamingChunks, setStreamingChunks] = useState<Record<string, StreamingChunkState>>({});
   const [turnStates, setTurnStates] = useState<Record<string, ClientTurnState>>({});
   const completedTurnTimersRef = useRef<Map<string, number>>(new Map());
+
+  useEffect(() => trace('connection', { state: connectionStatus }), [connectionStatus]);
 
   const wsState: WsSocketState =
     connectionStatus === 'connected'
@@ -280,6 +299,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     setToast({ id, text, action, fresh: true });
+    trace('toast', { text });
     toastTimerRef.current = window.setTimeout(() => {
       setToast((cur) => (cur?.id === id ? null : cur));
     }, 3400);
@@ -309,16 +329,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const onChange = (e: MediaQueryListEvent) => setSystemDark(e.matches);
     mq.addEventListener('change', onChange);
     return () => mq.removeEventListener('change', onChange);
-  }, []);
-
-  const setTheme = useCallback((next: ThemeMode) => {
-    setThemeState(next);
-    try {
-      window.localStorage.setItem(THEME_STORAGE_KEY, next);
-    } catch {
-      // ignore storage errors
-    }
-    setMenu(null);
   }, []);
 
   // Navigation & history
@@ -815,6 +825,34 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     },
     [refreshSnapshot, showToast],
   );
+
+  const setTheme = useCallback(
+    (next: ThemeMode) => {
+      setThemeState(next);
+      writeStorage(THEME_STORAGE_KEY, next);
+      setMenu(null);
+      void dispatchAction('settings.update', { theme: next });
+    },
+    [dispatchAction],
+  );
+
+  // Follow the engine's theme. `error` is set while the snapshot is only the offline placeholder.
+  const engineTheme = loading || error ? undefined : snapshot?.settings.theme;
+  useEffect(() => {
+    if (!engineTheme || readUrlTheme()) return;
+    const local = asTheme(readStorage(THEME_STORAGE_KEY));
+    if (!readStorage(THEME_SYNCED_KEY)) {
+      if (local && local !== engineTheme) {
+        void dispatchAction('settings.update', { theme: local }).then((res) => {
+          if (res.ok) writeStorage(THEME_SYNCED_KEY, '1');
+        });
+        return;
+      }
+      writeStorage(THEME_SYNCED_KEY, '1');
+    }
+    setThemeState(engineTheme);
+    writeStorage(THEME_STORAGE_KEY, engineTheme);
+  }, [engineTheme, dispatchAction]);
 
   const resetWorkspace = useCallback(async () => {
     try {

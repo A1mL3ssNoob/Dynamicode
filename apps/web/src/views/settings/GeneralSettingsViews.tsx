@@ -17,6 +17,7 @@ import {
 } from '../../components/Primitives';
 import { apiClient } from '../../api/client';
 import { useApp } from '../../store/AppContext';
+import { exportTrace } from '../../utils/trace';
 import { formatElapsed, useElapsedSeconds } from './useElapsedSeconds';
 
 /* ==========================================================================
@@ -1249,12 +1250,20 @@ export const AppearanceView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
     openMenu,
     dispatchAction,
     resetWorkspace,
+    showToast,
     setMobileListOpen,
     mobileListOpen,
   } = useApp();
 
   const [confirmReset, setConfirmReset] = useState(false);
   const [wsBusy, setWsBusy] = useState(false);
+  const [exporting, setExporting] = useState(false);
+
+  const handleExportTrace = async () => {
+    setExporting(true);
+    showToast(await exportTrace());
+    setExporting(false);
+  };
 
   const handleReset = async () => {
     setWsBusy(true);
@@ -1289,10 +1298,7 @@ export const AppearanceView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
                     { value: 'dark', label: '深色' },
                     { value: 'system', label: '跟随系统' },
                   ]}
-                  onChange={(next) => {
-                    setTheme(next);
-                    void dispatchAction('settings.update', { theme: next });
-                  }}
+                  onChange={setTheme}
                 />
               </div>
               <div className="r">
@@ -1345,6 +1351,33 @@ export const AppearanceView: React.FC<{ snapshot: WorkspaceSnapshot }> = ({
                     ))
                   }
                 />
+              </div>
+            </div>
+          </div>
+
+          {/* 使用轨迹 */}
+          <div className="section">
+            <div className="section-head">
+              <span className="section-title">使用轨迹</span>
+            </div>
+            <div className="rows">
+              <div className="r">
+                <span className="lbl">记录操作和对话，只存在本机</span>
+                <ToggleSwitch
+                  checked={snapshot.settings.trace !== false}
+                  onChange={(next) => void dispatchAction('settings.update', { trace: next })}
+                />
+              </div>
+              <div className="r">
+                <span className="lbl">最近 14 天的轨迹</span>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={exporting}
+                  onClick={() => void handleExportTrace()}
+                >
+                  {exporting ? '导出中…' : '导出'}
+                </button>
               </div>
             </div>
           </div>

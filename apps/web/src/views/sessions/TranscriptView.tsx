@@ -8,7 +8,7 @@ import type {
 } from '@dynamic/protocol';
 import { Icon } from '../../components/Icons';
 import { MarkdownText } from '../../components/MarkdownText';
-import { isTurnActive, TurnStatusPill } from '../../components/TurnStatusPill';
+import { isTurnActive, TurnStatusPill, WaitingDots } from '../../components/TurnStatusPill';
 import { useApp } from '../../store/AppContext';
 import type { ClientTurnState } from '../../types/view-context';
 import { AskCardView } from '../chat/AskCardView';
@@ -343,7 +343,6 @@ export interface TranscriptViewProps {
   typing: boolean;
   snapshot: WorkspaceSnapshot;
   turnState?: ClientTurnState;
-  wsDisconnected?: boolean;
   onRetryTurn?: (prompt: string) => void;
   onDismissTurn?: () => void;
 }
@@ -360,7 +359,6 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
   typing,
   snapshot,
   turnState,
-  wsDisconnected = false,
   onRetryTurn,
   onDismissTurn,
 }) => {
@@ -566,25 +564,18 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
         </>
       )}
 
-      {/* Live borderless inline turn status indicator */}
+      {/* Waiting dots, or the failed/stopped line */}
       {turnState && (
         <TurnStatusPill
           turn={turnState}
-          wsDisconnected={wsDisconnected}
-          hasActiveToolStep={Boolean(liveTools.some((t) => t.running))}
-          hasStreamingText={Boolean(liveStream?.text?.trim())}
+          live={liveStream}
           onRetry={onRetryTurn}
           onDismiss={onDismissTurn}
         />
       )}
 
       {typing && !hasLiveStream && !turnState && (
-        <div className="tr-think">
-          <div className="tr-think-head live">
-            <span className="spinner" />
-            <span>正在思考</span>
-          </div>
-        </div>
+        <WaitingDots />
       )}
     </div>
   );

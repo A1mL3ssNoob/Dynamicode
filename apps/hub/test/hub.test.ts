@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
+import { gunzipSync } from 'node:zlib';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
@@ -18,6 +19,8 @@ import {
   parseGitHubSlugFromRemoteUrl,
   type HubServerInstance,
 } from '../src/server.js';
+import { createAgentTurnTracer } from '../src/trace-agent.js';
+import { TraceRecorder } from '../src/trace.js';
 
 const MOCK_CLIS: CliDetectionResult[] = [
   {
@@ -1808,6 +1811,9 @@ describe('@dynamic/hub integration', () => {
         m.phase === 'completed',
     );
 
+    // Finishing is news: the session is unread until someone opens it
+    expect(hub.kernel.getSnapshot().sessions.find((s) => s.id === sid)?.unread).toBe(true);
+
     const turnPhases = webCollector.messages
       .filter((m) => m.type === 'ws:turn.status' && m.sessionId === sid)
       .map((m) => m.phase);
@@ -1827,6 +1833,86 @@ describe('@dynamic/hub integration', () => {
     webWs.close();
     preKernel.close();
     store.close();
+  });
+
+  it('records a usage trace without secrets, survives restarts, and exports one file', async () => {
+    const traceDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dynamicode-trace-'));
+    tempDirs.push(traceDir);
+    const opts = { traceDir, traceExportDir: traceDir };
+    const first = await startTestHub(opts);
+    const post = <T,>(hub: HubServerInstance, url: string, body: unknown) =>
+      postJson<T>(hub.url, url, body);
+
+    await post(first, '/api/trace', {
+      entries: [
+        { t: '2026-12-22T00:00:00.000Z', kind: 'deadclick', data: { on: 'button "发送"' } },
+        { t: '2026-12-22T00:00:01.000Z', kind: 'click', data: { on: 'x'.repeat(5000), apiToken: 'hunter2' } },
+        { nonsense: true },
+      ],
+    });
+    await post(first, '/api/commands', {
+      type: 'settings.update',
+      payload: { theme: 'dark', note: `ghp_${'a'.repeat(36)} me@example.com ${os.homedir()}` },
+    });
+    await post(first, '/api/commands', { type: 'no.such.command', payload: {} });
+    await first.close();
+
+    const second = await startTestHub(opts);
+    const exported = await post<{ ok: boolean; path: string }>(second, '/api/trace/export', {});
+    expect(exported.data.ok).toBe(true);
+    const text = gunzipSync(fs.readFileSync(exported.data.path)).toString('utf8');
+    const entries = text.trim().split('\n').map((l) => JSON.parse(l) as Record<string, unknown>);
+    const kinds = entries.map((e) => e.kind);
+    expect(kinds[0]).toBe('export');
+    expect(kinds.filter((k) => k === 'start')).toHaveLength(2);
+    expect(kinds).toEqual(expect.arrayContaining(['deadclick', 'click', 'command', 'event', 'stop']));
+    expect(entries.find((e) => e.kind === 'command' && e.type === 'no.such.command')?.ok).toBe(false);
+    expect(text).not.toMatch(/hunter2|ghp_|example\.com|x{600}/);
+    expect(text).not.toContain(JSON.stringify(os.homedir()).slice(1, -1));
+
+    // Turning it off stops recording at once
+    await post(second, '/api/commands', { type: 'settings.update', payload: { trace: false } });
+    await post(second, '/api/trace', { entries: [{ kind: 'after-off' }] });
+    await second.close();
+    const raw = fs.readdirSync(traceDir).filter((f) => f.endsWith('.jsonl'));
+    expect(raw.map((f) => fs.readFileSync(path.join(traceDir, f), 'utf8')).join('')).not.toContain('after-off');
+  });
+
+  it('traces each agent turn in full and stores a repeated system prompt once', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dynamicode-trace-agent-'));
+    tempDirs.push(dir);
+    const recorder = new TraceRecorder(dir);
+    const observe = createAgentTurnTracer(recorder);
+    const longReply = '长'.repeat(3000);
+    for (let i = 0; i < 2; i += 1) {
+      const turn = observe({ sessionId: 'main', model: 'm', prompt: `第 ${i} 句`, systemPrompt: '你是主 Bot' });
+      turn.onChunk({ kind: 'thinking', text: '先' });
+      turn.onChunk({ kind: 'thinking', text: '想想' });
+      turn.onChunk({ kind: 'tool_start', callId: 'c1', verb: 'read', arg: 'a.ts' });
+      turn.onChunk({ kind: 'tool_end', callId: 'c1', ok: false, out: 'not found' });
+      turn.onChunk({ kind: 'text', text: longReply, delta: true });
+      turn.onEnd({ ok: true });
+    }
+    recorder.flush();
+    const entries = fs
+      .readFileSync(path.join(dir, fs.readdirSync(dir)[0]), 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    expect(entries.map((e) => e.kind)).toEqual([
+      'agent.system',
+      'agent.start',
+      'agent.end',
+      'agent.start',
+      'agent.end',
+    ]);
+    expect(entries[1]).toMatchObject({ prompt: '第 0 句', system: entries[0].system });
+    expect(entries[2].turn).toBe(entries[1].turn);
+    expect(entries[2].steps).toMatchObject([
+      { think: '先想想' },
+      { tool: 'read', arg: 'a.ts', out: 'not found', ok: false },
+      { say: longReply },
+    ]);
   });
 
   it('resets WorkerHub sliding inactivity timeout on every ws:worker.chunk and broadcasts ws:session.chunk live', async () => {

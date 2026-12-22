@@ -1119,6 +1119,15 @@ export const AppSettingsSchema = z.object({
   lang: z.enum(['简体中文', 'English']),
   mainModel: z.string(),
   mainEffort: ReasoningEffortSchema.optional(),
+  /**
+   * Models the user explicitly picked. `mainModel` / `review.model` are what is usable right now
+   * and may temporarily fall back; these keep the choice so it is restored once available again.
+   */
+  preferredModels: z
+    .object({ main: z.string().optional(), review: z.string().optional() })
+    .optional(),
+  /** Keep a local usage trace the user can export and send. On unless turned off. */
+  trace: z.boolean().optional(),
   handoffMode: z.enum(['packet', 'anchor', 'replay']),
   packetLimit: z.enum(['2K', '3.5K', '5K']),
   autoSwitch: z.boolean(),

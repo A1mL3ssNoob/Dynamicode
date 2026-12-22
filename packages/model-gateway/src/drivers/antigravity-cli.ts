@@ -14,7 +14,7 @@ import {
   type ReasoningEffort,
   type SandboxMode,
 } from '@dynamic/protocol';
-import { detectCli, invalidateCliCache } from '../cli-detector.js';
+import { detectCli, invalidateCliCache, locateCli } from '../cli-detector.js';
 import {
   AbortBeforeSpawnError,
   buildUsageSummary,
@@ -162,7 +162,10 @@ const ANTIGRAVITY_SPEED_ENV: Record<string, string> = {
   PYTHONUNBUFFERED: '1',
 };
 
-const ANTIGRAVITY_POOL_IDLE_TTL_MS = 30 * 60_000;
+/** Kept for a working day: restarting it is what makes the next message slow. */
+const ANTIGRAVITY_POOL_IDLE_TTL_MS = 12 * 60 * 60_000;
+/** A discovery right after boot reuses the session that booted the backend. */
+const ANTIGRAVITY_BOOT_REUSE_MS = 30_000;
 const ANTIGRAVITY_CANCEL_SETTLE_MS = 500;
 const ANTIGRAVITY_DEFAULT_ACP_ARGS = ['acp', '--stdio', '--disable-telemetry'] as const;
 
@@ -1057,6 +1060,7 @@ export class SharedAntigravityAcpServer implements PoolableRuntime {
   private alive = true;
   private disposed = false;
   private readyPromise?: Promise<void>;
+  private boot?: { startedAt: number; result: Promise<Record<string, unknown>> };
   initialized = false;
 
   constructor(
@@ -1170,6 +1174,23 @@ export class SharedAntigravityAcpServer implements PoolableRuntime {
       this.readyPromise = undefined;
       throw err;
     }
+  }
+
+  /**
+   * Opens a throwaway `session/new`. `agy` only signs in and loads its backend on the first
+   * session, so `initialize` alone leaves most of the cold start to the user's first message.
+   */
+  openProbeSession(cwd: string, timeoutMs: number): Promise<Record<string, unknown>> {
+    if (this.boot && Date.now() - this.boot.startedAt < ANTIGRAVITY_BOOT_REUSE_MS) {
+      return this.boot.result;
+    }
+    const result = this.sendRequest('session/new', { cwd, mcpServers: [] }, timeoutMs);
+    const boot = { startedAt: Date.now(), result };
+    this.boot = boot;
+    result.catch(() => {
+      if (this.boot === boot) this.boot = undefined;
+    });
+    return result;
   }
 
   getSessionByLogicalKey(logicalKey: string): MultiplexedAcpSession | undefined {
@@ -1451,8 +1472,10 @@ export async function discoverAntigravityAcpModels(
   options: DiscoverAntigravityAcpOptions = {},
 ): Promise<AntigravityAcpDiscoveryResult> {
   const binaryName = options.binaryName ?? 'antigravity';
-  const detected = await detectCli(binaryName, { env: options.env });
-  if (!detected.installed || !detected.binaryPath) {
+  const binaryPath = options.env
+    ? (await detectCli(binaryName, { env: options.env })).binaryPath
+    : await locateCli(binaryName);
+  if (!binaryPath) {
     return {
       models: [],
       rawConfigOptions: [],
@@ -1473,7 +1496,7 @@ export async function discoverAntigravityAcpModels(
 
   if (useShared) {
     const acquired = acquireSharedAntigravityServer(
-      detected.binaryPath,
+      binaryPath,
       args,
       discoveryCwd,
       options.env,
@@ -1482,7 +1505,7 @@ export async function discoverAntigravityAcpModels(
     sharedKey = acquired.key;
   } else {
     server = new SharedAntigravityAcpServer(
-      detected.binaryPath,
+      binaryPath,
       args,
       discoveryCwd,
       options.env,
@@ -1492,14 +1515,7 @@ export async function discoverAntigravityAcpModels(
   try {
     await server.ensureReady(timeoutMs);
 
-    const sessionRes = await server.sendRequest(
-      'session/new',
-      {
-        cwd: discoveryCwd,
-        mcpServers: [],
-      },
-      timeoutMs,
-    );
+    const sessionRes = await server.openProbeSession(discoveryCwd, timeoutMs);
 
     const meta = extractModelsFromAcpSessionNew(sessionRes);
     if (sharedKey) {
@@ -1594,22 +1610,27 @@ export class AntigravityCliDriver implements CliProviderAdapter {
     };
   }
 
+  locate(): Promise<string | undefined> {
+    return locateCli(this.binaryName);
+  }
+
   /**
-   * Pre-warm the shared `agy acp --stdio --disable-telemetry` server (`initialize`)
-   * so the user's first turn has zero cold-start latency.
+   * Pre-warm the shared `agy acp --stdio --disable-telemetry` server, including its backend,
+   * so the user's first turn does not pay for the cold start.
    */
   async prewarm(cwd?: string): Promise<boolean> {
-    const caps = await this.probe();
-    if (!caps.installed || !caps.binaryPath) return false;
+    const binaryPath = await this.locate();
+    if (!binaryPath) return false;
     const safeCwd = resolveSafeDiscoveryCwd(cwd);
     const args = buildAntigravityAcpArgs('workspace-write', this.baseArgs);
-    const { server, key } = acquireSharedAntigravityServer(caps.binaryPath, args, safeCwd);
+    const { server, key } = acquireSharedAntigravityServer(binaryPath, args, safeCwd);
     try {
-      await server.ensureReady(30_000);
+      await server.ensureReady(60_000);
+      await server.openProbeSession(safeCwd, 60_000);
       sharedAntigravityServers.touch(key);
       return server.isAlive();
-    } catch {
-      if (!server.isAlive()) {
+    } catch (err) {
+      if (!server.isAlive() || isAcpAuthError(err)) {
         sharedAntigravityServers.evict(key);
       }
       return false;
@@ -1757,8 +1778,8 @@ export class AntigravityCliDriver implements CliProviderAdapter {
       return { ok: false, text: '', exitCode: 130, error: msg };
     }
 
-    const caps = await this.probe();
-    if (!caps.installed || !caps.binaryPath) {
+    const binaryPath = await this.locate();
+    if (!binaryPath) {
       const error = 'CLI agy 未安装或未登录';
       onChunk({ kind: 'error', message: error, code: 'CLI_UNAVAILABLE' });
       return { ok: false, text: '', error };
@@ -1766,14 +1787,14 @@ export class AntigravityCliDriver implements CliProviderAdapter {
 
     const args = buildAntigravityAcpArgs(req.sandbox, this.baseArgs);
     const logicalSessionKey = `${req.sessionId}\0${req.cwd}\0${req.sandbox}`;
-    const localPoolKey = `${caps.binaryPath}\0${logicalSessionKey}`;
+    const localPoolKey = `${binaryPath}\0${logicalSessionKey}`;
 
     let server: SharedAntigravityAcpServer;
     let sharedKey: string | undefined;
 
     try {
       if (this.useSharedServer && !req.env) {
-        const acquired = acquireSharedAntigravityServer(caps.binaryPath, args, req.cwd);
+        const acquired = acquireSharedAntigravityServer(binaryPath, args, req.cwd);
         server = acquired.server;
         sharedKey = acquired.key;
       } else if (this.enableLocalPool) {
@@ -1781,11 +1802,11 @@ export class AntigravityCliDriver implements CliProviderAdapter {
         if (existing) {
           server = existing;
         } else {
-          server = new SharedAntigravityAcpServer(caps.binaryPath, args, req.cwd, req.env);
+          server = new SharedAntigravityAcpServer(binaryPath, args, req.cwd, req.env);
           this.localPool.set(localPoolKey, server);
         }
       } else {
-        server = new SharedAntigravityAcpServer(caps.binaryPath, args, req.cwd, req.env);
+        server = new SharedAntigravityAcpServer(binaryPath, args, req.cwd, req.env);
       }
     } catch (err) {
       if (err instanceof AbortBeforeSpawnError) {
@@ -1853,9 +1874,11 @@ export class AntigravityCliDriver implements CliProviderAdapter {
     });
 
     try {
-      await Promise.race([server.ensureReady(30_000), abortRacePromise]);
-
       session = server.getSessionByLogicalKey(logicalSessionKey);
+      const cold = !session;
+      if (cold) onChunk({ kind: 'status', phase: 'connecting' });
+      await Promise.race([server.ensureReady(60_000), abortRacePromise]);
+
       if (session) {
         session.activeTurn = turnHooks;
       } else {
@@ -1869,6 +1892,7 @@ export class AntigravityCliDriver implements CliProviderAdapter {
 
       const promptText = composePromptWithContext(req, { includeSystemPrompt: false });
       const promptBlocks = await buildAntigravityPromptBlocks(promptText, req.attachments);
+      if (cold) onChunk({ kind: 'status', phase: 'waiting_model' });
 
       const promptRes = await Promise.race([
         server.sendRequest('session/prompt', {

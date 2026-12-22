@@ -9,7 +9,7 @@ import {
   SelectButton,
   VendorModelPicker,
 } from '../../components/Primitives';
-import { formatElapsed, useElapsedMs } from '../../components/TurnStatusPill';
+import { formatElapsed, useElapsedMs, WaitingDots } from '../../components/TurnStatusPill';
 import { useApp } from '../../store/AppContext';
 import type { AppContextValue, ModalState } from '../../types/view-context';
 import { ChatComposer } from '../chat/ChatComposer';
@@ -63,7 +63,6 @@ export const NewSessionView: React.FC<NewSessionViewProps> = ({ snapshot }) => {
   const [lastAttachments, setLastAttachments] = useState<MessageAttachment[] | undefined>(
     undefined,
   );
-  const submitElapsedMs = useElapsedMs(submitting, submitStartedAt);
 
   const selectedProj = ui.newSessionProject
     ? getProjectById(ui.newSessionProject, snapshot)
@@ -307,26 +306,14 @@ export const NewSessionView: React.FC<NewSessionViewProps> = ({ snapshot }) => {
         )}
 
         {submitting && (
-          <div
-            className="turn-pill"
-            style={{ maxWidth: 760, width: '100%' }}
-            role="status"
-            aria-live="polite"
-          >
-            <div className="turn-pill-row">
-              <span className="turn-pill-dot active" />
-              <span className="turn-pill-stage">正在创建会话并启动模型…</span>
-              <span className="inline-elapsed num">{formatElapsed(submitElapsedMs)}</span>
-              {selectedModelId && (
-                <span className="turn-pill-chip">{getModelName(selectedModelId)}</span>
-              )}
-            </div>
+          <div style={{ maxWidth: 760, width: '100%' }}>
+            <WaitingDots text="正在创建会话" />
           </div>
         )}
 
         {createError && !submitting && (
           <div
-            className="turn-pill turn-pill-err"
+            className="turn-pill"
             style={{ maxWidth: 760, width: '100%' }}
             role="alert"
           >
@@ -556,7 +543,7 @@ export const NewSessionModal: React.FC<{ modal: ModalState; ctx: AppContextValue
       }
     >
       {modalError && !submitting && (
-        <div className="turn-pill turn-pill-err" style={{ marginBottom: 12 }} role="alert">
+        <div className="turn-pill" style={{ marginBottom: 12 }} role="alert">
           <div className="turn-pill-row">
             <span className="turn-pill-dot err" />
             <span className="turn-pill-stage">启动会话失败</span>

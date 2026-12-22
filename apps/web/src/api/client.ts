@@ -397,6 +397,18 @@ export const apiClient = {
     });
   },
 
+  async sendTrace(entries: unknown[]): Promise<void> {
+    await requestJson('/api/trace', {
+      method: 'POST',
+      body: JSON.stringify({ entries }),
+      keepalive: true,
+    });
+  },
+
+  async exportTrace(): Promise<{ ok: boolean; path?: string; error?: string }> {
+    return requestJson('/api/trace/export', { method: 'POST', body: '{}' });
+  },
+
   async resetWorkspace(): Promise<WorkspaceSnapshot> {
     const data = await requestJson<WorkspaceSnapshot | { snapshot: WorkspaceSnapshot }>(
       '/api/workspace/reset',

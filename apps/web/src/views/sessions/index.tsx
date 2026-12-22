@@ -20,7 +20,7 @@ export const sessionsView: RegisteredView = {
       ? null
       : route.b && getSessionById(route.b, snapshot)
         ? route.b
-        : (getDefaultSessionId(snapshot, getSessionUiState().justReadId) ?? null);
+        : (getDefaultSessionId(snapshot, getSessionUiState()) ?? null);
 
     return {
       rail: 'sessions',

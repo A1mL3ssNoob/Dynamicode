@@ -23,6 +23,7 @@ import {
   detectCliAccounts,
   fetchLiveModelsForProviders,
   ModelGatewayRegistry,
+  resolveProviderForModel,
   type CliDetectionResult,
   type CodingAgentProvider,
   type CodingAgentUpdateResult,
@@ -33,7 +34,10 @@ import {
   DYNAMICODE_VERSION,
   WsClientMessageSchema,
   type CliAccountStatus,
+  type CliProviderKind,
   type EventActor,
+  type ModelDefinition,
+  type WorkspaceSnapshot,
   type WsServerMessage,
 } from '@dynamic/protocol';
 import {
@@ -42,6 +46,8 @@ import {
   type ScheduleExecutor,
 } from '@dynamic/router-bot-v1';
 import { CommandHandler, type LiveCatalogSyncSummary } from './command-handler.js';
+import { createAgentTurnTracer } from './trace-agent.js';
+import { defaultTraceExportDir, revealFile, TraceRecorder } from './trace.js';
 import { WorkerHub, type ConnectedWorkerInfo } from './worker-hub.js';
 
 export const HUB_VERSION = DYNAMICODE_VERSION;
@@ -53,6 +59,7 @@ const DEFAULT_STATIC_DIR = path.resolve(__dirname, '../../web/dist');
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_ATTACHMENT_BODY_BYTES = 16 * 1024 * 1024;
 const MAX_ATTACHMENT_DECODED_BYTES = 10 * 1024 * 1024;
+const CATALOG_RETRY_DELAYS_MS = [5_000, 20_000, 60_000];
 const CATALOG_SYNC_DEDUP_TTL_MS = 30_000;
 const SAFE_ATTACHMENT_ID_RE = /^[a-zA-Z0-9._-]+$/;
 
@@ -314,6 +321,10 @@ export interface HubServerOptions {
   env?: Record<string, string | undefined>;
   /** Optional pre-configured KernelHost (e.g. `:memory:` EventStore for tests) */
   kernel?: KernelHost;
+  /** Usage trace folder. Defaults to `<home>/trace`; off for injected or in-memory kernels. */
+  traceDir?: string;
+  /** Where an exported trace is saved. Defaults to the user's Downloads folder. */
+  traceExportDir?: string;
   /** Optional `:memory:` shortcut for tests (creates an in-memory EventStore) */
   inMemory?: boolean;
   /** Optional pre-configured ModelGatewayRegistry */
@@ -370,6 +381,7 @@ export interface HubServerInstance {
   syncLiveCatalog(forceRefresh?: boolean): Promise<LiveCatalogSyncSummary>;
   getConnectedWorkers(): ConnectedWorkerInfo[];
   broadcastToWeb(message: WsServerMessage): void;
+  readonly trace: TraceRecorder;
   close(): Promise<void>;
 }
 
@@ -753,6 +765,31 @@ export async function createHubServer(
     );
   }
 
+  const trace = new TraceRecorder(
+    options.traceDir ??
+      (options.kernel || options.inMemory ? null : path.join(kernel.config.homeDir, 'trace')),
+  );
+  trace.enabled = initialSnapshot.settings.trace !== false;
+  const traceContext = () => {
+    const snap = kernel.getSnapshot();
+    return {
+      version: effectiveVersion,
+      platform: `${process.platform} ${process.arch}`,
+      settings: snap.settings,
+      cliAccounts: snap.cliAccounts,
+      models: snap.models.map((m) => m.id).join(' '),
+      counts: {
+        channels: snap.channels.length,
+        sessions: snap.sessions.length,
+        threads: snap.threads.length,
+        devices: snap.devices.length,
+      },
+    };
+  };
+  trace.write('hub', 'start', traceContext());
+  const observeTurn = createAgentTurnTracer(trace);
+  gatewayRegistry.turnObserver = observeTurn;
+
   const webClients = new Set<WebSocket>();
 
   const broadcastToWeb = (message: WsServerMessage): void => {
@@ -773,6 +810,48 @@ export async function createHubServer(
   let catalogSyncInFlight: Promise<LiveCatalogSyncSummary> | null = null;
   let lastCatalogSyncAt = 0;
   let lastCatalogSyncSummary: LiveCatalogSyncSummary | null = null;
+
+  // Providers that worked before. If one is missing after a sync it is usually a slow CLI start
+  // rather than a logout, so check again shortly instead of leaving its models out until restart.
+  const providersOf = (snapshot: WorkspaceSnapshot): string[] =>
+    [
+      ...snapshot.models.map((m) => m.id),
+      snapshot.settings.preferredModels?.main,
+      snapshot.settings.preferredModels?.review,
+    ]
+      .filter((id): id is string => Boolean(id))
+      .map((id) => resolveProviderForModel(id, snapshot.models));
+  const knownProviders = new Set<string>(providersOf(initialSnapshot));
+  let catalogRetryAttempt = 0;
+  let catalogRetryTimer: NodeJS.Timeout | null = null;
+
+  const scheduleCatalogRetryIfDegraded = (
+    cliAccounts: CliAccountStatus[],
+    models: ModelDefinition[],
+  ): void => {
+    const present = new Set(models.map((m) => resolveProviderForModel(m.id, models)));
+    const degraded = cliAccounts.some(
+      (a) =>
+        a.installed &&
+        knownProviders.has(a.provider) &&
+        (!a.authenticated ||
+          !present.has(a.provider as CliProviderKind) ||
+          (a.provider === 'antigravity' && !models.some((m) => m.source === 'antigravity-acp'))),
+    );
+    for (const provider of present) knownProviders.add(provider);
+    if (!degraded) {
+      catalogRetryAttempt = 0;
+      return;
+    }
+    const delayMs = CATALOG_RETRY_DELAYS_MS[catalogRetryAttempt];
+    if (delayMs === undefined || catalogRetryTimer) return;
+    catalogRetryAttempt += 1;
+    catalogRetryTimer = setTimeout(() => {
+      catalogRetryTimer = null;
+      if (!closed) void syncLiveCatalog(true).catch(() => {});
+    }, delayMs);
+    catalogRetryTimer.unref?.();
+  };
 
   const syncLiveCatalog = async (forceRefresh = false): Promise<LiveCatalogSyncSummary> => {
     if (catalogSyncInFlight && !forceRefresh) {
@@ -857,6 +936,9 @@ export async function createHubServer(
           },
           { dispatch: false },
         );
+        if (options.disableLiveCatalogFetch !== true) {
+          scheduleCatalogRetryIfDegraded(cliAccounts, catalog.models);
+        }
       }
 
       const summary: LiveCatalogSyncSummary = {
@@ -886,6 +968,7 @@ export async function createHubServer(
   const workerHub = new WorkerHub({
     kernel,
     gatewayRegistry,
+    turnObserver: observeTurn,
     workerToken,
     ...(options.workerInactivityTimeoutThresholdMs !== undefined
       ? { inactivityTimeoutThresholdMs: options.workerInactivityTimeoutThresholdMs }
@@ -949,12 +1032,29 @@ export async function createHubServer(
     fetchImpl: options.fetchImpl,
     syncLiveCatalog,
     updateAgentCli: options.updateAgentCli,
-    broadcast: broadcastToWeb,
+    broadcast: (message) => {
+      if (message.type === 'ws:turn.status') {
+        const { type: _type, ...status } = message;
+        trace.write('hub', 'turn', status);
+      }
+      broadcastToWeb(message);
+    },
     env,
   });
 
   // Subscribe Kernel EventBus -> Web `/ws` realtime broadcast
   const unsubEvent = kernel.eventBus.onEvent((event) => {
+    if (event.type === 'setting.updated') {
+      const enabled = kernel.getSnapshot().settings.trace !== false;
+      if (!enabled) trace.write('hub', 'trace.off');
+      trace.enabled = enabled;
+    }
+    trace.write('hub', 'event', {
+      type: event.type,
+      id: event.entityId,
+      by: event.actor.kind,
+      payload: event.payload,
+    });
     broadcastToWeb({ type: 'ws:event', event });
   });
   const unsubSnapshot = kernel.eventBus.onSnapshot((snapshot) => {
@@ -1132,6 +1232,16 @@ export async function createHubServer(
     }
     const pathname = parsedUrl.pathname;
 
+    if (pathname.startsWith('/api/') && pathname !== '/api/commands') {
+      const requestedAt = Date.now();
+      res.once('finish', () => {
+        const ms = Date.now() - requestedAt;
+        if (res.statusCode >= 400 || ms > 1_000) {
+          trace.write('hub', 'http', { method, path: pathname, status: res.statusCode, ms });
+        }
+      });
+    }
+
     // ---- REST API Routes ----
     if (pathname === '/api/health' && method === 'GET') {
       const snap = kernel.getSnapshot();
@@ -1218,8 +1328,50 @@ export async function createHubServer(
           ? (body.payload as Record<string, unknown>)
           : {};
 
+      const commandStartedAt = Date.now();
       const result = await commandHandler.execute({ type, payload });
+      trace.write('hub', 'command', {
+        type,
+        payload,
+        ok: result.ok,
+        ms: Date.now() - commandStartedAt,
+        ...(result.error ? { error: result.error } : {}),
+      });
       sendJson(req, res, 200, result);
+      return;
+    }
+
+    if (pathname === '/api/trace' && method === 'POST') {
+      const body = await readJsonBody(req).catch(() => ({}) as Record<string, unknown>);
+      for (const raw of Array.isArray(body.entries) ? body.entries : []) {
+        const entry = raw as { t?: unknown; kind?: unknown; data?: unknown } | null;
+        if (typeof entry?.kind !== 'string') continue;
+        const data = entry.data && typeof entry.data === 'object' ? entry.data : {};
+        trace.write(
+          'ui',
+          entry.kind,
+          data as Record<string, unknown>,
+          typeof entry.t === 'string' ? { at: entry.t.slice(0, 30) } : {},
+        );
+      }
+      sendJson(req, res, 200, { ok: true });
+      return;
+    }
+
+    if (pathname === '/api/trace/export' && method === 'POST') {
+      try {
+        const dir = options.traceExportDir ?? defaultTraceExportDir(kernel.config.homeDir);
+        const file = trace.export(dir, traceContext());
+        if (!options.traceExportDir && isLoopbackRemoteAddress(req.socket.remoteAddress)) {
+          revealFile(file);
+        }
+        sendJson(req, res, 200, { ok: true, path: file });
+      } catch (err) {
+        sendJson(req, res, 200, {
+          ok: false,
+          error: err instanceof Error ? err.message : '导出失败',
+        });
+      }
       return;
     }
 
@@ -1729,6 +1881,14 @@ export async function createHubServer(
 
   // Initial live CLI account & model catalog sync on Hub startup (non-blocking)
   if (options.disableLiveCatalogFetch !== true) {
+    // Start the main Bot's CLI first: its cold start is what the user's first message waits for.
+    const mainModel =
+      initialSnapshot.settings.preferredModels?.main ?? initialSnapshot.settings.mainModel;
+    if (mainModel) {
+      void gatewayRegistry.prewarmProvider(
+        resolveProviderForModel(mainModel, initialSnapshot.models),
+      );
+    }
     void syncLiveCatalog(false).catch((err) => {
       console.warn(
         '[dynamicode-hub] Initial live catalog sync failed:',
@@ -1749,6 +1909,10 @@ export async function createHubServer(
     if (releaseStartupTimer) {
       clearTimeout(releaseStartupTimer);
       releaseStartupTimer = null;
+    }
+    if (catalogRetryTimer) {
+      clearTimeout(catalogRetryTimer);
+      catalogRetryTimer = null;
     }
     if (releaseIntervalTimer) {
       clearInterval(releaseIntervalTimer);
@@ -1802,6 +1966,9 @@ export async function createHubServer(
 
     await integrationsGateway.mcp.disconnectAll();
 
+    trace.write('hub', 'stop');
+    trace.flush();
+
     if (ownsKernel) {
       kernel.close();
     }
@@ -1832,6 +1999,7 @@ export async function createHubServer(
     syncLiveCatalog,
     getConnectedWorkers: () => workerHub.listConnectedWorkers(),
     broadcastToWeb,
+    trace,
     close,
   };
 }

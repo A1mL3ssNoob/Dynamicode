@@ -6,9 +6,11 @@ import type { KernelHost } from '@dynamic/kernel';
 import {
   resolveProviderForModel,
   type ModelGatewayRegistry,
+  type TurnObserver,
 } from '@dynamic/model-gateway';
 import {
   CliTurnAttachmentSchema,
+  type CliTurnRequest,
   WsClientMessageSchema,
   type CliAccountStatus,
   type CliProviderKind,
@@ -74,6 +76,8 @@ export interface WorkerHubOptions {
   defaultJobTimeoutMs?: number;
   /** Minimum timeoutMs above which timeout acts as a sliding inactivity timer (default: 30_000) */
   inactivityTimeoutThresholdMs?: number;
+  /** Watches model turns run by a Worker (local ones go through `gatewayRegistry`) */
+  turnObserver?: TurnObserver;
   onTerminalData?: (event: TerminalDataRelayEvent) => void;
   onTerminalExit?: (event: TerminalExitRelayEvent) => void;
   onDeviceTelemetry?: (event: DeviceTelemetryEvent) => void;
@@ -257,6 +261,7 @@ function runLocalGit(
 export class WorkerHub {
   private readonly kernel: KernelHost;
   private readonly gatewayRegistry: ModelGatewayRegistry;
+  private readonly turnObserver?: TurnObserver;
   private readonly workerToken?: string;
   private readonly defaultCwd: string;
   private readonly defaultJobTimeoutMs: number;
@@ -274,6 +279,7 @@ export class WorkerHub {
   constructor(options: WorkerHubOptions) {
     this.kernel = options.kernel;
     this.gatewayRegistry = options.gatewayRegistry;
+    this.turnObserver = options.turnObserver;
     this.workerToken = options.workerToken?.trim() || undefined;
     this.defaultCwd = options.defaultCwd ?? process.cwd();
     this.defaultJobTimeoutMs = options.defaultJobTimeoutMs ?? DEFAULT_JOB_TIMEOUT_MS;
@@ -468,7 +474,9 @@ export class WorkerHub {
   ): Promise<WorkerJobResult> {
     const targetWorker = this.resolveTargetWorker(deviceId);
     if (targetWorker) {
-      return this.dispatchToRemoteWorker(targetWorker, job, hooks);
+      return job.kind === 'cli.turn' && this.turnObserver
+        ? this.dispatchObservedTurn(this.turnObserver, targetWorker, job, hooks)
+        : this.dispatchToRemoteWorker(targetWorker, job, hooks);
     }
 
     const resolvedDeviceId =
@@ -477,6 +485,38 @@ export class WorkerHub {
         : deviceId;
 
     return this.executeLocalFallback(resolvedDeviceId, job, hooks);
+  }
+
+  private async dispatchObservedTurn(
+    observe: TurnObserver,
+    worker: Parameters<WorkerHub['dispatchToRemoteWorker']>[0],
+    job: WorkerJob,
+    hooks?: DispatchJobHooks,
+  ): Promise<WorkerJobResult> {
+    const payload = asRecord(job.payload);
+    const turn = observe({
+      ...(payload as Partial<CliTurnRequest>),
+      sessionId: job.sessionId ?? job.id,
+      threadId: job.threadId,
+      model: readString(payload, 'model') ?? '',
+      prompt: readString(payload, 'prompt') ?? '',
+      cwd: readString(payload, 'cwd') ?? job.repoPath,
+      sandbox: job.sandbox,
+    });
+    try {
+      const result = await this.dispatchToRemoteWorker(worker, job, {
+        ...hooks,
+        onChunk: (chunk) => {
+          turn.onChunk(chunk);
+          hooks?.onChunk?.(chunk);
+        },
+      });
+      turn.onEnd(result);
+      return result;
+    } catch (err) {
+      turn.onEnd({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      throw err;
+    }
   }
 
   /**

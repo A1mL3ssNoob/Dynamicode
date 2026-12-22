@@ -15,6 +15,7 @@ import {
 import { isTurnActive } from '../../components/TurnStatusPill';
 import { useApp } from '../../store/AppContext';
 import type { ClientTurnState } from '../../types/view-context';
+import { useWindowVisible } from '../../utils/unread';
 import { useSmartAutoScroll } from '../../utils/useSmartAutoScroll';
 import { ChatComposer } from '../chat/ChatComposer';
 import {
@@ -28,7 +29,6 @@ import { JumpScrubber } from './JumpScrubber';
 import {
   clampEffort,
   getDefaultSessionId,
-  getSessionUiState,
   patchSessionUiState,
   SESS_VIEW_MODES,
   useSessionUiState,
@@ -66,7 +66,6 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
     sessionViewOverrides,
     streamingChunks,
     turnStates,
-    wsState,
     startOptimisticTurn,
     failOptimisticTurn,
     clearTurnState,
@@ -77,37 +76,33 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
   const ui = useSessionUiState();
   const chatUi = useChatUiState();
   const scrollRef = useRef<HTMLDivElement>(null);
-  const lastOpenedIdRef = useRef<string | null>(null);
 
   const resolvedId =
     sessionId && getSessionById(sessionId, snapshot)
       ? sessionId
-      : getDefaultSessionId(snapshot, ui.justReadId);
+      : getDefaultSessionId(snapshot, ui);
   const session = getSessionById(resolvedId, snapshot);
 
-  // Opening an unread session marks it read, but keeps it in the "未读" group until navigating away!
-  useEffect(() => {
-    if (!session) return;
-    if (lastOpenedIdRef.current !== session.id) {
-      lastOpenedIdRef.current = session.id;
-      const curJustRead = getSessionUiState().justReadId;
-      if (curJustRead && curJustRead !== session.id) {
-        patchSessionUiState({ justReadId: null });
-      }
-      if (session.unread) {
-        patchSessionUiState({ justReadId: session.id });
-        void dispatchAction('session.update', { id: session.id, unread: false });
-      }
-    }
-  }, [session, dispatchAction]);
+  const openId = session?.id ?? null;
+  const unread = Boolean(session?.unread);
 
-  // Clear justReadId & locatedId when navigating away from sessions view
+  // A session that was unread when opened keeps its place in the "未读" group until the user
+  // leaves, so only its state at opening matters here
   useEffect(() => {
-    return () => {
-      patchSessionUiState({ justReadId: null });
-      patchChatUiState({ locatedId: null });
-    };
-  }, []);
+    patchSessionUiState({ openId, justReadId: unread ? openId : null });
+    return () => patchSessionUiState({ openId: null, justReadId: null, markedUnreadId: null });
+  }, [openId]);
+
+  // Everything that arrives while the session is on screen is read, unless marked unread by hand
+  const windowVisible = useWindowVisible();
+  const markedUnread = openId !== null && ui.markedUnreadId === openId;
+  useEffect(() => {
+    if (openId && unread && windowVisible && !markedUnread) {
+      void dispatchAction('session.update', { id: openId, unread: false });
+    }
+  }, [openId, unread, windowVisible, markedUnread, dispatchAction]);
+
+  useEffect(() => () => patchChatUiState({ locatedId: null }), []);
 
   const transcript = session ? (snapshot.transcripts[session.id] ?? []) : [];
 
@@ -229,7 +224,6 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
     }
   };
 
-  const wsDisconnected = wsState === 'reconnecting' || wsState === 'closed';
   const isRunningActiveSession =
     session.status === 'run' &&
     session.id !== 'main' &&
@@ -413,7 +407,6 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
             typing={ui.typingSessionId === session.id && !isTurnActive(effectiveTurnState?.phase)}
             snapshot={snapshot}
             turnState={effectiveTurnState}
-            wsDisconnected={wsDisconnected}
             onRetryTurn={(retryText) => void handleSend(retryText)}
             onDismissTurn={() => clearTurnState(session.id)}
           />

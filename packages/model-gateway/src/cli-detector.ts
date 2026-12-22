@@ -154,6 +154,7 @@ const DEFAULT_TIMEOUT_MS = 2500;
 const CLI_DETECT_CACHE_TTL_MS = 5 * 60_000;
 
 const cliDetectCache = new Map<string, { result: CliDetectionResult; expiresAt: number }>();
+const cliDetectInFlight = new Map<string, Promise<CliDetectionResult>>();
 
 function getCliCacheKey(name: string): string {
   const pathEnv = process.env.PATH ?? process.env.Path ?? '';
@@ -338,27 +339,51 @@ function buildAuthHint(name: string, installed: boolean): string {
   return spec.authHint;
 }
 
+/**
+ * Find a CLI's executable without launching it. Launching a large CLI just to read its version
+ * can take seconds on a cold disk, so turns use this instead of `detectCli`.
+ */
+export async function locateCli(name: string): Promise<string | undefined> {
+  const cached = cliDetectCache.get(getCliCacheKey(name));
+  if (cached?.result.binaryPath && fs.existsSync(cached.result.binaryPath)) {
+    return cached.result.binaryPath;
+  }
+  return resolveBinaryPath(name);
+}
+
 export async function detectCli(
   name: string,
   options: CliDetectOptions = {},
 ): Promise<CliDetectionResult> {
+  const canUseCache =
+    options.env === undefined && options.platform === undefined && options.forceRefresh !== true;
+  if (!canUseCache) return runCliDetection(name, options, false);
+
+  const cacheKey = getCliCacheKey(name);
+  const cached = cliDetectCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return { ...cached.result };
+  }
+
+  let pending = cliDetectInFlight.get(cacheKey);
+  if (!pending) {
+    pending = runCliDetection(name, options, true).finally(() => {
+      cliDetectInFlight.delete(cacheKey);
+    });
+    cliDetectInFlight.set(cacheKey, pending);
+  }
+  return { ...(await pending) };
+}
+
+async function runCliDetection(
+  name: string,
+  options: CliDetectOptions,
+  canUseCache: boolean,
+): Promise<CliDetectionResult> {
   const platform = options.platform ?? process.platform;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const spec = CLI_SPECS[name];
-
-  const canUseCache =
-    options.env === undefined && options.platform === undefined && options.forceRefresh !== true;
   const cacheKey = canUseCache ? getCliCacheKey(name) : '';
-
-  if (canUseCache) {
-    const cached = cliDetectCache.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) {
-      return { ...cached.result };
-    }
-    if (cached) {
-      cliDetectCache.delete(cacheKey);
-    }
-  }
 
   const cacheAndReturn = (result: CliDetectionResult): CliDetectionResult => {
     if (canUseCache) {
@@ -781,7 +806,7 @@ async function probeAntigravityAccount(
   }
 
   const authTimeout =
-    typeof options.timeoutMs === 'number' ? Math.max(1000, options.timeoutMs) : 12_000;
+    typeof options.timeoutMs === 'number' ? Math.max(1000, options.timeoutMs) : 25_000;
   const res = await runBinarySafe(
     detected.binaryPath,
     ['login', '--status'],
@@ -832,6 +857,17 @@ export async function detectCliAuth(
 export async function detectCliAccounts(
   options: CliDetectOptions = {},
 ): Promise<CliAccountStatus[]> {
+  // The bundled Hub and Worker both ask at startup: share one probe instead of launching twice.
+  if (Object.keys(options).length > 0) return probeAllAccounts(options);
+  accountsInFlight ??= probeAllAccounts(options).finally(() => {
+    accountsInFlight = undefined;
+  });
+  return structuredClone(await accountsInFlight);
+}
+
+let accountsInFlight: Promise<CliAccountStatus[]> | undefined;
+
+async function probeAllAccounts(options: CliDetectOptions): Promise<CliAccountStatus[]> {
   const checkedAt = new Date().toISOString();
   return Promise.all([
     probeClaudeAccount(options, checkedAt),

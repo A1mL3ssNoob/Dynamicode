@@ -144,6 +144,7 @@ export async function startDynamicodeDaemon(options: StartDaemonOptions): Promis
         void shutdown('ADMIN_SHUTDOWN');
       },
     });
+    hubServer.trace.captureProcess();
     console.log(
       `[dynamicode-daemon] Hub v${effectiveVersion} (shell v${shellVersion}) listening at ${hubServer.url} (mode=${args.mode}, channel=${args.channel}, home=${homeDir}, staticDir=${staticDir})`,
     );

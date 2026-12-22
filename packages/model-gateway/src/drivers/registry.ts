@@ -17,6 +17,8 @@ import { SandboxCliDriver } from './sandbox-driver.js';
 export interface ManageableCliProviderAdapter extends CliProviderAdapter {
   updatePrices?: (prices: Record<string, ModelPrice>) => void;
   prewarm?: () => Promise<boolean>;
+  /** Find the executable without launching it. Used on the turn path instead of `probe`. */
+  locate?: () => Promise<string | undefined>;
   dispose?: () => void;
 }
 
@@ -41,6 +43,15 @@ const PROVIDER_DISPLAY_CLI: Record<CliProviderKind, string> = {
 /**
  * Resolve which official native CLI provider handles a given model ID.
  */
+/** Sees one model turn from start to end without being able to change it. */
+export type TurnObserver = (
+  request: Omit<Partial<CliTurnRequest>, 'sessionId' | 'model' | 'prompt'> &
+    Pick<CliTurnRequest, 'sessionId' | 'model' | 'prompt'>,
+) => {
+  onChunk: (chunk: CliStreamChunk) => void;
+  onEnd: (result: { ok: boolean; error?: string }) => void;
+};
+
 export function resolveProviderForModel(
   modelId: string,
   models?: ModelDefinition[],
@@ -225,7 +236,33 @@ export class ModelGatewayRegistry {
     return true;
   }
 
+  turnObserver?: TurnObserver;
+
   async runTurn(
+    request: CliTurnRequest,
+    onChunk: (chunk: CliStreamChunk) => void,
+    signal?: AbortSignal,
+  ): Promise<CliTurnResult> {
+    const turn = this.turnObserver?.(request);
+    if (!turn) return this.runDriverTurn(request, onChunk, signal);
+    try {
+      const result = await this.runDriverTurn(
+        request,
+        (chunk) => {
+          turn.onChunk(chunk);
+          onChunk(chunk);
+        },
+        signal,
+      );
+      turn.onEnd(result);
+      return result;
+    } catch (err) {
+      turn.onEnd({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      throw err;
+    }
+  }
+
+  private async runDriverTurn(
     request: CliTurnRequest,
     onChunk: (chunk: CliStreamChunk) => void,
     signal?: AbortSignal,
@@ -269,9 +306,10 @@ export class ModelGatewayRegistry {
         return { ok: false, text: '', error };
       }
 
-      // Uses `detectCli`'s 5-minute TTL cache inside driver.probe() — no redundant subprocess spawns!
-      const caps = await driver.probe();
-      if (!caps.installed) {
+      const installed = driver.locate
+        ? Boolean(await driver.locate())
+        : (await driver.probe()).installed;
+      if (!installed) {
         const error = `CLI ${cliLabel} 未安装或未登录`;
         onChunk({ kind: 'error', message: error, code: 'CLI_UNAVAILABLE' });
         return { ok: false, text: '', error };

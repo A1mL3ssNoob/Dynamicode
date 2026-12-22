@@ -10,9 +10,15 @@ import {
   StatusBadge,
   ToggleSwitch,
 } from '../../components/Primitives';
-import { isTurnActive, TurnStatusPill } from '../../components/TurnStatusPill';
+import {
+  isTurnActive,
+  isTurnWaiting,
+  TurnStatusPill,
+  WaitingDots,
+} from '../../components/TurnStatusPill';
 import { useApp } from '../../store/AppContext';
 import type { ClientTurnState } from '../../types/view-context';
+import { useWindowVisible } from '../../utils/unread';
 import { useSmartAutoScroll } from '../../utils/useSmartAutoScroll';
 import { CiChip, ReviewChip } from './AskCardView';
 import { ChatComposer } from './ChatComposer';
@@ -357,7 +363,6 @@ export const ChatView: React.FC<ChatViewProps> = ({ channelId, snapshot }) => {
     dispatchAction,
     streamingChunks,
     turnStates,
-    wsState,
     startOptimisticTurn,
     failOptimisticTurn,
     clearTurnState,
@@ -367,7 +372,6 @@ export const ChatView: React.FC<ChatViewProps> = ({ channelId, snapshot }) => {
   } = useApp();
   const ui = useChatUiState();
   const scrollRef = useRef<HTMLDivElement>(null);
-  const markedReadRef = useRef<string | null>(null);
   const [dispatchedSessionByChannel, setDispatchedSessionByChannel] = useState<
     Record<string, string>
   >({});
@@ -393,7 +397,6 @@ export const ChatView: React.FC<ChatViewProps> = ({ channelId, snapshot }) => {
         model: rawChannelTurn.model ? getModelName(rawChannelTurn.model) : undefined,
       }
     : undefined;
-  const wsDisconnected = wsState === 'reconnecting' || wsState === 'closed';
   const turnPhaseKey = channelTurnState
     ? `${channelTurnState.phase}:${channelTurnState.updatedAt}`
     : '';
@@ -407,19 +410,22 @@ export const ChatView: React.FC<ChatViewProps> = ({ channelId, snapshot }) => {
         chatLiveTools.length > 0 ||
         chatLiveStream.text.trim().length > 0),
   );
+  const waitingForTurn = isTurnWaiting(channelTurnState, chatLiveStream);
+  const waitingForSend = ui.typingChannelId === activeId && !channelTurnState;
   const chatLiveStreamLen =
     (chatLiveStream?.text?.length ?? 0) +
     (chatLiveStream?.thinking?.length ?? 0) +
     chatLiveTools.length * 16 +
     chatLiveTools.reduce((acc, t) => acc + (t.out?.length ?? 0) + (t.running ? 1 : 0), 0);
 
-  // Mark channel as read when opened
+  // Everything that arrives while the conversation is on screen is read
+  const windowVisible = useWindowVisible();
+  const unreadCount = channel?.unread ?? 0;
   useEffect(() => {
-    if (channel && channel.unread > 0 && markedReadRef.current !== channel.id) {
-      markedReadRef.current = channel.id;
-      void dispatchAction('channel.update', { id: channel.id, unread: 0 });
+    if (unreadCount > 0 && windowVisible) {
+      void dispatchAction('channel.update', { id: activeId, unread: 0 });
     }
-  }, [channel, dispatchAction]);
+  }, [activeId, unreadCount, windowVisible, dispatchAction]);
 
   const scrollTriggerKey = `${messages.length}:${ui.typingChannelId ?? ''}:${turnPhaseKey}:${chatLiveStreamLen}`;
   const { showScrollToBottom, scrollToBottom, pinToBottom } = useSmartAutoScroll(
@@ -619,7 +625,7 @@ export const ChatView: React.FC<ChatViewProps> = ({ channelId, snapshot }) => {
             </div>
           )}
 
-          {hasChatLiveStream && chatLiveStream && (
+          {(hasChatLiveStream || waitingForTurn || waitingForSend) && (
             <div className="msg-bot">
               <div className="msg-meta">
                 <Avatar
@@ -630,65 +636,31 @@ export const ChatView: React.FC<ChatViewProps> = ({ channelId, snapshot }) => {
                 />
                 <b>{botDisplayName}</b>
               </div>
-              {chatLiveStream.thinking && (
+              {chatLiveStream?.thinking && (
                 <LiveThinkingBlock
                   text={chatLiveStream.thinking}
                   hasTextStarted={Boolean(chatLiveStream.text.trim())}
                 />
               )}
               {chatLiveTools.length > 0 && <LiveToolsList tools={chatLiveTools} />}
-              {chatLiveStream.text && (
+              {chatLiveStream?.text && (
                 <div className="msg-text">
                   <MarkdownText text={chatLiveStream.text} streaming />
                 </div>
               )}
-            </div>
-          )}
-
-          {channelTurnState && (
-            <div className="col" style={{ gap: 6 }}>
-              <TurnStatusPill
-                turn={channelTurnState}
-                wsDisconnected={wsDisconnected}
-                hasActiveToolStep={Boolean(chatLiveTools.some((t) => t.running))}
-                hasStreamingText={Boolean(chatLiveStream?.text?.trim())}
-                onRetry={(retryText) => void handleSend(retryText)}
-                onDismiss={() => clearTurnState(turnKey)}
-              />
-              {linkedSessionId && isTurnActive(channelTurnState.phase) && (
-                <div className="row" style={{ paddingLeft: 4 }}>
-                  <button
-                    type="button"
-                    className="text-btn"
-                    style={{ fontSize: 13 }}
-                    onClick={() => navigate(`#/sessions/${linkedSessionId}`)}
-                  >
-                    <Icon name="sessions" size="xs" />
-                    查看实时会话 {linkedSessionId}
-                    <Icon name="arrowRight" size="xs" />
-                  </button>
-                </div>
+              {waitingForTurn && channelTurnState && (
+                <TurnStatusPill turn={channelTurnState} live={chatLiveStream} />
               )}
+              {waitingForSend && <WaitingDots />}
             </div>
           )}
 
-          {ui.typingChannelId === activeId && !channelTurnState && (
-            <div className="msg-bot">
-              <div className="msg-meta">
-                <Avatar
-                  kind={channel.kind === 'bot' ? 'bot' : 'ch'}
-                  name={botDisplayName}
-                  color={bot.color}
-                  small
-                />
-                <b>{botDisplayName}</b>
-              </div>
-              <div className="typing">
-                <i />
-                <i />
-                <i />
-              </div>
-            </div>
+          {channelTurnState && !isTurnActive(channelTurnState.phase) && (
+            <TurnStatusPill
+              turn={channelTurnState}
+              onRetry={(retryText) => void handleSend(retryText)}
+              onDismiss={() => clearTurnState(turnKey)}
+            />
           )}
           </div>
         </div>

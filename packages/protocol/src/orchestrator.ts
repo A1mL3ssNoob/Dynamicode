@@ -68,6 +68,11 @@ export const CliTurnRequestSchema = z.object({
 export type CliTurnRequest = z.infer<typeof CliTurnRequestSchema>;
 
 export const CliStreamChunkSchema = z.discriminatedUnion('kind', [
+  /** Live-only progress before the first token; never persisted to transcripts. */
+  z.object({
+    kind: z.literal('status'),
+    phase: z.enum(['connecting', 'waiting_model']),
+  }),
   z.object({
     kind: z.literal('thinking'),
     text: z.string(),

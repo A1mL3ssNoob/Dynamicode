@@ -1929,6 +1929,77 @@ describe('Projection Determinism & Full Domain Coverage', () => {
     }
   });
 
+  it('keeps the chosen main and review models when their provider is missing for one sync', async () => {
+    const dbPath = path.join(makeTempDir('dynamic-preferred-'), 'dynamic.db');
+    const claude = { id: 'anthropic/claude-opus-5.6', vendor: 'anthropic', name: 'Claude Opus', note: '' };
+    const gemini = { id: 'antigravity/gemini-4-neon', vendor: 'antigravity', name: 'Gemini', note: '' };
+    const sync = (host: KernelHost, antigravity: boolean) =>
+      host.commitEvent({
+        type: 'catalog.synced',
+        actor: SYSTEM_ACTOR,
+        entityType: 'catalog',
+        entityId: 'catalog',
+        payload: {
+          vendors: [
+            { id: 'anthropic', name: 'Anthropic' },
+            { id: 'antigravity', name: 'Antigravity' },
+          ],
+          models: antigravity ? [claude, gemini] : [claude],
+          modelPrices: {},
+          cliAccounts: [
+            { provider: 'claude', cliName: 'claude', installed: true, authenticated: true, checkedAt: '2026-12-22T00:00:00.000Z' },
+            { provider: 'antigravity', cliName: 'agy', installed: true, authenticated: antigravity, checkedAt: '2026-12-22T00:00:00.000Z' },
+          ],
+        },
+      });
+    const expectModels = (host: KernelHost, id: string) => {
+      const { settings } = host.getSnapshot();
+      expect(settings.mainModel).toBe(id);
+      expect(settings.review.model).toBe(id);
+    };
+
+    let host = new KernelHost({ config: { dbPath } });
+    try {
+      await sync(host, true);
+      await host.commitEvent({
+        type: 'setting.updated',
+        actor: USER_ACTOR,
+        entityType: 'setting',
+        entityId: 'settings',
+        payload: { mainModel: gemini.id, review: { model: gemini.id } },
+      });
+      expectModels(host, gemini.id);
+
+      await sync(host, false);
+      expectModels(host, claude.id);
+      await sync(host, true);
+      expectModels(host, gemini.id);
+      expect(host.rebuildFromEventLog()).toEqual(host.getSnapshot());
+
+      await sync(host, false);
+    } finally {
+      host.close();
+    }
+
+    // A snapshot from v0.1.10 or older has the fallback saved and no record of the choice.
+    const db = new DatabaseSync(dbPath);
+    const row = db.prepare('SELECT rowid AS id, * FROM snapshots ORDER BY seq DESC LIMIT 1').get() as Record<string, unknown>;
+    const column = Object.keys(row).find((k) => String(row[k]).startsWith('{'))!;
+    const state = JSON.parse(String(row[column]));
+    delete state.settings.preferredModels;
+    db.prepare(`UPDATE snapshots SET ${column} = ? WHERE rowid = ?`).run(JSON.stringify(state), row.id as number);
+    db.close();
+
+    host = new KernelHost({ config: { dbPath } });
+    try {
+      expectModels(host, claude.id);
+      await sync(host, true);
+      expectModels(host, gemini.id);
+    } finally {
+      host.close();
+    }
+  });
+
   it('truthfully syncs cliAccounts & settings.accounts from live online devices (authenticated-only when cliAccounts present)', async () => {
     const host = new KernelHost({ config: { dbPath: ':memory:' } });
     try {

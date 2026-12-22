@@ -707,6 +707,19 @@ export class CommandHandler {
     }
 
     switch (chunk.kind) {
+      case 'status':
+        this.emitTurnStatus(
+          {
+            sessionId: meta.sessionId,
+            channelId: meta.channelId,
+            phase: chunk.phase,
+            model: meta.model,
+            effort: meta.effort,
+            startedAt: meta.startedAt,
+          },
+          meta,
+        );
+        return;
       case 'thinking': {
         const redacted = (chunk as { redacted?: boolean }).redacted === true;
         if (redacted) {
@@ -3925,6 +3938,7 @@ export class CommandHandler {
             const dataRec = asRecord(res.data);
             const rawChunks = extractChunksFromWorkerData(res.data);
             const chunks = rawChunks.filter((ch) => {
+              if (ch.kind === 'status') return false;
               if (ch.kind !== 'thinking') return true;
               return (
                 ch.text.trim().length > 0 || (ch as { redacted?: boolean }).redacted === true
@@ -4004,7 +4018,7 @@ export class CommandHandler {
                   actor,
                   entityType: 'session',
                   entityId: sid,
-                  payload: { status: 'fail', state: errMsg, time: now },
+                  payload: { status: 'fail', state: errMsg, time: now, unread: true },
                 },
                 { dispatch: false },
               );
@@ -4065,7 +4079,7 @@ export class CommandHandler {
                 actor,
                 entityType: 'session',
                 entityId: sid,
-                payload: { status: 'done', state: finalStateText, time: now },
+                payload: { status: 'done', state: finalStateText, time: now, unread: true },
               },
               { dispatch: false },
             );
@@ -5207,6 +5221,7 @@ export class CommandHandler {
     const rawChunks = extractChunksFromWorkerData(result.data);
     // Suppress empty/whitespace-only thinking chunks unless explicitly marked `redacted: true`
     const chunks = rawChunks.filter((ch) => {
+      if (ch.kind === 'status') return false;
       if (ch.kind !== 'thinking') return true;
       return ch.text.trim().length > 0 || (ch as { redacted?: boolean }).redacted === true;
     });
@@ -5219,6 +5234,8 @@ export class CommandHandler {
     let totalTokens = 0;
     let totalCache = 0;
     let totalInput = 0;
+    // Outcomes the main Bot tells the user in a channel already count as unread there
+    let reportedInChat = sessionId === 'main' || sessionId === `main-${channelId}`;
 
     if (chunks.length > 0) {
       const projected = projectWorkerStream(chunks, {
@@ -5259,6 +5276,7 @@ export class CommandHandler {
 
         if (includeChatSummary && !wasAborted) {
           for (const msg of projected.chatMessages) {
+            reportedInChat = true;
             await this.kernel.commitEvent(
               {
                 type: 'chat.message.created',
@@ -5396,6 +5414,7 @@ export class CommandHandler {
             status: wasAborted ? 'done' : result.ok ? 'done' : 'fail',
             state: wasAborted ? '已停止' : result.ok ? '已完成' : (result.error ?? '执行失败'),
             time: now,
+            ...(wasAborted || reportedInChat ? {} : { unread: true }),
             ...(returnedProviderSid ? { providerSessionId: returnedProviderSid } : {}),
           },
         },

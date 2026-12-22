@@ -66,6 +66,10 @@ export const NEW_SESSION_QUICK_PROMPTS: Array<{
 export interface SessionUiState {
   /** Session ID that was just marked read upon opening — kept in "未读" group until navigating away */
   justReadId: string | null;
+  /** Session currently on screen: its news is read as it arrives */
+  openId: string | null;
+  /** Open session the user marked unread by hand; stays unread until they leave it */
+  markedUnreadId: string | null;
   /** Session ID currently being renamed inline in the sidebar */
   renamingSessionId: string | null;
   /** Whether archived sessions section is expanded (collapsed by default) */
@@ -86,6 +90,8 @@ const listeners = new Set<() => void>();
 
 let sessionUiState: SessionUiState = {
   justReadId: null,
+  openId: null,
+  markedUnreadId: null,
   renamingSessionId: null,
   showArchivedSessions: false,
   typingSessionId: null,
@@ -132,16 +138,19 @@ export interface SessionGroups {
   archived: Session[];
 }
 
-export function groupSessions(
-  snapshot: WorkspaceSnapshot,
-  justReadId: string | null,
-): SessionGroups {
+type ReadingState = Pick<SessionUiState, 'justReadId' | 'openId' | 'markedUnreadId'>;
+
+export function isSessionUnread(s: Session, ui: ReadingState): boolean {
+  return Boolean(s.unread) && (s.id !== ui.openId || s.id === ui.markedUnreadId);
+}
+
+export function groupSessions(snapshot: WorkspaceSnapshot, ui: ReadingState): SessionGroups {
   const all = snapshot.sessions;
   const order = (a: Session, b: Session) =>
     sessionImportanceRank(a, snapshot) - sessionImportanceRank(b, snapshot) ||
     all.indexOf(a) - all.indexOf(b);
 
-  const isUnreadish = (s: Session) => Boolean(s.unread) || s.id === justReadId;
+  const isUnreadish = (s: Session) => isSessionUnread(s, ui) || s.id === ui.justReadId;
   const live = all.filter((s) => !s.archived);
 
   return {
@@ -154,9 +163,11 @@ export function groupSessions(
 
 export function getDefaultSessionId(
   snapshot: WorkspaceSnapshot,
-  justReadId: string | null,
+  ui: ReadingState,
 ): string | undefined {
-  const g = groupSessions(snapshot, justReadId);
+  // Stay on the open session: another one turning unread must not switch the view
+  if (snapshot.sessions.some((s) => s.id === ui.openId && !s.archived)) return ui.openId!;
+  const g = groupSessions(snapshot, ui);
   return (g.unread[0] ?? g.pinned[0] ?? g.read[0] ?? g.archived[0])?.id;
 }
 

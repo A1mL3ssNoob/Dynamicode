@@ -310,6 +310,14 @@ export function applyModelRemapsToSnapshot(
       }
     }
 
+    if (settings.preferredModels && typeof settings.preferredModels === 'object') {
+      const preferred = settings.preferredModels as Record<string, unknown>;
+      for (const key of ['main', 'review']) {
+        const target = typeof preferred[key] === 'string' ? remap.get(preferred[key]) : undefined;
+        if (target) preferred[key] = target.nextId;
+      }
+    }
+
     if (Array.isArray(settings.hiddenModels)) {
       const deduped = new Set<string>();
       for (const rawId of settings.hiddenModels) {

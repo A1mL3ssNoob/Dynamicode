@@ -33,7 +33,7 @@ import {
 } from './config.js';
 import { KernelEventBus } from './event-bus.js';
 import { EventStore } from './event-store.js';
-import { applyEvent, rebuildProjection } from './projection.js';
+import { applyEvent, pickPreferredModels, rebuildProjection } from './projection.js';
 
 const INITIAL_SEED_MODE_META_KEY = 'initial_seed_mode';
 
@@ -175,6 +175,31 @@ export class KernelHost {
     return 'empty';
   }
 
+  /**
+   * Snapshots written before `preferredModels` existed may already have had the user's model
+   * choice overwritten by a fallback. The event log still has the original choice.
+   */
+  private recoverPreferredModels(
+    untilSeq: number,
+  ): NonNullable<WorkspaceSnapshot['settings']['preferredModels']> {
+    const resets = this.eventStore.listByEntity('workspace', 'workspace');
+    const resetSeq = resets.reduce(
+      (max, ev) => (ev.type === 'workspace.reset' && ev.seq <= untilSeq ? Math.max(max, ev.seq) : max),
+      0,
+    );
+    let preferred: NonNullable<WorkspaceSnapshot['settings']['preferredModels']> = {};
+    for (const ev of this.eventStore.listByEntity('setting', 'settings')) {
+      if (ev.type !== 'setting.updated' || ev.seq <= resetSeq || ev.seq > untilSeq) continue;
+      const payload = ev.payload as Record<string, unknown>;
+      const patch =
+        payload.patch && typeof payload.patch === 'object'
+          ? (payload.patch as Record<string, unknown>)
+          : payload;
+      preferred = { ...preferred, ...pickPreferredModels(patch) };
+    }
+    return preferred;
+  }
+
   private bootstrapState(): WorkspaceSnapshot {
     this.ensureInitialSeedMeta();
     let cached = null;
@@ -189,6 +214,10 @@ export class KernelHost {
     }
 
     if (cached) {
+      if (cached.state.settings.preferredModels === undefined) {
+        const recovered = this.recoverPreferredModels(cached.seq);
+        if (Object.keys(recovered).length > 0) cached.state.settings.preferredModels = recovered;
+      }
       const trailing = this.eventStore.listSince(cached.seq);
       if (trailing.length === 0) {
         return cached.state;

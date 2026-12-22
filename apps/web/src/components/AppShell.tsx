@@ -10,6 +10,7 @@ import { GlobalModals } from './GlobalModals';
 import { useApp } from '../store/AppContext';
 import { getRegisteredMenu } from '../views/registry';
 import type { RailSection } from '../types/view-context';
+import { getOpenChannelId } from '../utils/unread';
 
 interface RailItem {
   id: RailSection;
@@ -63,10 +64,19 @@ export const AppShell: React.FC<AppShellProps> = ({
 
   // Corner red badges matching Prototype/app/core.js `rail()`
   const badges = useMemo(() => {
+    const openChannelId = snapshot ? getOpenChannelId(ctx.route, snapshot) : null;
     const chatUnread = (snapshot?.channels ?? []).reduce(
-      (sum, c) => sum + (c.archived ? 0 : c.unread || 0),
+      (sum, c) => sum + (c.archived || c.id === openChannelId ? 0 : c.unread || 0),
       0,
     );
+    // Sessions waiting for the user already have a card in chat; on the sessions page the list
+    // itself shows what is unread
+    const sessionUnread =
+      ctx.route.a === 'sessions'
+        ? 0
+        : (snapshot?.sessions ?? []).filter(
+            (s) => s.unread && !s.archived && s.status !== 'wait',
+          ).length;
     const triageCount = snapshot?.triage?.length ?? 0;
 
     const reviews = Object.values(snapshot?.reviews ?? {});
@@ -102,11 +112,12 @@ export const AppShell: React.FC<AppShellProps> = ({
 
     return {
       chat: chatUnread,
+      sessions: sessionUnread,
       tasks: triageCount,
       review: reviewNeedCount,
       hasUpdate,
     };
-  }, [snapshot, ctx.desktopConfig?.buildTag]);
+  }, [snapshot, ctx.route, ctx.desktopConfig?.buildTag]);
 
   const handleToastAction = () => {
     const act = toast?.action;
@@ -203,11 +214,13 @@ export const AppShell: React.FC<AppShellProps> = ({
             const count =
               item.id === 'chat'
                 ? badges.chat
-                : item.id === 'tasks'
-                  ? badges.tasks
-                  : item.id === 'review'
-                    ? badges.review
-                    : 0;
+                : item.id === 'sessions'
+                  ? badges.sessions
+                  : item.id === 'tasks'
+                    ? badges.tasks
+                    : item.id === 'review'
+                      ? badges.review
+                      : 0;
             return (
               <button
                 key={item.id}

@@ -47,6 +47,8 @@ async function main(): Promise<void> {
     },
   });
 
+  server.trace.captureProcess();
+
   const clis = await server.getDetectedClis();
   const installedClis = clis.filter((c) => c.installed);
   const cliSummary =

@@ -97,7 +97,7 @@ const DelSessionModal: React.FC<{ modal: ModalState; ctx: AppContextValue }> = (
                       ...snapshot,
                       sessions: snapshot.sessions.filter((x) => x.id !== s.id),
                     },
-                    null,
+                    getSessionUiState(),
                   );
                   navigate(next ? `#/sessions/${next}` : '#/sessions/new');
                 }
@@ -141,7 +141,7 @@ function renderSessCtxMenu(menu: PopoverMenuState, ctx: AppContextValue): React.
         onClick={async () => {
           closeMenu();
           const nextUnread = !s.unread;
-          patchSessionUiState({ justReadId: null });
+          patchSessionUiState({ justReadId: null, markedUnreadId: nextUnread ? s.id : null });
           const res = await dispatchAction('session.update', {
             id: s.id,
             unread: nextUnread,

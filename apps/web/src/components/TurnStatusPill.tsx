@@ -1,6 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import { Icon } from './Icons';
-import type { ClientTurnPhase, ClientTurnState } from '../types/view-context';
+import type {
+  ClientTurnPhase,
+  ClientTurnState,
+  StreamingChunkState,
+} from '../types/view-context';
 
 export type { ClientTurnPhase, ClientTurnState };
 
@@ -107,80 +111,74 @@ export function formatReadableError(raw: string | undefined): string {
   return trimmed.replace(/\\n/g, ' ').replace(/\s+/g, ' ');
 }
 
-function stageLabelFor(turn: ClientTurnState): string {
-  switch (turn.phase) {
-    case 'sending':
-      return '正在发送…';
-    case 'queued':
-      return '已送达，准备启动…';
-    case 'connecting':
-      return '正在启动模型…';
-    case 'waiting_model':
-      return '等待模型响应…';
-    case 'thinking':
-      return '思考中…';
-    case 'tool_calling':
-      return '处理中…';
-    case 'streaming':
-      return '正在输出…';
-    case 'failed':
-      return '执行失败';
-    case 'aborted':
-      return '已停止';
-    default:
-      return '处理中…';
-  }
+/** Shorter waits show only the dots: text that flashes past is noise. */
+const WAIT_TEXT_AFTER_MS = 3_000;
+const WAIT_SLOW_AFTER_MS = 15_000;
+
+/**
+ * True while the turn is running and nothing on screen is moving yet. Once text, thinking or a
+ * running tool step is visible, that content is the progress indicator.
+ */
+export function isTurnWaiting(
+  turn: ClientTurnState | undefined,
+  live?: StreamingChunkState,
+): boolean {
+  if (!turn || !isTurnActive(turn.phase) || turn.phase === 'streaming') return false;
+  if (live?.tools.some((t) => t.running)) return false;
+  return !(live?.thinking.trim() && !live.text.trim());
 }
+
+function waitTextFor(turn: ClientTurnState, elapsedMs: number): string {
+  if (elapsedMs < WAIT_TEXT_AFTER_MS) return '';
+  const elapsed = formatElapsed(Math.floor(elapsedMs / 1000) * 1000).replace('.0s', 's');
+  if (turn.phase === 'connecting') return `正在启动模型 ${elapsed}`;
+  const silentMs = turn.startedAt + elapsedMs - turn.updatedAt;
+  return silentMs > WAIT_SLOW_AFTER_MS ? `响应比平时慢 ${elapsed}` : elapsed;
+}
+
+/** The three dots that stand in for a reply that has not started. */
+export const WaitingDots: React.FC<{ text?: string }> = ({ text }) => (
+  <div className="turn-wait" role="status">
+    <span className="typing" aria-label="正在等待回复">
+      <i />
+      <i />
+      <i />
+    </span>
+    {text && (
+      <span className="num" aria-hidden="true">
+        {text}
+      </span>
+    )}
+  </div>
+);
 
 export interface TurnStatusPillProps {
   turn: ClientTurnState;
-  wsDisconnected?: boolean;
-  /** True when a native tool step is already rendered in the transcript */
-  hasActiveToolStep?: boolean;
-  /** True when live assistant text is already streaming in the transcript */
-  hasStreamingText?: boolean;
-  /** @deprecated Stop button now lives in-place inside ChatComposer */
-  onStop?: () => void;
+  /** Live output already on screen for this turn */
+  live?: StreamingChunkState;
   onRetry?: (prompt: string) => void;
   onDismiss?: () => void;
-  className?: string;
 }
 
-/**
- * Quiet, borderless inline status line sitting naturally in the transcript flow
- * (`dot + muted stage label + tabular elapsed timer`), matching Claude Code / T3 Code.
- */
+/** Progress of one turn: dots while waiting, one line with retry when it failed or stopped. */
 export const TurnStatusPill: React.FC<TurnStatusPillProps> = ({
   turn,
-  wsDisconnected = false,
-  hasActiveToolStep = false,
-  hasStreamingText = false,
+  live,
   onRetry,
   onDismiss,
-  className = '',
 }) => {
-  const active = isTurnActive(turn.phase);
-  const elapsedMs = useElapsedMs(active, turn.startedAt);
-
-  if (turn.phase === 'completed') return null;
-  if (!wsDisconnected && turn.phase === 'tool_calling' && hasActiveToolStep) return null;
-  if (!wsDisconnected && turn.phase === 'streaming' && hasStreamingText) return null;
-
-  const idleSinceUpdateMs = active
-    ? Math.max(0, turn.startedAt + elapsedMs - turn.updatedAt)
-    : 0;
-  const isSlow = active && idleSinceUpdateMs > 15_000;
+  const waiting = isTurnWaiting(turn, live);
+  const elapsedMs = useElapsedMs(waiting, turn.startedAt);
   const isError = turn.phase === 'failed';
   const isAborted = turn.phase === 'aborted';
-  const label = stageLabelFor(turn);
 
   if (isError || isAborted) {
-    const readableErr = formatReadableError(turn.error || turn.detail);
+    const readableErr = isError ? formatReadableError(turn.error || turn.detail) : '';
     return (
-      <div className={`turn-pill turn-pill-err ${className}`.trim()} role="status">
+      <div className="turn-pill" role="status">
         <div className="turn-pill-row">
           <span className={`turn-pill-dot ${isError ? 'err' : 'muted'}`} />
-          <span className={`turn-pill-stage ${isError ? 'err' : ''}`}>{label}</span>
+          <span className={`turn-pill-stage ${isError ? 'err' : ''}`}>{isError ? '执行失败' : '已停止'}</span>
           {readableErr && (
             <span className="turn-pill-inline-err">{readableErr}</span>
           )}
@@ -211,30 +209,5 @@ export const TurnStatusPill: React.FC<TurnStatusPillProps> = ({
     );
   }
 
-  return (
-    <div
-      className={`turn-pill ${isSlow ? 'turn-pill-slow' : ''} ${wsDisconnected ? 'turn-pill-warn' : ''} ${className}`.trim()}
-      role="status"
-      aria-live="polite"
-    >
-      <div className="turn-pill-row">
-        <span
-          className={`turn-pill-dot ${
-            wsDisconnected ? 'err' : isSlow ? 'slow' : 'active'
-          }`}
-        />
-        <span className="turn-pill-stage ellipsis">
-          {wsDisconnected ? '与本地引擎连接中断，正在重连…' : label}
-        </span>
-        {active && (
-          <span className="inline-elapsed num">{formatElapsed(elapsedMs)}</span>
-        )}
-        {isSlow && !wsDisconnected && (
-          <span className="turn-pill-slow-note">
-            响应较慢（已等待 {Math.floor(idleSinceUpdateMs / 1000)}s），仍在运行中
-          </span>
-        )}
-      </div>
-    </div>
-  );
+  return waiting ? <WaitingDots text={waitTextFor(turn, elapsedMs)} /> : null;
 };

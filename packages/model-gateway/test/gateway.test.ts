@@ -1458,7 +1458,9 @@ rl.on('line', (line) => {
         expect(res.usage?.input).toBe(350);
         expect(res.usage?.cache).toBe(100);
         expect(res.usage?.output).toBe(32);
-        expect(chunks.map((c) => c.kind)).toEqual([
+        expect(chunks.map((c) => (c.kind === 'status' ? c.phase : c.kind))).toEqual([
+          'connecting',
+          'waiting_model',
           'thinking',
           'tool_start',
           'tool_end',

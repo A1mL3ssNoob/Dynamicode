@@ -695,7 +695,11 @@ export async function discoverNodeCapabilities(
     detectAllClis({ timeoutMs: options.cliTimeoutMs ?? 2000, env }).catch(() => emptyCliMap()),
     options.skipCliAccounts
       ? Promise.resolve<CliAccountStatus[]>([])
-      : detectCliAccounts({ timeoutMs: options.cliTimeoutMs ?? 3000, env }).catch(
+      : // Each provider has its own default timeout: a cold start must not be reported as logged out.
+        detectCliAccounts({
+          ...(options.cliTimeoutMs !== undefined ? { timeoutMs: options.cliTimeoutMs } : {}),
+          ...(options.env ? { env: options.env } : {}),
+        }).catch(
           (): CliAccountStatus[] => [],
         ),
     options.skipTailscale

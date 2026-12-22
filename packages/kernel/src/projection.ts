@@ -504,6 +504,21 @@ function resolveModelAgentProvider(model: ModelDefinition): string | null {
   return null;
 }
 
+/** Models explicitly chosen in a `setting.updated` patch. */
+export function pickPreferredModels(
+  patch: Record<string, unknown>,
+): NonNullable<WorkspaceSnapshot['settings']['preferredModels']> {
+  const main = asString(patch.mainModel);
+  const review =
+    patch.review && typeof patch.review === 'object'
+      ? asString((patch.review as Record<string, unknown>).model)
+      : undefined;
+  return {
+    ...(main ? { main } : {}),
+    ...(review ? { review } : {}),
+  };
+}
+
 function reconcileSelectedModels(state: WorkspaceSnapshot): void {
   const hiddenAgents = new Set(state.settings.hiddenAgents ?? []);
   const hiddenModels = new Set(state.settings.hiddenModels ?? []);
@@ -525,6 +540,27 @@ function reconcileSelectedModels(state: WorkspaceSnapshot): void {
 
   const validModelIds = new Set(eligibleModels.map((m) => m.id));
   const fallbackModel = eligibleModels[0]?.id ?? '';
+
+  // An explicit user choice always wins as soon as it is available. When its provider is only
+  // temporarily missing (slow CLI start, logged out), the fallback below is used meanwhile
+  // but the choice itself is kept.
+  const preferred = state.settings.preferredModels;
+  const resolvePreferred = (
+    id: string | undefined,
+  ): { id: string; inferredEffort?: ReasoningEffort } | undefined => {
+    if (!id) return undefined;
+    if (validModelIds.has(id)) return { id };
+    if (state.models.some((m) => m.id === id)) return undefined;
+    const matched = matchModelByStrippedBaseName(id, eligibleModels);
+    return matched && { id: matched.model.id, inferredEffort: matched.inferredEffort };
+  };
+  const preferredMain = resolvePreferred(preferred?.main);
+  if (preferredMain && preferredMain.id !== state.settings.mainModel) {
+    state.settings.mainModel = preferredMain.id;
+    if (preferredMain.inferredEffort) state.settings.mainEffort = preferredMain.inferredEffort;
+  }
+  const preferredReview = resolvePreferred(preferred?.review);
+  if (preferredReview) state.settings.review.model = preferredReview.id;
 
   if (!state.settings.mainModel || !validModelIds.has(state.settings.mainModel)) {
     const matched = state.settings.mainModel
@@ -2311,6 +2347,10 @@ function applyEventInPlace(
         state.settings as unknown as Record<string, unknown>,
         sanitizedPatch,
       );
+      const picked = pickPreferredModels(sanitizedPatch);
+      if (Object.keys(picked).length > 0) {
+        state.settings.preferredModels = { ...state.settings.preferredModels, ...picked };
+      }
       if (
         'hiddenAgents' in sanitizedPatch ||
         'hiddenModels' in sanitizedPatch ||

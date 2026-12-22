@@ -3,6 +3,7 @@ import type { Channel, WorkspaceSnapshot } from '@dynamic/protocol';
 import { Icon } from '../../components/Icons';
 import { Avatar } from '../../components/Primitives';
 import { useApp } from '../../store/AppContext';
+import { getOpenChannelId } from '../../utils/unread';
 import {
   getBotConfig,
   getChannelProject,
@@ -20,8 +21,9 @@ const ChannelRow: React.FC<{
   active: boolean;
   snapshot: WorkspaceSnapshot;
 }> = ({ channel, active, snapshot }) => {
-  const { navigate, openMenu, dispatchAction, showToast } = useApp();
+  const { route, navigate, openMenu, dispatchAction, showToast } = useApp();
   const ui = useChatUiState();
+  const unread = getOpenChannelId(route, snapshot) === channel.id ? 0 : channel.unread;
   const isRenaming = ui.renamingChannelId === channel.id;
   const [renameVal, setRenameVal] = useState(channel.name);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -98,7 +100,7 @@ const ChannelRow: React.FC<{
             <span
               className="grow ellipsis"
               style={{
-                fontWeight: channel.unread ? 600 : 500,
+                fontWeight: unread ? 600 : 500,
                 color: 'var(--text-0)',
               }}
             >
@@ -114,7 +116,7 @@ const ChannelRow: React.FC<{
         </div>
         <div className="row">
           <span className="grow ellipsis muted">{channel.preview}</span>
-          {channel.unread > 0 && <span className="badge-n">{channel.unread}</span>}
+          {unread > 0 && <span className="badge-n">{unread}</span>}
         </div>
       </div>
       {!isRenaming && (
