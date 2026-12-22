@@ -26,7 +26,9 @@ import {
   getThreadById,
   getThreadQuote,
   getThreadSessions,
+  getThreadStep,
   getTimelineFor,
+  getPullRequestUrl,
   getWaitLabel,
   isAskPending,
   patchChatUiState,
@@ -76,6 +78,7 @@ export const ThreadDetailMain: React.FC<ThreadDetailProps> = ({ threadId, snapsh
     getModelName,
     mobileListOpen,
     setMobileListOpen,
+    streamingChunks,
   } = ctx;
   const ui = useChatUiState();
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -83,6 +86,7 @@ export const ThreadDetailMain: React.FC<ThreadDetailProps> = ({ threadId, snapsh
   const thread: Thread | undefined = getThreadById(threadId, snapshot);
 
   const timeline = getTimelineFor(thread, snapshot, getModelName);
+  const step = thread && getThreadStep(thread, snapshot, streamingChunks);
 
   // Jump & flash target ask anchor if navigated via "在线程中查看"
   useEffect(() => {
@@ -136,6 +140,7 @@ export const ThreadDetailMain: React.FC<ThreadDetailProps> = ({ threadId, snapsh
     );
   }
 
+  const prUrl = getPullRequestUrl(thread, snapshot);
   const brief = snapshot.dispatchBriefs[thread.id];
   const briefOpenKey = `tb-${thread.id}`;
   const briefOpen = !!openKeys[briefOpenKey];
@@ -161,9 +166,10 @@ export const ThreadDetailMain: React.FC<ThreadDetailProps> = ({ threadId, snapsh
       }
       return;
     }
-    if (scrollRef.current) {
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-    }
+    window.requestAnimationFrame(() => {
+      const el = scrollRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
+    });
     if (!res.toast) {
       showToast(
         activeSess
@@ -192,15 +198,11 @@ export const ThreadDetailMain: React.FC<ThreadDetailProps> = ({ threadId, snapsh
         }
         right={
           <>
-            {thread.pr && (
-              <button
-                type="button"
-                className="btn"
-                onClick={() => showToast(`已在浏览器打开 PR #${thread.pr}`)}
-              >
+            {prUrl && (
+              <a className="btn" href={prUrl} target="_blank" rel="noopener noreferrer">
                 <Icon name="pr" size="sm" />
                 PR #{thread.pr}
-              </button>
+              </a>
             )}
             {pendingMergeAsk && mergeGate && (
               <button
@@ -429,6 +431,18 @@ export const ThreadDetailMain: React.FC<ThreadDetailProps> = ({ threadId, snapsh
               </div>
             );
           })}
+
+          {step && (
+            <div className="tl-item">
+              <div className="tl-time num" />
+              <div className="tl-ic">
+                <span className="spinner" />
+              </div>
+              <div className="tl-body">
+                <div className="tl-title ellipsis">{step}</div>
+              </div>
+            </div>
+          )}
         </div>
       </div>
 
@@ -470,6 +484,7 @@ export const ThreadDetailRight: React.FC<ThreadDetailProps> = ({ threadId, snaps
 
   const sessions = getThreadSessions(thread.id, snapshot);
   const handoff = snapshot.handoffs[thread.id];
+  const prUrl = getPullRequestUrl(thread, snapshot);
 
   return (
     <>
@@ -519,48 +534,18 @@ export const ThreadDetailRight: React.FC<ThreadDetailProps> = ({ threadId, snaps
         <ReviewSideCard thread={thread} snapshot={snapshot} />
 
         {/* Artifacts */}
-        {(thread.id === 'T-139' || thread.pr) && (
+        {prUrl && (
           <div className="card" style={{ padding: '8px 8px' }}>
             <div className="card-title" style={{ padding: '6px 10px 4px' }}>
               产物
             </div>
-            {thread.id === 'T-139' && (
-              <button
-                type="button"
-                className="item"
-                onClick={() => navigate('#/proto/p/login')}
-              >
-                <span className="ic">
-                  <Icon name="proto" size="sm" />
-                </span>
-                <span className="grow ellipsis">登录页 v4 原型</span>
-              </button>
-            )}
-            {thread.pr && (
-              <button
-                type="button"
-                className="item"
-                onClick={() => showToast(`已在浏览器打开 PR #${thread.pr}`)}
-              >
-                <span className="ic">
-                  <Icon name="pr" size="sm" />
-                </span>
-                <span className="grow ellipsis">PR #{thread.pr}</span>
-                <Icon name="external" size="xs" />
-              </button>
-            )}
-            {thread.id === 'T-139' && (
-              <button
-                type="button"
-                className="item"
-                onClick={() => openModal('report')}
-              >
-                <span className="ic">
-                  <Icon name="okCircle" size="sm" />
-                </span>
-                <span className="grow ellipsis">测试报告 · 38 / 38</span>
-              </button>
-            )}
+            <a className="item" href={prUrl} target="_blank" rel="noopener noreferrer">
+              <span className="ic">
+                <Icon name="pr" size="sm" />
+              </span>
+              <span className="grow ellipsis">PR #{thread.pr}</span>
+              <Icon name="external" size="xs" />
+            </a>
           </div>
         )}
 

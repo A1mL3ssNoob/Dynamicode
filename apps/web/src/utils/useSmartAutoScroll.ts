@@ -4,128 +4,104 @@ export interface SmartAutoScrollResult {
   showScrollToBottom: boolean;
   scrollToBottom: (behavior?: ScrollBehavior) => void;
   pinToBottom: () => void;
+  /** Call before jumping to a place in the conversation: the user wants to read there */
+  release: () => void;
 }
 
-const RELEASE_THRESHOLD_PX = 40;
-const REARM_THRESHOLD_PX = 24;
-const SHOW_BUTTON_DEBOUNCE_MS = 150;
+const BOTTOM_PX = 24;
+const SHOW_BUTTON_PX = 40;
+/** A wheel or touch keeps the view moving for a moment after the last input */
+const USER_SCROLL_MS = 400;
+const JUMP_MS = 1200;
 
 /**
- * Smart timeline auto-scroll hook modeled on T3 Code's `useTimelineFollow`.
- *
- * - Starts pinned to bottom on mount and whenever `resetKey` (sessionId/channelId) changes.
- * - Releases follow immediately if the user scrolls up (> 40px from bottom) and shows
- *   `showScrollToBottom` after a 150ms debounce to avoid flicker during streaming layout shifts.
- * - Re-arms follow when the user scrolls back within <= 24px of bottom, or calls `pinToBottom()`.
+ * Keeps a conversation at its latest line. Only the user can stop that, by scrolling away from the
+ * bottom; content that grows, however fast, never does. Being at the bottom again resumes it.
  */
 export function useSmartAutoScroll(
   scrollRef: RefObject<HTMLElement | null>,
-  triggerKey: string | number,
   resetKey: string | number,
 ): SmartAutoScrollResult {
-  const isFollowingRef = useRef<boolean>(true);
-  const debounceTimerRef = useRef<number | null>(null);
-  const [showScrollToBottom, setShowScrollToBottom] = useState<boolean>(false);
+  const followingRef = useRef(true);
+  const userUntilRef = useRef(0);
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
 
-  const clearDebounce = useCallback(() => {
-    if (debounceTimerRef.current !== null) {
-      window.clearTimeout(debounceTimerRef.current);
-      debounceTimerRef.current = null;
-    }
-  }, []);
+  const pinToBottom = useCallback(() => {
+    followingRef.current = true;
+    setShowScrollToBottom(false);
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [scrollRef]);
 
   const scrollToBottom = useCallback(
     (behavior: ScrollBehavior = 'smooth') => {
-      const el = scrollRef.current;
-      clearDebounce();
-      isFollowingRef.current = true;
+      followingRef.current = true;
       setShowScrollToBottom(false);
-      if (!el) return;
-      el.scrollTo({ top: el.scrollHeight, behavior });
+      const el = scrollRef.current;
+      el?.scrollTo({ top: el.scrollHeight, behavior });
     },
-    [clearDebounce, scrollRef],
+    [scrollRef],
   );
 
-  const pinToBottom = useCallback(() => {
-    const el = scrollRef.current;
-    clearDebounce();
-    isFollowingRef.current = true;
-    setShowScrollToBottom(false);
-    if (!el) return;
-    el.scrollTop = el.scrollHeight;
-  }, [clearDebounce, scrollRef]);
+  const release = useCallback(() => {
+    followingRef.current = false;
+    userUntilRef.current = Date.now() + JUMP_MS;
+  }, []);
 
-  // Reset follow state whenever active session / channel changes
-  useEffect(() => {
-    clearDebounce();
-    isFollowingRef.current = true;
-    setShowScrollToBottom(false);
-    const raf = window.requestAnimationFrame(() => {
-      const el = scrollRef.current;
-      if (el) el.scrollTop = el.scrollHeight;
-    });
-    return () => window.cancelAnimationFrame(raf);
-  }, [clearDebounce, resetKey, scrollRef]);
-
-  // Follow content updates only while pinned
-  useEffect(() => {
-    if (!isFollowingRef.current) return;
-    const el = scrollRef.current;
-    if (!el) return;
-    const raf = window.requestAnimationFrame(() => {
-      if (isFollowingRef.current && scrollRef.current) {
-        scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-      }
-    });
-    return () => window.cancelAnimationFrame(raf);
-  }, [triggerKey, scrollRef]);
-
-  // Track user scroll/wheel/touch interactions
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
+    pinToBottom();
 
-    const evaluatePosition = () => {
-      const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-      if (distanceFromBottom <= REARM_THRESHOLD_PX) {
-        isFollowingRef.current = true;
-        clearDebounce();
-        setShowScrollToBottom(false);
-      } else if (distanceFromBottom > RELEASE_THRESHOLD_PX) {
-        isFollowingRef.current = false;
-        if (debounceTimerRef.current === null) {
-          debounceTimerRef.current = window.setTimeout(() => {
-            debounceTimerRef.current = null;
-            const current = scrollRef.current;
-            if (!current) return;
-            const dist = current.scrollHeight - current.scrollTop - current.clientHeight;
-            if (!isFollowingRef.current && dist > RELEASE_THRESHOLD_PX) {
-              setShowScrollToBottom(true);
-            }
-          }, SHOW_BUTTON_DEBOUNCE_MS);
-        }
-      }
+    const distance = (): number => el.scrollHeight - el.scrollTop - el.clientHeight;
+    const byUser = (): void => {
+      userUntilRef.current = Date.now() + USER_SCROLL_MS;
+    };
+    const onPointerDown = (e: PointerEvent): void => {
+      // On the scrollbar, which lies outside the content box
+      if (e.target === el && e.offsetX >= el.clientWidth) userUntilRef.current = Infinity;
+    };
+    const onPointerUp = (): void => {
+      if (userUntilRef.current === Infinity) byUser();
+    };
+    const onScroll = (): void => {
+      const away = distance();
+      if (away <= BOTTOM_PX) followingRef.current = true;
+      else if (Date.now() < userUntilRef.current) followingRef.current = false;
+      setShowScrollToBottom(!followingRef.current && away > SHOW_BUTTON_PX);
     };
 
-    const onWheel = (e: WheelEvent) => {
-      if (e.deltaY < 0) {
-        const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-        if (dist > RELEASE_THRESHOLD_PX) {
-          isFollowingRef.current = false;
-        }
-      }
+    const onResize = (): void => {
+      if (followingRef.current) el.scrollTop = el.scrollHeight;
+      else setShowScrollToBottom(distance() > SHOW_BUTTON_PX);
     };
+    const sizes = new ResizeObserver(onResize);
+    const observe = (): void => {
+      sizes.disconnect();
+      sizes.observe(el);
+      for (const child of Array.from(el.children)) sizes.observe(child);
+    };
+    observe();
+    const children = new MutationObserver(observe);
+    children.observe(el, { childList: true });
 
-    el.addEventListener('scroll', evaluatePosition, { passive: true });
-    el.addEventListener('wheel', onWheel, { passive: true });
-    el.addEventListener('touchmove', evaluatePosition, { passive: true });
+    el.addEventListener('scroll', onScroll, { passive: true });
+    el.addEventListener('wheel', byUser, { passive: true });
+    el.addEventListener('touchmove', byUser, { passive: true });
+    el.addEventListener('keydown', byUser);
+    el.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('pointerup', onPointerUp);
     return () => {
-      el.removeEventListener('scroll', evaluatePosition);
-      el.removeEventListener('wheel', onWheel);
-      el.removeEventListener('touchmove', evaluatePosition);
-      clearDebounce();
+      sizes.disconnect();
+      children.disconnect();
+      el.removeEventListener('scroll', onScroll);
+      el.removeEventListener('wheel', byUser);
+      el.removeEventListener('touchmove', byUser);
+      el.removeEventListener('keydown', byUser);
+      el.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('pointerup', onPointerUp);
     };
-  }, [clearDebounce, resetKey, scrollRef]);
+  }, [pinToBottom, resetKey, scrollRef]);
 
-  return { showScrollToBottom, scrollToBottom, pinToBottom };
+  return { showScrollToBottom, scrollToBottom, pinToBottom, release };
 }

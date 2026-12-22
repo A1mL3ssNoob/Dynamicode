@@ -10,6 +10,7 @@ import { Icon } from '../../components/Icons';
 import { MarkdownText } from '../../components/MarkdownText';
 import { isTurnActive, TurnStatusPill, WaitingDots } from '../../components/TurnStatusPill';
 import { useApp } from '../../store/AppContext';
+import { visibleText } from '../../store/liveStreams';
 import type { ClientTurnState } from '../../types/view-context';
 import { AskCardView } from '../chat/AskCardView';
 import { getAskById, useChatUiState } from '../chat/chatHelpers';
@@ -353,7 +354,7 @@ export interface TranscriptViewProps {
  */
 export const TranscriptView: React.FC<TranscriptViewProps> = ({
   session,
-  items,
+  items: allItems,
   mode,
   paused,
   typing,
@@ -365,23 +366,26 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
   const { openKeys, toggleOpenKey, streamingChunks } = useApp();
   const chatUi = useChatUiState();
   const sessUi = useSessionUiState();
+  const stream = streamingChunks?.[session.id];
+  const liveStream = stream?.settled ? undefined : stream;
+  const held = liveStream?.held;
+  const items = held?.length ? allItems.filter((i) => !held.includes(i.id)) : allItems;
   const blocks = groupTranscriptIntoBlocks(items, session);
-
-  const liveStream = streamingChunks?.[session.id];
+  const liveText = visibleText(liveStream?.text ?? '');
   const liveTools = liveStream?.tools ?? [];
   const hasLiveStream = Boolean(
     liveStream &&
       ((liveStream.thinking && liveStream.thinking.trim().length > 0) ||
         liveTools.length > 0 ||
-        (liveStream.text && liveStream.text.trim().length > 0)),
+        liveText.length > 0),
   );
 
-  // Show immediate 0ms optimistic user bubble if the newly sent prompt hasn't landed at tail yet
-  const lastItem = items[items.length - 1];
+  // Shown the moment it is sent, until the real one is there
+  const lastUser = items.reduce<string>((last, i) => (i.k === 'user' ? i.text.trim() : last), '');
   const showOptimisticUser = Boolean(
     turnState?.optimisticPrompt &&
       isTurnActive(turnState.phase) &&
-      !(lastItem && lastItem.k === 'user' && lastItem.text.trim() === turnState.optimisticPrompt.trim()),
+      lastUser !== turnState.optimisticPrompt.trim(),
   );
 
   return (
@@ -552,13 +556,13 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
           {liveStream.thinking && (
             <LiveThinkingBlock
               text={liveStream.thinking}
-              hasTextStarted={Boolean(liveStream.text.trim())}
+              hasTextStarted={liveText.length > 0}
             />
           )}
           {liveTools.length > 0 && <LiveToolsList tools={liveTools} />}
-          {liveStream.text && (
+          {liveText && (
             <div className="tr-text">
-              <MarkdownText text={liveStream.text} streaming />
+              <MarkdownText text={liveText} streaming />
             </div>
           )}
         </>

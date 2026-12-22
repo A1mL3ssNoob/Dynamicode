@@ -570,43 +570,6 @@ const AddMemoryModal: React.FC<{ modal: ModalState; ctx: AppContextValue }> = ({
   );
 };
 
-const ReportModal: React.FC<{ ctx: AppContextValue }> = ({ ctx }) => {
-  const tests = [
-    'LoginScreen renders with tokens',
-    'removes RememberMe toggle',
-    'social login row a11y labels',
-    'code field sends sms once per 60s',
-    'login button uses color.primary',
-  ];
-  return (
-    <ModalShell
-      open
-      title="测试报告"
-      onClose={ctx.closeModal}
-      footer={
-        <button type="button" className="btn primary" onClick={ctx.closeModal}>
-          关闭
-        </button>
-      }
-    >
-      <div className="rows">
-        {tests.map((name) => (
-          <div key={name} className="r">
-            <span style={{ color: 'var(--ok)', display: 'grid' }}>
-              <Icon name="check" size="sm" />
-            </span>
-            <span className="lbl mono">{name}</span>
-            <span className="muted">通过</span>
-          </div>
-        ))}
-        <div className="r">
-          <span className="lbl muted">还有 33 项全部通过</span>
-        </div>
-      </div>
-    </ModalShell>
-  );
-};
-
 /* ----------------------------------------------------------- menus */
 
 function renderChAddMenu(_menu: PopoverMenuState, ctx: AppContextValue): React.ReactNode {
@@ -1020,7 +983,6 @@ export function registerChatModalsAndMenus(): void {
   registerModal('moveChannel', (modal, ctx) => <MoveChannelModal modal={modal} ctx={ctx} />);
   registerModal('addRule', (modal, ctx) => <AddRuleModal modal={modal} ctx={ctx} />);
   registerModal('addMemory', (modal, ctx) => <AddMemoryModal modal={modal} ctx={ctx} />);
-  registerModal('report', (_modal, ctx) => <ReportModal ctx={ctx} />);
 
   // Menus (support both canonical names and Prototype aliases)
   registerMenu('chAddMenu', renderChAddMenu);

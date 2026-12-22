@@ -9,6 +9,7 @@ import {
   CliTurnRequestSchema,
   type CliProviderCapabilities,
   type CliProviderKind,
+  type CliSteerInput,
   type CliStreamChunk,
   type CliTurnRequest,
   type CliTurnResult,
@@ -132,6 +133,10 @@ export class WorkerCliRunner {
         }
       }
     }
+  }
+
+  steerSession(sessionId: string, input: CliSteerInput): Promise<boolean> {
+    return this.nativeRegistry.steerSession(sessionId, input);
   }
 
   abortJob(jobId: string): boolean {

@@ -5,6 +5,7 @@ import {
   DYNAMICODE_VERSION,
   type CliProviderAdapter,
   type CliProviderCapabilities,
+  type CliSteerInput,
   type CliStreamChunk,
   type CliTurnAttachment,
   type CliTurnRequest,
@@ -167,6 +168,21 @@ const ANTIGRAVITY_POOL_IDLE_TTL_MS = 12 * 60 * 60_000;
 /** A discovery right after boot reuses the session that booted the backend. */
 const ANTIGRAVITY_BOOT_REUSE_MS = 30_000;
 const ANTIGRAVITY_CANCEL_SETTLE_MS = 500;
+/** A server that cannot take a prompt mid-turn says so within this time. */
+const STEER_REFUSAL_MS = 800;
+
+function addTurnUsage(a: TurnUsageRaw | undefined, b: TurnUsageRaw | undefined): TurnUsageRaw | undefined {
+  if (!a || !b) return a ?? b;
+  return {
+    input: a.input + b.input,
+    cache: a.cache + b.cache,
+    output: a.output + b.output,
+    ...(a.costUsd !== undefined || b.costUsd !== undefined
+      ? { costUsd: (a.costUsd ?? 0) + (b.costUsd ?? 0) }
+      : {}),
+  };
+}
+
 const ANTIGRAVITY_DEFAULT_ACP_ARGS = ['acp', '--stdio', '--disable-telemetry'] as const;
 
 function normalizeEffortToken(raw: string): ReasoningEffort | undefined {
@@ -1563,6 +1579,7 @@ export class AntigravityCliDriver implements CliProviderAdapter {
   private readonly useSharedServer: boolean;
   private readonly enableLocalPool: boolean;
   private readonly localPool: WarmSessionPool<SharedAntigravityAcpServer>;
+  private readonly steerable = new Map<string, (input: CliSteerInput) => Promise<boolean>>();
   private prices?: Record<string, ModelPrice>;
 
   constructor(options: AntigravityCliDriverOptions = {}) {
@@ -1587,6 +1604,10 @@ export class AntigravityCliDriver implements CliProviderAdapter {
 
   updatePrices(prices: Record<string, ModelPrice>): void {
     this.prices = prices;
+  }
+
+  async steer(sessionId: string, input: CliSteerInput): Promise<boolean> {
+    return (await this.steerable.get(sessionId)?.(input)) ?? false;
   }
 
   dispose(): void {
@@ -1894,16 +1915,59 @@ export class AntigravityCliDriver implements CliProviderAdapter {
       const promptBlocks = await buildAntigravityPromptBlocks(promptText, req.attachments);
       if (cold) onChunk({ kind: 'status', phase: 'waiting_model' });
 
-      const promptRes = await Promise.race([
-        server.sendRequest('session/prompt', {
-          sessionId: session.acpSessionId,
-          prompt: promptBlocks,
-        }),
-        abortRacePromise,
-      ]);
+      const acpSessionId = session.acpSessionId;
+      const prompt = (blocks: typeof promptBlocks): Promise<Record<string, unknown>> => {
+        const res = server.sendRequest('session/prompt', { sessionId: acpSessionId, prompt: blocks });
+        res.catch(() => {});
+        return res;
+      };
+      // A prompt sent while another runs takes over from it: the earlier one ends at once, the step
+      // in progress carries on, and the turn is over when the latest one is.
+      let latest = prompt(promptBlocks);
+      const steer = async (input: CliSteerInput): Promise<boolean> => {
+        const blocks = await buildAntigravityPromptBlocks(input.prompt, input.attachments);
+        if (this.steerable.get(req.sessionId) !== steer) return false;
+        const previous = latest;
+        const next = prompt(blocks);
+        latest = next;
+        const refused = await Promise.race([
+          next.then(
+            () => false,
+            () => true,
+          ),
+          new Promise<boolean>((resolve) => {
+            setTimeout(() => resolve(false), STEER_REFUSAL_MS).unref();
+          }),
+        ]);
+        if (refused && latest === next) latest = previous;
+        return !refused;
+      };
+      this.steerable.set(req.sessionId, steer);
+
+      let rawUsage: TurnUsageRaw | undefined;
+      for (;;) {
+        const current = latest;
+        const settled = await Promise.race([
+          current.then(
+            (res) => ({ res }),
+            (err: unknown) => ({ err }),
+          ),
+          abortRacePromise,
+        ]);
+        if ('res' in settled) rawUsage = addTurnUsage(rawUsage, extractAcpPromptUsage(settled.res));
+        if (current !== latest) continue;
+        if ('err' in settled) {
+          // Let a refused steer hand the turn back to the prompt before it
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          if (current !== latest) continue;
+          throw settled.err;
+        }
+        break;
+      }
+      this.steerable.delete(req.sessionId);
 
       const endMs = Date.now();
-      const rawUsage = extractAcpPromptUsage(promptRes) ?? streamedUsage;
+      rawUsage ??= streamedUsage;
       const usage = rawUsage
         ? buildUsageSummary({
             startMs,
@@ -1986,6 +2050,7 @@ export class AntigravityCliDriver implements CliProviderAdapter {
         error: message,
       };
     } finally {
+      this.steerable.delete(req.sessionId);
       clearTurnTimeout();
       if (signal) {
         signal.removeEventListener('abort', onAbort);

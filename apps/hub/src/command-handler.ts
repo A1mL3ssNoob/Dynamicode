@@ -45,14 +45,18 @@ import {
   type TriageItem,
   type TurnPhase,
   type WorkerJob,
+  type WorkerJobResult,
   type WorkspaceSnapshot,
   type WsServerMessage,
 } from '@dynamic/protocol';
 import {
+  buildTaskPrompt,
+  buildWorkerPrompt,
   createStageHandoff,
   MAIN_BOT_SYSTEM_PROMPT,
-  parseDispatchThreadDirective,
+  parseMainBotReply,
   parseNaturalSchedule,
+  parseTaskResult,
   PolicyGate,
   projectWorkerStream,
   resolveChannelContext,
@@ -60,8 +64,19 @@ import {
   rewriteRoutingRuleFromGuide,
   selectModelForTask,
   selectWorkerDevice,
+  type MainBotAction,
+  type ParsedDispatchThreadDirective,
   type RouterBotV1Engine,
 } from '@dynamic/router-bot-v1';
+import { SessionLanes } from './session-lanes.js';
+import {
+  judgeTask,
+  nudgePrompt,
+  openTaskWorkspace,
+  readWorkspace,
+  removeTaskWorkspace,
+  type TaskOutcome,
+} from './task-workspace.js';
 import type { WorkerHub } from './worker-hub.js';
 
 export interface CommandRequest {
@@ -452,6 +467,86 @@ interface ActiveTurnState {
   thinkingRedacted: boolean;
   text: string;
   tools: BufferedToolState[];
+  /** Everything received so far; the first `recorded` of them are already in the transcript */
+  chunks: CliStreamChunk[];
+  recorded: number;
+}
+
+interface TurnContext {
+  channelId?: string;
+  startedAt?: string;
+  systemPromptOverride?: string;
+  sandboxOverride?: SandboxMode;
+  attachments?: MessageAttachment[];
+}
+
+interface TurnResult {
+  ok: boolean;
+  text?: string;
+  error?: string;
+  aborted?: boolean;
+}
+
+/** One thing said to a session */
+interface TurnInput {
+  prompt: string;
+  actor: EventActor;
+  projectOverride?: string;
+  includeChatSummary?: boolean;
+  effort?: ReasoningEffort;
+  context?: TurnContext;
+}
+
+/** A task may think or run a long build in silence; a chat reply may not. */
+const TASK_IDLE_TIMEOUT_MS = 30 * 60_000;
+
+const DROPPED: TurnResult = { ok: false, aborted: true };
+
+function isMainSession(sessionId: string): boolean {
+  return sessionId === 'main' || sessionId.startsWith('main-');
+}
+
+function joinInputs(inputs: TurnInput[]): TurnInput {
+  const last = inputs[inputs.length - 1];
+  const attachments = inputs.flatMap((i) => i.context?.attachments ?? []);
+  return {
+    ...last,
+    prompt: inputs
+      .map((i) => i.prompt)
+      .filter(Boolean)
+      .join('\n\n'),
+    context: { ...last.context, ...(attachments.length > 0 ? { attachments } : {}) },
+  };
+}
+
+function textOf(result: WorkerJobResult): string {
+  const text = asRecord(result.data).text;
+  if (typeof text === 'string' && text.trim()) return text;
+  return extractChunksFromWorkerData(result.data)
+    .map((c) => (c.kind === 'text' ? c.text : ''))
+    .join('');
+}
+
+/** Two CLI runs that belong to one turn */
+function joinResults(first: WorkerJobResult, second: WorkerJobResult): WorkerJobResult {
+  return {
+    ...second,
+    durationMs: (first.durationMs ?? 0) + (second.durationMs ?? 0),
+    data: {
+      ...asRecord(second.data),
+      chunks: [
+        ...extractChunksFromWorkerData(first.data),
+        ...extractChunksFromWorkerData(second.data),
+      ],
+    },
+  };
+}
+
+/** Status and empty thinking chunks say nothing worth keeping */
+function worthKeeping(chunk: CliStreamChunk): boolean {
+  if (chunk.kind === 'status') return false;
+  if (chunk.kind !== 'thinking') return true;
+  return chunk.text.trim().length > 0 || (chunk as { redacted?: boolean }).redacted === true;
 }
 
 export class CommandHandler {
@@ -469,6 +564,9 @@ export class CommandHandler {
   private readonly broadcastFn?: (message: WsServerMessage) => void;
   private readonly env: Record<string, string | undefined>;
   private readonly activeTurns = new Map<string, ActiveTurnState>();
+  private readonly lanes = new SessionLanes<TurnInput, TurnResult>();
+  /** What the user said that the running main bot turn is answering */
+  private readonly heardByMain = new Map<string, TurnInput[]>();
   private readonly inFlightTurns = new Set<Promise<unknown>>();
   private readonly mainBotPromptAppliedSessions = new Set<string>();
 
@@ -654,6 +752,7 @@ export class CommandHandler {
     reason: TurnAbortReason = 'stop',
     emitAborted = true,
   ): void {
+    if (reason !== 'superseded') this.lanes.drop(sessionId, DROPPED);
     const state = this.activeTurns.get(sessionId);
     if (state) {
       state.abortReason = reason;
@@ -794,6 +893,8 @@ export class CommandHandler {
       thinkingRedacted: false,
       text: '',
       tools: [],
+      chunks: [],
+      recorded: 0,
     };
     this.activeTurns.set(params.sessionId, state);
     return state;
@@ -807,6 +908,8 @@ export class CommandHandler {
     if (this.activeTurns.get(meta.sessionId)?.turnId !== meta.turnId) {
       return;
     }
+
+    meta.chunks.push(chunk);
 
     switch (chunk.kind) {
       case 'status':
@@ -955,13 +1058,7 @@ export class CommandHandler {
     projectOverride?: string,
     includeChatSummary = false,
     effortOverride?: ReasoningEffort,
-    turnContext?: {
-      channelId?: string;
-      startedAt?: string;
-      systemPromptOverride?: string;
-      sandboxOverride?: SandboxMode;
-      attachments?: MessageAttachment[];
-    },
+    turnContext?: TurnContext,
   ): void {
     void this.trackInFlight(
       this.runSessionTurn(
@@ -1130,14 +1227,7 @@ export class CommandHandler {
                   ...(desiredCwd ? { cwd: desiredCwd } : {}),
                   ...(targetEffort ? { effort: targetEffort } : {}),
                 },
-                transcript: [
-                  {
-                    id: slugId('tr-user'),
-                    k: 'user',
-                    text,
-                    ...(attachments.length > 0 ? { attachments } : {}),
-                  },
-                ],
+                transcript: [],
               },
             },
             { dispatch: false },
@@ -1147,29 +1237,11 @@ export class CommandHandler {
             existingMainSess.cliProvider ??
             resolveProviderForModel(existingMainSess.model, snapshot.models);
           const shouldResetProviderSession =
-            prevProvider !== targetProvider ||
-            (existingMainSess.cwd ?? undefined) !== desiredCwd ||
-            !this.mainBotPromptAppliedSessions.has(mainSessionId);
+            !this.lanes.isBusy(mainSessionId) &&
+            (prevProvider !== targetProvider ||
+              (existingMainSess.cwd ?? undefined) !== desiredCwd ||
+              !this.mainBotPromptAppliedSessions.has(mainSessionId));
 
-          await this.kernel.commitEvent(
-            {
-              type: 'transcript.entry.appended',
-              actor,
-              entityType: 'transcript',
-              entityId: mainSessionId,
-              payload: {
-                sessionId: mainSessionId,
-                state: '思考中',
-                item: {
-                  id: slugId('tr-user'),
-                  k: 'user',
-                  text,
-                  ...(attachments.length > 0 ? { attachments } : {}),
-                },
-              },
-            },
-            { dispatch: false },
-          );
           await this.kernel.commitEvent(
             {
               type: 'session.updated',
@@ -1193,147 +1265,32 @@ export class CommandHandler {
         }
 
         const startedAt = new Date().toISOString();
-        this.emitTurnStatus({
-          sessionId: mainSessionId,
-          channelId,
-          phase: 'queued',
-          detail: '引擎已收到消息，正在准备执行…',
-          model: chosenModel.id,
-          effort: targetEffort,
-          startedAt,
-        });
-
-        const freshChannelContext = resolveChannelContext({
-          snapshot: this.kernel.getSnapshot(),
-          channelId,
-          overrideProjectId: channel?.project,
-        });
-        const composedSystemPrompt = [
-          MAIN_BOT_SYSTEM_PROMPT,
-          '',
-          freshChannelContext.systemPrompt,
-        ].join('\n');
-
-        const runMainBotTurn = async (): Promise<void> => {
-          const turnRes = await this.runSessionTurn(
-            mainSessionId,
-            text,
-            actor,
-            channel?.project,
-            false,
-            targetEffort,
-            {
-              channelId,
-              startedAt,
-              systemPromptOverride: composedSystemPrompt,
-              sandboxOverride: 'workspace-write',
-              ...(attachments.length > 0 ? { attachments } : {}),
-            },
-          );
-
-          if (turnRes.aborted) {
-            return;
-          }
-
-          if (!turnRes.ok) {
-            const errMsg = turnRes.error || '主 Bot 执行失败，请检查 Coding Agent 登录与连接状态。';
-            await this.kernel.commitEvent(
-              {
-                type: 'chat.message.created',
-                actor: { kind: 'bot', id: 'main', name: botCfg?.name ?? '主 Bot' },
-                entityType: 'chat',
-                entityId: channelId,
-                payload: {
-                  channelId,
-                  k: 'bot',
-                  time: shortNow(),
-                  text: errMsg,
-                },
-              },
-              { dispatch: false },
-            );
-            return;
-          }
-
-          const rawReply = (turnRes.text ?? '').trim();
-          const parsed = parseDispatchThreadDirective(rawReply);
-          const replyText = parsed.cleanReply || rawReply || '已收到。';
-
-          await this.kernel.commitEvent(
-            {
-              type: 'chat.message.created',
-              actor: { kind: 'bot', id: 'main', name: botCfg?.name ?? '主 Bot' },
-              entityType: 'chat',
-              entityId: channelId,
-              payload: {
-                channelId,
-                k: 'bot',
-                time: shortNow(),
-                text: replyText,
-              },
-            },
-            { dispatch: false },
-          );
-
-          // ONLY open a background Thread/Session when the real Main Bot LLM explicitly
-          // emits a valid `<dispatch_thread>` directive!
-          if (parsed.dispatch) {
-            const dispatched = await this.routerBot.dispatchStructuredThread(
-              this.kernel.getKernelContext(),
-              {
-                channelId,
-                userText: text,
-                directive: parsed.dispatch,
-                nowTime: shortNow(),
-                actor,
-                autoDispatch: false,
-              },
-            );
-
-            if (this.autoDispatchJobs && dispatched.sessionId) {
-              const execStartedAt = new Date().toISOString();
-              this.emitTurnStatus({
-                sessionId: dispatched.sessionId,
-                channelId,
-                phase: 'queued',
-                detail: `已派发至线程 ${dispatched.threadId}，正在启动执行…`,
-                model: dispatched.model,
-                effort: dispatched.effort,
-                startedAt: execStartedAt,
-              });
-
-              if (asBoolean(payload.awaitTurn) === true) {
-                await this.runSessionTurn(
-                  dispatched.sessionId,
-                  parsed.dispatch.prompt,
-                  actor,
-                  dispatched.projectId ?? undefined,
-                  true,
-                  dispatched.effort,
-                  { channelId, startedAt: execStartedAt },
-                );
-              } else {
-                this.scheduleBackgroundTurn(
-                  dispatched.sessionId,
-                  parsed.dispatch.prompt,
-                  actor,
-                  dispatched.projectId ?? undefined,
-                  true,
-                  dispatched.effort,
-                  { channelId, startedAt: execStartedAt },
-                );
-              }
-            }
-          }
-        };
-
-        if (asBoolean(payload.awaitTurn) === true) {
-          await this.trackInFlight(runMainBotTurn());
-        } else {
-          void this.trackInFlight(runMainBotTurn()).catch(() => {
-            // Errors are surfaced via chat/session events
+        if (!this.lanes.isBusy(mainSessionId)) {
+          this.emitTurnStatus({
+            sessionId: mainSessionId,
+            channelId,
+            phase: 'queued',
+            detail: '引擎已收到消息，正在准备执行…',
+            model: chosenModel.id,
+            effort: targetEffort,
+            startedAt,
           });
         }
+
+        const input: TurnInput = {
+          prompt: text,
+          actor,
+          projectOverride: channel?.project,
+          effort: targetEffort,
+          context: { channelId, startedAt, ...(attachments.length > 0 ? { attachments } : {}) },
+        };
+        const awaitTurn = asBoolean(payload.awaitTurn) === true;
+        const answered = this.trackInFlight(
+          this.tellMainBot(mainSessionId, channelId, input, awaitTurn),
+        );
+        if (awaitTurn) await answered;
+        // Otherwise errors are surfaced via chat/session events
+        else void answered.catch(() => undefined);
 
         return {
           ok: true,
@@ -1535,99 +1492,9 @@ export class CommandHandler {
         const thread = snapshot.threads.find((t) => t.id === threadId);
         if (!thread) return { ok: false, error: `未找到线程 ${threadId}` };
 
-        const now = shortNow();
-        const latestSessionId = thread.sessions[thread.sessions.length - 1];
-        const summaryLabel =
-          text ||
-          (attachments.some((a) => a.kind === 'image')
-            ? '[图片]'
-            : `[附件] ${attachments[0]?.name ?? ''}`);
-
-        await this.kernel.commitEvent(
-          {
-            type: 'thread.timeline.appended',
-            actor,
-            entityType: 'thread',
-            entityId: threadId,
-            payload: {
-              threadId,
-              item: {
-                id: slugId('tl'),
-                time: now,
-                icon: 'user',
-                title: `你补充：${summaryLabel}`,
-                ...(latestSessionId ? { session: latestSessionId } : {}),
-              },
-            },
-          },
-          { dispatch: false },
-        );
-
-        if (latestSessionId) {
-          await this.kernel.commitEvent(
-            {
-              type: 'transcript.entry.appended',
-              actor,
-              entityType: 'transcript',
-              entityId: latestSessionId,
-              payload: {
-                sessionId: latestSessionId,
-                item: {
-                  id: slugId('tr-user'),
-                  k: 'user',
-                  via: true,
-                  text,
-                  ...(attachments.length > 0 ? { attachments } : {}),
-                },
-              },
-            },
-            { dispatch: false },
-          );
-        }
-
-        if (thread.status !== 'run' || thread.archived) {
-          await this.kernel.commitEvent(
-            {
-              type: 'thread.updated',
-              actor,
-              entityType: 'thread',
-              entityId: threadId,
-              payload: { status: 'run', archived: false },
-            },
-            { dispatch: false },
-          );
-        }
-
-        if (latestSessionId) {
-          const session = await this.ensureSessionRunnable(latestSessionId, actor);
-          if (session) {
-            const startedAt = new Date().toISOString();
-            this.emitTurnStatus({
-              sessionId: session.id,
-              channelId: thread.channel,
-              phase: 'queued',
-              detail: '引擎已收到补充消息，正在准备执行…',
-              model: session.model,
-              effort: session.effort,
-              startedAt,
-            });
-            if (asBoolean(payload.awaitTurn) === true) {
-              await this.runSessionTurn(session.id, text, actor, undefined, true, undefined, {
-                channelId: thread.channel,
-                startedAt,
-                ...(attachments.length > 0 ? { attachments } : {}),
-              });
-            } else {
-              this.scheduleBackgroundTurn(session.id, text, actor, undefined, true, undefined, {
-                channelId: thread.channel,
-                startedAt,
-                ...(attachments.length > 0 ? { attachments } : {}),
-              });
-            }
-          }
-        }
-
-        return { ok: true, ...(latestSessionId ? { data: { sessionId: latestSessionId } } : {}) };
+        const { sessionId, done } = await this.followUpThread(thread, text, attachments, actor);
+        if (asBoolean(payload.awaitTurn) === true) await done;
+        return { ok: true, ...(sessionId ? { data: { sessionId } } : {}) };
       }
 
       case 'thread.stop': {
@@ -1662,6 +1529,7 @@ export class CommandHandler {
       case 'thread.delete': {
         const thread = this.findThread(payload);
         if (!thread) return { ok: true };
+        const sessions = this.kernel.getSnapshot().sessions.filter((x) => x.thread === thread.id);
         await this.stopThread(thread, actor, 'delete');
         await this.kernel.commitEvent(
           {
@@ -1673,6 +1541,7 @@ export class CommandHandler {
           },
           { dispatch: false },
         );
+        void this.trackInFlight(this.removeCopies(sessions)).catch(() => undefined);
         return { ok: true };
       }
 
@@ -2103,7 +1972,12 @@ export class CommandHandler {
         const snapshot = this.kernel.getSnapshot();
         const session = snapshot.sessions.find((s) => s.id === id);
         if (!session) return { ok: false, error: `未找到会话 ${id}` };
+        if (isMainSession(id)) {
+          const channelId = id === 'main' ? 'main' : id.slice('main-'.length);
+          return this.dispatch('chat.send', { ...payload, channelId }, actor);
+        }
 
+        await this.recordProgress(id);
         await this.kernel.commitEvent(
           {
             type: 'transcript.entry.appended',
@@ -2146,40 +2020,35 @@ export class CommandHandler {
         );
 
         const startedAt = new Date().toISOString();
-        this.emitTurnStatus({
-          sessionId: id,
-          phase: 'queued',
-          detail: '引擎已收到消息，正在准备执行…',
-          model: session.model,
-          effort: reqEffort ?? session.effort,
-          startedAt,
-        });
-
-        const sendTurnCtx = {
-          startedAt,
-          ...(attachments.length > 0 ? { attachments } : {}),
+        const busy = this.lanes.isBusy(id);
+        const input: TurnInput = {
+          prompt: text,
+          actor,
+          effort: reqEffort,
+          context: { startedAt, ...(attachments.length > 0 ? { attachments } : {}) },
         };
+        if (!busy) {
+          this.emitTurnStatus({
+            sessionId: id,
+            phase: 'queued',
+            detail: '引擎已收到消息，正在准备执行…',
+            model: session.model,
+            effort: reqEffort ?? session.effort,
+            startedAt,
+          });
+        }
 
+        const done = this.deliver(id, input);
         if (asBoolean(payload.awaitTurn) === true) {
-          const turnResult = await this.runSessionTurn(
-            id,
-            text,
-            actor,
-            undefined,
-            false,
-            reqEffort,
-            sendTurnCtx,
-          );
+          const turnResult = await done;
           return {
             ok: true,
             data: { id, sessionId: id, ...turnResult },
-            ...(turnResult && !turnResult.ok && turnResult.error
-              ? { toast: turnResult.error }
-              : {}),
+            ...(!turnResult.ok && turnResult.error ? { toast: turnResult.error } : {}),
           };
         }
 
-        this.scheduleBackgroundTurn(id, text, actor, undefined, false, reqEffort, sendTurnCtx);
+        void done.catch(() => undefined);
         return {
           ok: true,
           data: { id, sessionId: id, streaming: true },
@@ -5261,42 +5130,25 @@ export class CommandHandler {
     projectOverride?: string,
     includeChatSummary = false,
     effortOverride?: ReasoningEffort,
-    turnContext?: {
-      channelId?: string;
-      startedAt?: string;
-      systemPromptOverride?: string;
-      sandboxOverride?: SandboxMode;
-      attachments?: MessageAttachment[];
-    },
-  ): Promise<{ ok: boolean; text?: string; error?: string; aborted?: boolean }> {
+    turnContext?: TurnContext,
+  ): Promise<TurnResult> {
+    const input: TurnInput = {
+      prompt,
+      actor,
+      projectOverride,
+      includeChatSummary,
+      effort: effortOverride,
+      context: turnContext,
+    };
     return this.trackInFlight(
-      this.executeSessionTurn(
-        sessionId,
-        prompt,
-        actor,
-        projectOverride,
-        includeChatSummary,
-        effortOverride,
-        turnContext,
+      this.lanes.submit(sessionId, input, (inputs) =>
+        this.executeSessionTurn(sessionId, joinInputs(inputs)),
       ),
     );
   }
 
-  private async executeSessionTurn(
-    sessionId: string,
-    prompt: string,
-    actor: EventActor,
-    projectOverride?: string,
-    includeChatSummary = false,
-    effortOverride?: ReasoningEffort,
-    turnContext?: {
-      channelId?: string;
-      startedAt?: string;
-      systemPromptOverride?: string;
-      sandboxOverride?: SandboxMode;
-      attachments?: MessageAttachment[];
-    },
-  ): Promise<{ ok: boolean; text?: string; error?: string; aborted?: boolean }> {
+  private async executeSessionTurn(sessionId: string, input: TurnInput): Promise<TurnResult> {
+    const { prompt, actor, includeChatSummary = false, context: turnContext } = input;
     const snapshot = this.kernel.getSnapshot();
     const session = snapshot.sessions.find((s) => s.id === sessionId);
     if (!session) {
@@ -5312,12 +5164,12 @@ export class CommandHandler {
     const channelContext = resolveChannelContext({
       snapshot,
       channelId: channelId ?? 'main',
-      overrideProjectId: projectOverride ?? thread?.project,
+      overrideProjectId: input.projectOverride ?? thread?.project,
       activeThreadId: thread?.id,
     });
 
     const modelDef = snapshot.models.find((m) => m.id === session.model);
-    const desiredEffort = effortOverride ?? session.effort ?? snapshot.settings.mainEffort;
+    const desiredEffort = input.effort ?? session.effort ?? snapshot.settings.mainEffort;
     const resolvedEffort = desiredEffort
       ? resolveModelEffort(desiredEffort, modelDef?.supportedEfforts)
       : undefined;
@@ -5347,69 +5199,108 @@ export class CommandHandler {
       turnState,
     );
 
-    // ALWAYS pass effective systemPrompt so resumed or fallback `session/new` turns never lose identity/context!
-    const isMainBotSession = sessionId === 'main' || sessionId.startsWith('main-');
-    const providerMatches = !session.cliProvider || session.cliProvider === cliProvider;
-    const canResumeProviderSession =
-      Boolean(session.providerSessionId?.trim()) &&
-      providerMatches &&
-      (!isMainBotSession || this.mainBotPromptAppliedSessions.has(sessionId));
-    const resumeSessionId = canResumeProviderSession ? session.providerSessionId : undefined;
-    const effectiveSystemPrompt = turnContext?.systemPromptOverride ?? channelContext.systemPrompt;
-    // CRITICAL: NEVER pass a GitHub `owner/repo` slug as a local filesystem `repoPath`!
-    const resolvedLocalDir = session.cwd || channelContext.localPath || undefined;
+    const isMainBotSession = isMainSession(sessionId);
+    if (isMainBotSession) this.mainBotPromptAppliedSessions.add(sessionId);
 
-    if (isMainBotSession) {
-      this.mainBotPromptAppliedSessions.add(sessionId);
-    }
-
-    const job: WorkerJob = {
-      id: slugId(`job-${sessionId}`),
-      kind: 'cli.turn',
-      sessionId,
-      ...(thread ? { threadId: thread.id } : {}),
-      ...(resolvedLocalDir ? { repoPath: resolvedLocalDir } : {}),
-      sandbox: turnContext?.sandboxOverride ?? session.sandbox ?? 'workspace-write',
-      payload: {
-        model: session.model,
-        provider: cliProvider,
-        ...(resolvedEffort ? { effort: resolvedEffort } : {}),
-        prompt,
-        ...(turnContext?.attachments && turnContext.attachments.length > 0
-          ? { attachments: turnContext.attachments }
-          : {}),
-        ...(effectiveSystemPrompt ? { systemPrompt: effectiveSystemPrompt } : {}),
-        ...(resumeSessionId ? { resumeSessionId } : {}),
+    const runCli = (
+      words: string,
+      options: {
+        systemPrompt: string;
+        folder?: string;
+        resume?: string;
+        attachments?: MessageAttachment[];
       },
-    };
-
-    this.emitTurnStatus(
-      {
+    ): Promise<WorkerJobResult> => {
+      const job: WorkerJob = {
+        id: slugId(`job-${sessionId}`),
+        kind: 'cli.turn',
         sessionId,
-        channelId,
-        phase: 'waiting_model',
-        detail: '已送达模型，等待首字响应…',
-        model: session.model,
-        effort: resolvedEffort,
-        startedAt,
-      },
-      turnState,
-    );
-
-    let result;
-    try {
-      result = await this.workerHub.dispatchJob(session.device || 'auto', job, {
+        ...(thread ? { threadId: thread.id, timeoutMs: TASK_IDLE_TIMEOUT_MS } : {}),
+        // CRITICAL: NEVER pass a GitHub `owner/repo` slug as a local filesystem `repoPath`!
+        ...(options.folder ? { repoPath: options.folder } : {}),
+        sandbox: turnContext?.sandboxOverride ?? session.sandbox ?? 'workspace-write',
+        payload: {
+          model: session.model,
+          provider: cliProvider,
+          ...(resolvedEffort ? { effort: resolvedEffort } : {}),
+          prompt: words,
+          ...(options.attachments?.length ? { attachments: options.attachments } : {}),
+          systemPrompt: options.systemPrompt,
+          ...(options.resume ? { resumeSessionId: options.resume } : {}),
+        },
+      };
+      return this.workerHub.dispatchJob(session.device || 'auto', job, {
         signal: turnState.controller.signal,
         onChunk: (chunk) => {
           this.mapChunkToTurnStatus(chunk, turnState);
         },
       });
+    };
+    const announceWaiting = (): void =>
+      this.emitTurnStatus(
+        {
+          sessionId,
+          channelId,
+          phase: 'waiting_model',
+          detail: '已送达模型，等待首字响应…',
+          model: session.model,
+          effort: resolvedEffort,
+          startedAt,
+        },
+        turnState,
+      );
+    const resumable =
+      session.providerSessionId?.trim() &&
+      (!session.cliProvider || session.cliProvider === cliProvider)
+        ? session.providerSessionId
+        : undefined;
+
+    let result: WorkerJobResult;
+    let outcome: TaskOutcome | undefined;
+    try {
+      if (thread) {
+        this.emitTurnStatus(
+          {
+            sessionId,
+            channelId,
+            phase: 'connecting',
+            detail: '正在准备代码…',
+            model: session.model,
+            effort: resolvedEffort,
+            startedAt,
+          },
+          turnState,
+        );
+        ({ result, outcome } = await this.runTask({
+          thread,
+          session,
+          prompt,
+          attachments: turnContext?.attachments,
+          channelContext,
+          resumable,
+          signal: turnState.controller.signal,
+          beforeRun: announceWaiting,
+          runCli,
+        }));
+      } else {
+        announceWaiting();
+        result = await runCli(prompt, {
+          systemPrompt:
+            turnContext?.systemPromptOverride ??
+            buildWorkerPrompt({ context: channelContext, settings: snapshot.settings }),
+          folder: session.cwd || channelContext.localPath || undefined,
+          resume: resumable,
+          attachments: turnContext?.attachments,
+        });
+      }
     } catch (err) {
       if (this.activeTurns.get(sessionId)?.turnId === turnState.turnId) {
         this.activeTurns.delete(sessionId);
       }
       throw err;
     }
+    const succeeded = result.ok && outcome?.ok !== false;
+    const failure = result.ok ? outcome?.state : result.error;
 
     const abortReason = turnState.abortReason;
     const wasAborted = turnState.controller.signal.aborted;
@@ -5432,13 +5323,7 @@ export class CommandHandler {
 
     const dataRec = asRecord(result.data);
     const returnedProviderSid = asString(dataRec.providerSessionId);
-    const rawChunks = extractChunksFromWorkerData(result.data);
-    // Suppress empty/whitespace-only thinking chunks unless explicitly marked `redacted: true`
-    const chunks = rawChunks.filter((ch) => {
-      if (ch.kind === 'status') return false;
-      if (ch.kind !== 'thinking') return true;
-      return ch.text.trim().length > 0 || (ch as { redacted?: boolean }).redacted === true;
-    });
+    const chunks = extractChunksFromWorkerData(result.data).filter(worthKeeping);
     if (!result.ok && !wasAborted && result.error && chunks.length === 0) {
       chunks.push({ kind: 'error', message: result.error });
     }
@@ -5449,30 +5334,28 @@ export class CommandHandler {
     let totalCache = 0;
     let totalInput = 0;
     // Outcomes the main Bot tells the user in a channel already count as unread there
-    let reportedInChat = sessionId === 'main' || sessionId === `main-${channelId}`;
+    let reportedInChat = isMainBotSession;
 
     if (chunks.length > 0) {
       const projected = projectWorkerStream(chunks, {
         threadId: thread?.id ?? sessionId,
         sessionId,
         time: now,
+        ...(outcome && !wasAborted ? { outcome } : {}),
       });
 
-      for (const item of projected.transcriptItems) {
-        if (item.k === 'think' && item.text.trim().length === 0 && item.redacted !== true) {
-          continue;
-        }
-        await this.kernel.commitEvent(
-          {
-            type: 'transcript.entry.appended',
-            actor: { kind: 'bot', id: session.model, name: session.model },
-            entityType: 'transcript',
-            entityId: sessionId,
-            payload: { sessionId, item },
-          },
-          { dispatch: false },
-        );
-      }
+      // What was recorded when the user spoke up mid-turn is already in the transcript
+      await this.appendTranscript(
+        session,
+        turnState.recorded > 0
+          ? projectWorkerStream(turnState.chunks.slice(turnState.recorded).filter(worthKeeping), {
+              threadId: thread?.id ?? sessionId,
+              sessionId,
+              time: now,
+            }).transcriptItems
+          : projected.transcriptItems,
+      );
+      if (thread) await this.notePullRequest(thread, textOf(result), session);
 
       if (thread) {
         for (const tl of projected.timelineItems) {
@@ -5573,6 +5456,9 @@ export class CommandHandler {
       }
     }
 
+    // Something said meanwhile couldn't join this turn and is handled right after it
+    const moreToDo = !wasAborted && this.lanes.hasWaiting(sessionId);
+
     // Respect abortReason so `session.pause` NEVER gets overwritten to `'done'` and
     // `session.stop` doesn't clobber its own `session.stopped` state!
     if (abortReason === 'pause') {
@@ -5625,10 +5511,14 @@ export class CommandHandler {
           entityType: 'session',
           entityId: sessionId,
           payload: {
-            status: wasAborted ? 'done' : result.ok ? 'done' : 'fail',
-            state: wasAborted ? '已停止' : result.ok ? '已完成' : (result.error ?? '执行失败'),
+            ...(moreToDo
+              ? { status: 'run', state: '执行中' }
+              : {
+                  status: wasAborted || succeeded ? 'done' : 'fail',
+                  state: wasAborted ? '已停止' : succeeded ? '已完成' : (failure ?? '执行失败'),
+                }),
             time: now,
-            ...(wasAborted || reportedInChat ? {} : { unread: true }),
+            ...(wasAborted || reportedInChat || moreToDo ? {} : { unread: true }),
             ...(returnedProviderSid ? { providerSessionId: returnedProviderSid } : {}),
           },
         },
@@ -5662,12 +5552,12 @@ export class CommandHandler {
               status:
                 abortReason === 'shutdown'
                   ? 'fail'
-                  : wasAborted
-                    ? 'done'
-                    : result.ok
+                  : moreToDo
+                    ? 'run'
+                    : wasAborted || succeeded
                       ? 'done'
                       : 'fail',
-              progress: result.ok && !wasAborted ? 1 : latestThread.progress,
+              progress: succeeded && !wasAborted && !moreToDo ? 1 : latestThread.progress,
               ...(tokensLabel ? { tokens: tokensLabel } : {}),
               ...(cacheLabel ? { cache: cacheLabel } : {}),
             },
@@ -5690,7 +5580,7 @@ export class CommandHandler {
           effort: resolvedEffort,
           startedAt,
         });
-      } else if (result.ok) {
+      } else if (succeeded) {
         this.emitTurnStatus({
           sessionId,
           channelId,
@@ -5701,7 +5591,7 @@ export class CommandHandler {
           startedAt,
         });
       } else {
-        const errMsg = result.error ?? '执行失败';
+        const errMsg = failure ?? '执行失败';
         this.emitTurnStatus({
           sessionId,
           channelId,
@@ -5715,18 +5605,584 @@ export class CommandHandler {
       }
     }
 
-    const textFromChunks = chunks
-      .filter((c): c is Extract<CliStreamChunk, { kind: 'text' }> => c.kind === 'text')
-      .map((c) => c.text)
-      .join('');
     return {
-      ok: result.ok,
-      text:
-        typeof dataRec.text === 'string' && dataRec.text.trim()
-          ? dataRec.text
-          : textFromChunks || undefined,
-      error: result.error,
+      ok: succeeded,
+      text: parseTaskResult(textOf(result)).text || undefined,
+      error: failure,
       aborted: wasAborted,
     };
+  }
+
+  /** Works on a task until it is really done, or it is clear that it isn't. */
+  private async runTask(input: {
+    thread: Thread;
+    session: Session;
+    prompt: string;
+    attachments?: MessageAttachment[];
+    channelContext: ReturnType<typeof resolveChannelContext>;
+    resumable?: string;
+    signal: AbortSignal;
+    beforeRun: () => void;
+    runCli: (
+      words: string,
+      options: {
+        systemPrompt: string;
+        folder?: string;
+        resume?: string;
+        attachments?: MessageAttachment[];
+      },
+    ) => Promise<WorkerJobResult>;
+  }): Promise<{ result: WorkerJobResult; outcome?: TaskOutcome }> {
+    const { thread, session, channelContext, signal } = input;
+    const failed = (error: string): { result: WorkerJobResult } => ({
+      result: { jobId: slugId('job'), deviceId: session.device, ok: false, error },
+    });
+    const runJob = (deviceId: string, job: WorkerJob): Promise<WorkerJobResult> =>
+      this.workerHub.dispatchJob(deviceId || 'auto', job, { signal });
+
+    const opened = await openTaskWorkspace(runJob, {
+      thread,
+      session,
+      repo: channelContext.repo,
+      localPath: channelContext.localPath,
+    });
+    if (signal.aborted) return failed('已停止');
+    if ('error' in opened) return failed(opened.error);
+
+    const moved = opened.path !== session.cwd;
+    if (moved || opened.baseCommit !== session.baseCommit) {
+      await this.kernel.commitEvent(
+        {
+          type: 'session.updated',
+          actor: SYSTEM_ACTOR,
+          entityType: 'session',
+          entityId: session.id,
+          payload: {
+            cwd: opened.path ?? null,
+            ...(opened.baseCommit ? { baseCommit: opened.baseCommit } : {}),
+            // A CLI finds its earlier conversation by folder
+            ...(moved ? { providerSessionId: null } : {}),
+          },
+        },
+        { dispatch: false },
+      );
+    }
+    if (opened.branch && opened.branch !== thread.branch) {
+      await this.kernel.commitEvent(
+        {
+          type: 'thread.updated',
+          actor: SYSTEM_ACTOR,
+          entityType: 'thread',
+          entityId: thread.id,
+          payload: { branch: opened.branch },
+        },
+        { dispatch: false },
+      );
+    }
+
+    const read = (): ReturnType<typeof readWorkspace> =>
+      opened.path && opened.baseCommit
+        ? readWorkspace(runJob, session.device, opened.path, opened.baseCommit)
+        : Promise.resolve(undefined);
+    const before = await read();
+    const snapshot = this.kernel.getSnapshot();
+    const resume = moved ? undefined : input.resumable;
+    const systemPrompt = buildWorkerPrompt({
+      context: channelContext,
+      settings: snapshot.settings,
+      thread,
+      workspace: { path: opened.path, ...(opened.baseCommit ? { branch: opened.branch } : {}) },
+    });
+    if (signal.aborted) return failed('已停止');
+
+    input.beforeRun();
+    let result = await input.runCli(
+      resume ? input.prompt : this.introduceTask(snapshot, thread, input.prompt),
+      { systemPrompt, folder: opened.path, resume, attachments: input.attachments },
+    );
+    for (let nudged = false; result.ok && !signal.aborted; nudged = true) {
+      const after = await read();
+      const outcome = judgeTask({
+        result: parseTaskResult(textOf(result)).result,
+        before,
+        after,
+        nudged,
+      });
+      if (outcome) return { result, outcome: { ...outcome, files: after?.files } };
+      const next = await input.runCli(nudgePrompt(opened.path ?? ''), {
+        systemPrompt,
+        folder: opened.path,
+        resume: asString(asRecord(result.data).providerSessionId) ?? resume,
+      });
+      result = joinResults(result, next);
+    }
+    return { result };
+  }
+
+  /** What a CLI session that doesn't know the task yet has to be told. */
+  private introduceTask(snapshot: WorkspaceSnapshot, thread: Thread, message: string): string {
+    const quote = snapshot.dispatchBriefs[thread.id]?.quote;
+    const earlier = thread.sessions
+      .flatMap((id) => snapshot.transcripts[id] ?? [])
+      .flatMap((item): { who: 'user' | 'worker'; text: string }[] => {
+        if (item.k === 'user') return [{ who: 'user', text: item.text }];
+        return item.k === 'assistant' ? [{ who: 'worker', text: item.text }] : [];
+      })
+      .filter((e) => e.text.trim() && e.text !== quote && !message.includes(e.text.trim()))
+      .slice(-8)
+      .map((e) => ({ ...e, text: e.text.length > 600 ? `${e.text.slice(0, 600)}…` : e.text }));
+    return buildTaskPrompt({
+      objective: snapshot.handoffs[thread.id]?.nextObjective,
+      quote,
+      earlier,
+      message,
+    });
+  }
+
+  private async appendTranscript(session: Session, items: TranscriptItem[]): Promise<void> {
+    for (const item of items) {
+      if (item.k === 'think' && item.text.trim().length === 0 && item.redacted !== true) continue;
+      await this.kernel.commitEvent(
+        {
+          type: 'transcript.entry.appended',
+          actor: { kind: 'bot', id: session.model, name: session.model },
+          entityType: 'transcript',
+          entityId: session.id,
+          payload: { sessionId: session.id, item },
+        },
+        { dispatch: false },
+      );
+    }
+  }
+
+  /**
+   * Writes down what the running turn did so far, so that words the user adds now appear after it.
+   * Stops before the first tool that is still running.
+   */
+  private async recordProgress(sessionId: string): Promise<void> {
+    const turn = this.activeTurns.get(sessionId);
+    const session = this.kernel.getSnapshot().sessions.find((s) => s.id === sessionId);
+    if (!turn || !session) return;
+    const open = new Set<string>();
+    let end = turn.recorded;
+    for (let i = turn.recorded; i < turn.chunks.length; i++) {
+      const chunk = turn.chunks[i];
+      if (chunk.kind === 'tool_start') open.add(chunk.callId);
+      if (chunk.kind === 'tool_end') open.delete(chunk.callId);
+      if (open.size === 0) end = i + 1;
+    }
+    const done = turn.chunks.slice(turn.recorded, end).filter(worthKeeping);
+    if (done.length === 0) return;
+    turn.recorded = end;
+    turn.thinking = '';
+    turn.thinkingRedacted = false;
+    turn.text = '';
+    turn.tools = turn.tools.filter((t) => !t.done);
+    await this.appendTranscript(
+      session,
+      projectWorkerStream(done, { threadId: session.thread ?? sessionId, sessionId })
+        .transcriptItems,
+    );
+    for (const tool of turn.tools) {
+      this.broadcastFn?.({
+        type: 'ws:session.chunk',
+        sessionId,
+        chunk: { kind: 'tool_start', callId: tool.callId, verb: tool.verb, arg: tool.arg },
+      });
+    }
+  }
+
+  /** Puts words into the turn that is running. False when nothing running can take them. */
+  private async steer(sessionId: string, input: TurnInput): Promise<boolean> {
+    if (!this.activeTurns.has(sessionId) || this.lanes.hasWaiting(sessionId)) return false;
+    const session = this.kernel.getSnapshot().sessions.find((s) => s.id === sessionId);
+    if (!session) return false;
+    const attachments = input.context?.attachments ?? [];
+    const res = await this.workerHub.dispatchJob(session.device || 'auto', {
+      id: slugId(`job-steer-${sessionId}`),
+      kind: 'cli.steer',
+      sessionId,
+      sandbox: 'workspace-write',
+      timeoutMs: 29_000,
+      payload: {
+        sessionId,
+        prompt: input.prompt,
+        ...(attachments.length > 0 ? { attachments } : {}),
+      },
+    });
+    return res.ok;
+  }
+
+  /** Says something to a session whatever it is doing: into its turn, or as the next one. */
+  private async deliver(sessionId: string, input: TurnInput): Promise<TurnResult> {
+    if (await this.steer(sessionId, input)) return { ok: true };
+    return this.runSessionTurn(
+      sessionId,
+      input.prompt,
+      input.actor,
+      input.projectOverride,
+      input.includeChatSummary,
+      input.effort,
+      input.context,
+    );
+  }
+
+  private async followUpThread(
+    thread: Thread,
+    text: string,
+    attachments: MessageAttachment[],
+    actor: EventActor,
+  ): Promise<{ sessionId?: string; done: Promise<TurnResult> }> {
+    const sessionId = thread.sessions[thread.sessions.length - 1];
+    const label =
+      text ||
+      (attachments.some((a) => a.kind === 'image')
+        ? '[图片]'
+        : `[附件] ${attachments[0]?.name ?? ''}`);
+    await this.kernel.commitEvent(
+      {
+        type: 'thread.timeline.appended',
+        actor,
+        entityType: 'thread',
+        entityId: thread.id,
+        payload: {
+          threadId: thread.id,
+          item: {
+            id: slugId('tl'),
+            time: shortNow(),
+            icon: 'user',
+            title: `你补充：${label}`,
+            ...(sessionId ? { session: sessionId } : {}),
+          },
+        },
+      },
+      { dispatch: false },
+    );
+    if (thread.status !== 'run' || thread.archived) {
+      await this.kernel.commitEvent(
+        {
+          type: 'thread.updated',
+          actor,
+          entityType: 'thread',
+          entityId: thread.id,
+          payload: { status: 'run', archived: false },
+        },
+        { dispatch: false },
+      );
+    }
+    const session = sessionId ? await this.ensureSessionRunnable(sessionId, actor) : undefined;
+    if (!session) return { done: Promise.resolve({ ok: false, error: '这个线程没有会话' }) };
+
+    await this.recordProgress(session.id);
+    await this.kernel.commitEvent(
+      {
+        type: 'transcript.entry.appended',
+        actor,
+        entityType: 'transcript',
+        entityId: session.id,
+        payload: {
+          sessionId: session.id,
+          item: {
+            id: slugId('tr-user'),
+            k: 'user',
+            via: true,
+            text,
+            ...(attachments.length > 0 ? { attachments } : {}),
+          },
+        },
+      },
+      { dispatch: false },
+    );
+    if (session.status !== 'run') {
+      await this.kernel.commitEvent(
+        {
+          type: 'session.updated',
+          actor,
+          entityType: 'session',
+          entityId: session.id,
+          payload: { status: 'run', state: '执行中', time: shortNow() },
+        },
+        { dispatch: false },
+      );
+    }
+
+    const startedAt = new Date().toISOString();
+    if (!this.lanes.isBusy(session.id)) {
+      this.emitTurnStatus({
+        sessionId: session.id,
+        channelId: thread.channel,
+        phase: 'queued',
+        detail: '引擎已收到补充消息，正在准备执行…',
+        model: session.model,
+        effort: session.effort,
+        startedAt,
+      });
+    }
+    const done = this.deliver(session.id, {
+      prompt: text,
+      actor,
+      includeChatSummary: true,
+      context: {
+        channelId: thread.channel,
+        startedAt,
+        ...(attachments.length > 0 ? { attachments } : {}),
+      },
+    });
+    // Errors are surfaced via session/thread events
+    void done.catch(() => undefined);
+    return { sessionId: session.id, done };
+  }
+
+  /** Remembers the pull request a worker says it opened, so it can be reached from the thread. */
+  private async notePullRequest(thread: Thread, text: string, session: Session): Promise<void> {
+    const link = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/(\d+)/.exec(text);
+    const pr = link ? Number(link[1]) : undefined;
+    if (!link || !pr || pr === thread.pr) return;
+    const actor: EventActor = { kind: 'bot', id: session.model, name: session.model };
+    await this.kernel.commitEvent(
+      {
+        type: 'thread.updated',
+        actor,
+        entityType: 'thread',
+        entityId: thread.id,
+        payload: { pr },
+      },
+      { dispatch: false },
+    );
+    await this.kernel.commitEvent(
+      {
+        type: 'thread.timeline.appended',
+        actor,
+        entityType: 'thread',
+        entityId: thread.id,
+        payload: {
+          threadId: thread.id,
+          item: {
+            id: slugId('tl-pr'),
+            time: shortNow(),
+            icon: 'pr',
+            title: '开了 PR',
+            link: { label: `#${pr}`, href: link[0] },
+            session: session.id,
+          },
+        },
+      },
+      { dispatch: false },
+    );
+  }
+
+  private async removeCopies(sessions: Session[]): Promise<void> {
+    const runJob = (deviceId: string, job: WorkerJob): Promise<WorkerJobResult> =>
+      this.workerHub.dispatchJob(deviceId || 'auto', job);
+    for (const session of sessions) await removeTaskWorkspace(runJob, session);
+  }
+
+  /* ----------------------------------------------------------------------
+   * Main bot: hears everything the user says and hands it to the right place
+   * -------------------------------------------------------------------- */
+
+  private async tellMainBot(
+    sessionId: string,
+    channelId: string,
+    input: TurnInput,
+    awaitWork: boolean,
+  ): Promise<TurnResult> {
+    // Once it is answering, new words get an answer of their own
+    const answering = this.activeTurns.get(sessionId)?.text.trim();
+    const heard = this.heardByMain.get(sessionId);
+    if (heard && !answering && (await this.steer(sessionId, input))) {
+      heard.push(input);
+      await this.recordUserWords(sessionId, input);
+      return { ok: true };
+    }
+    return this.lanes.submit(sessionId, input, (inputs) =>
+      this.runMainBotTurn(sessionId, channelId, inputs, awaitWork),
+    );
+  }
+
+  private async runMainBotTurn(
+    sessionId: string,
+    channelId: string,
+    inputs: TurnInput[],
+    awaitWork: boolean,
+  ): Promise<TurnResult> {
+    const heard = [...inputs];
+    this.heardByMain.set(sessionId, heard);
+    for (const said of inputs) await this.recordUserWords(sessionId, said);
+    const input = joinInputs(inputs);
+    const context = resolveChannelContext({
+      snapshot: this.kernel.getSnapshot(),
+      channelId,
+      overrideProjectId: input.projectOverride,
+    });
+    const say = (text: string): Promise<unknown> =>
+      this.kernel.commitEvent(
+        {
+          type: 'chat.message.created',
+          actor: { kind: 'bot', id: 'main', name: context.botName },
+          entityType: 'chat',
+          entityId: channelId,
+          payload: { channelId, k: 'bot', time: shortNow(), text },
+        },
+        { dispatch: false },
+      );
+    const ask = (prompt: string, attachments?: MessageAttachment[]): Promise<TurnResult> =>
+      this.trackInFlight(
+        this.executeSessionTurn(sessionId, {
+          ...input,
+          prompt,
+          context: {
+            ...input.context,
+            attachments,
+            systemPromptOverride: `${MAIN_BOT_SYSTEM_PROMPT}\n\n${context.systemPrompt}`,
+            sandboxOverride: 'workspace-write',
+          },
+        }),
+      );
+
+    try {
+      const turn = await ask(
+        `【当前状态】\n${context.liveContext || '还没有项目和线程。'}\n\n【用户消息】\n${input.prompt}`,
+        input.context?.attachments,
+      );
+      if (turn.aborted) return turn;
+      if (!turn.ok) {
+        await say(turn.error || '主 Bot 执行失败，请检查 Coding Agent 登录与连接状态。');
+        return turn;
+      }
+
+      const reply = parseMainBotReply(turn.text ?? '');
+      const actions = [...reply.actions];
+      const words = reply.text.replace(/<(dispatch_thread|thread_message)>[\s\S]*$/i, '').trim();
+      if (words || (actions.length === 0 && reply.broken === 0)) await say(words || '已收到。');
+      if (reply.broken > 0) {
+        const again = await ask(
+          '你上一条回复里有标签不是合法 JSON，没有生效。只重新输出那些没生效的标签，不要说别的。',
+        );
+        if (again.aborted) return again;
+        actions.push(...parseMainBotReply(again.text ?? '').actions);
+      }
+
+      const userText = heard
+        .map((i) => i.prompt)
+        .filter(Boolean)
+        .join('\n\n');
+      const attachments = heard.flatMap((i) => i.context?.attachments ?? []);
+      const work: Promise<TurnResult>[] = [];
+      for (const action of actions) {
+        work.push(
+          ...(await this.carryOut(action, { channelId, userText, attachments, actor: input.actor })),
+        );
+      }
+      if (awaitWork) await Promise.all(work);
+      return turn;
+    } finally {
+      this.heardByMain.delete(sessionId);
+    }
+  }
+
+  private async recordUserWords(sessionId: string, input: TurnInput): Promise<void> {
+    const attachments = input.context?.attachments ?? [];
+    await this.kernel.commitEvent(
+      {
+        type: 'transcript.entry.appended',
+        actor: input.actor,
+        entityType: 'transcript',
+        entityId: sessionId,
+        payload: {
+          sessionId,
+          state: '思考中',
+          item: {
+            id: slugId('tr-user'),
+            k: 'user',
+            text: input.prompt,
+            ...(attachments.length > 0 ? { attachments } : {}),
+          },
+        },
+      },
+      { dispatch: false },
+    );
+  }
+
+  /** Does one thing the main bot decided. Returns the work it started. */
+  private async carryOut(
+    action: MainBotAction,
+    said: {
+      channelId: string;
+      userText: string;
+      attachments: MessageAttachment[];
+      actor: EventActor;
+    },
+  ): Promise<Promise<TurnResult>[]> {
+    const { channelId, userText, attachments, actor } = said;
+    let directive: ParsedDispatchThreadDirective;
+    if (action.kind === 'message') {
+      const thread = this.kernel.getSnapshot().threads.find((t) => t.id === action.threadId);
+      if (thread) {
+        await this.kernel.commitEvent(
+          {
+            type: 'chat.message.created',
+            actor: { kind: 'bot', id: 'main', name: '主 Bot' },
+            entityType: 'chat',
+            entityId: channelId,
+            payload: {
+              channelId,
+              k: 'fork',
+              task: thread.id,
+              text: `已转给 ${thread.id} ${thread.title}`,
+              time: shortNow(),
+            },
+          },
+          { dispatch: false },
+        );
+        const { done } = await this.followUpThread(thread, action.text, attachments, actor);
+        return [done];
+      }
+      // The thread is gone, the request isn't
+      directive = {
+        title: action.text.replace(/\s+/g, ' ').slice(0, 24),
+        category: 'general',
+        ruleId: 'backend',
+        prompt: action.text,
+        summary: [],
+      };
+    } else {
+      directive = action.directive;
+    }
+
+    const dispatched = await this.routerBot.dispatchStructuredThread(
+      this.kernel.getKernelContext(),
+      {
+        channelId,
+        userText,
+        attachments,
+        directive,
+        nowTime: shortNow(),
+        actor,
+        autoDispatch: false,
+      },
+    );
+    if (!this.autoDispatchJobs || !dispatched.sessionId) return [];
+    const startedAt = new Date().toISOString();
+    this.emitTurnStatus({
+      sessionId: dispatched.sessionId,
+      channelId,
+      phase: 'queued',
+      detail: `已派发至线程 ${dispatched.threadId}，正在启动执行…`,
+      model: dispatched.model,
+      effort: dispatched.effort,
+      startedAt,
+    });
+    const done = this.runSessionTurn(
+      dispatched.sessionId,
+      directive.prompt,
+      actor,
+      dispatched.projectId ?? undefined,
+      true,
+      dispatched.effort,
+      { channelId, startedAt, ...(attachments.length > 0 ? { attachments } : {}) },
+    );
+    void done.catch(() => undefined);
+    return [done];
   }
 }

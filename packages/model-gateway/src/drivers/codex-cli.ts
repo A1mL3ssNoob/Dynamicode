@@ -2,6 +2,7 @@ import {
   DYNAMICODE_VERSION,
   type CliProviderAdapter,
   type CliProviderCapabilities,
+  type CliSteerInput,
   type CliStreamChunk,
   type CliTurnAttachment,
   type CliTurnRequest,
@@ -1064,6 +1065,12 @@ export class CodexCliDriver implements CliProviderAdapter {
     return this.runViaExecJson(caps.binaryPath, req, onChunk, signal);
   }
 
+  private readonly steerable = new Map<string, (input: CliSteerInput) => Promise<boolean>>();
+
+  async steer(sessionId: string, input: CliSteerInput): Promise<boolean> {
+    return (await this.steerable.get(sessionId)?.(input)) ?? false;
+  }
+
   private async runViaAppServer(
     binaryPath: string,
     req: CliTurnRequest,
@@ -1216,7 +1223,28 @@ export class CodexCliDriver implements CliProviderAdapter {
         (typeof turnObj?.id === 'string' && turnObj.id) ||
         undefined;
 
-      await turnDonePromise;
+      const steer = async (input: CliSteerInput): Promise<boolean> => {
+        const params = await buildCodexAppServerTurnParamsAsync(
+          { ...req, handoffPacket: undefined, ...input, attachments: input.attachments },
+          threadId!,
+        );
+        return runtime!
+          .sendRequest(
+            'turn/steer',
+            { threadId, input: params.input, expectedTurnId: turnId },
+            10_000,
+          )
+          .then(
+            () => true,
+            () => false,
+          );
+      };
+      if (turnId) this.steerable.set(req.sessionId, steer);
+      try {
+        await turnDonePromise;
+      } finally {
+        if (this.steerable.get(req.sessionId) === steer) this.steerable.delete(req.sessionId);
+      }
 
       const endMs = Date.now();
       const usage = usageRaw

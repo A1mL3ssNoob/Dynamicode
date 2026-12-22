@@ -44,6 +44,7 @@ import {
   gitWorktreeCreate,
   gitWorktreeRemove,
 } from './primitives/git.js';
+import { listWorkspaceChanges, prepareWorkspace, removeWorkspace } from './primitives/workspace.js';
 
 export type WorkerConnectionState =
   | 'idle'
@@ -125,6 +126,8 @@ export interface WorkerDaemonOptions {
   logger?: WorkerLogger;
   onStateChange?: (state: WorkerConnectionState) => void;
   env?: NodeJS.ProcessEnv;
+  /** Dynamicode's data folder, where tasks get their own copy of the code */
+  home?: string;
 }
 
 export interface ExecuteJobHooks {
@@ -224,6 +227,7 @@ export class WorkerDaemon {
   readonly hubUrl: string;
   private readonly token?: string;
   private readonly defaultCwd: string;
+  private readonly home?: string;
   private readonly reconnectInitialDelayMs: number;
   private readonly reconnectMaxDelayMs: number;
   private readonly heartbeatIntervalMs: number;
@@ -252,6 +256,7 @@ export class WorkerDaemon {
     this.hubUrl = options.hubUrl ?? envCfg.hubUrl;
     this.token = options.token ?? envCfg.token;
     this.defaultCwd = path.resolve(options.defaultCwd ?? envCfg.defaultCwd);
+    this.home = options.home ?? (options.env ?? process.env).DYNAMIC_HOME;
     this.reconnectInitialDelayMs = Math.max(50, options.reconnectInitialDelayMs ?? 1000);
     this.reconnectMaxDelayMs = Math.max(
       this.reconnectInitialDelayMs,
@@ -932,6 +937,46 @@ export class WorkerDaemon {
             });
           }
 
+          return this.finishResult(job.id, data.ok, data, data.error, startMs);
+        }
+
+        case 'cli.steer': {
+          const sessionId = readString(p, 'sessionId') ?? job.sessionId;
+          if (!sessionId) throw new Error('cli.steer requires a sessionId');
+          const taken = await this.cliRunner.steerSession(sessionId, {
+            prompt: typeof p.prompt === 'string' ? p.prompt : '',
+            ...(Array.isArray(p.attachments)
+              ? { attachments: z.array(CliTurnAttachmentSchema).parse(p.attachments) }
+              : {}),
+          });
+          return this.finishResult(
+            job.id,
+            taken,
+            undefined,
+            taken ? undefined : '没有正在进行的执行可以接收这条消息',
+            startMs,
+          );
+        }
+
+        case 'workspace.prepare': {
+          const data = await prepareWorkspace({
+            taskId: readString(p, 'taskId') ?? job.threadId ?? job.id,
+            branch: readString(p, 'branch'),
+            repo: readString(p, 'repo'),
+            localPath: job.repoPath,
+            reopen: readOptionalBoolean(p, 'reopen'),
+            home: this.home,
+          });
+          return this.finishResult(job.id, data.ok, data, data.error, startMs);
+        }
+
+        case 'workspace.changes': {
+          const data = await listWorkspaceChanges(repoRoot, readString(p, 'baseCommit'));
+          return this.finishResult(job.id, data.ok, data, data.error, startMs);
+        }
+
+        case 'workspace.remove': {
+          const data = await removeWorkspace(repoRoot, this.home);
           return this.finishResult(job.id, data.ok, data, data.error, startMs);
         }
 

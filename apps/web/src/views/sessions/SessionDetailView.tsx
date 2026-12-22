@@ -64,7 +64,6 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
     dispatchAction,
     showToast,
     sessionViewOverrides,
-    streamingChunks,
     turnStates,
     startOptimisticTurn,
     failOptimisticTurn,
@@ -106,6 +105,13 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
 
   const transcript = session ? (snapshot.transcripts[session.id] ?? []) : [];
 
+  const trackedTurn = session ? turnStates[session.id] : undefined;
+
+  const { showScrollToBottom, scrollToBottom, pinToBottom, release } = useSmartAutoScroll(
+    scrollRef,
+    session?.id ?? '',
+  );
+
   // Jump & flash target ask card if navigated from ThreadDetailView ("会话原文")
   useEffect(() => {
     if (!chatUi.jumpToId || !session) return;
@@ -114,6 +120,7 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
     const sc = scrollRef.current;
     patchChatUiState({ locatedId: targetId, jumpToId: null });
     if (el && sc) {
+      release();
       const top =
         sc.scrollTop +
         el.getBoundingClientRect().top -
@@ -124,24 +131,7 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
       void el.offsetWidth;
       el.classList.add('flash');
     }
-  }, [chatUi.jumpToId, session]);
-
-  const liveStream = session ? streamingChunks?.[session.id] : undefined;
-  const liveStreamLen =
-    (liveStream?.text?.length ?? 0) +
-    (liveStream?.thinking?.length ?? 0) +
-    (liveStream?.tools?.length ?? 0) * 16 +
-    (liveStream?.tools?.reduce((acc, t) => acc + (t.out?.length ?? 0) + (t.running ? 1 : 0), 0) ?? 0);
-
-  const trackedTurn = session ? turnStates[session.id] : undefined;
-  const turnPhaseKey = trackedTurn ? `${trackedTurn.phase}:${trackedTurn.updatedAt}` : '';
-  const scrollTriggerKey = `${transcript.length}:${ui.typingSessionId ?? ''}:${liveStreamLen}:${turnPhaseKey}`;
-
-  const { showScrollToBottom, scrollToBottom, pinToBottom } = useSmartAutoScroll(
-    scrollRef,
-    chatUi.jumpToId ? '' : scrollTriggerKey,
-    session?.id ?? '',
-  );
+  }, [chatUi.jumpToId, session, release]);
 
   if (!session) {
     return (
@@ -256,12 +246,15 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
           ? '[图片]'
           : `[附件] ${attachments[0].name}`
         : '');
-    startOptimisticTurn(session.id, {
-      sessionId: session.id,
-      prompt: optimisticLabel,
-      model: session.model,
-      effort: currentEffort,
-    });
+    const running = isTurnActive(trackedTurn?.phase);
+    if (!running) {
+      startOptimisticTurn(session.id, {
+        sessionId: session.id,
+        prompt: optimisticLabel,
+        model: session.model,
+        effort: currentEffort,
+      });
+    }
     patchSessionUiState({ typingSessionId: session.id });
     try {
       const res = await dispatchAction('session.send', {
@@ -270,7 +263,7 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
         effort: currentEffort,
         ...(attachments && attachments.length > 0 ? { attachments } : {}),
       });
-      if (!res.ok) {
+      if (!res.ok && !running) {
         failOptimisticTurn(session.id, res.error || '发送失败，请检查引擎连接');
       }
     } finally {
@@ -424,7 +417,12 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
         )}
       </div>
 
-      <JumpScrubber sessionId={session.id} items={transcript} scrollRef={scrollRef} />
+      <JumpScrubber
+        sessionId={session.id}
+        items={transcript}
+        scrollRef={scrollRef}
+        onJump={release}
+      />
 
       {isPaused && (
         <div

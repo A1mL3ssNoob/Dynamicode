@@ -155,8 +155,19 @@ export const CliTurnResultSchema = z.object({
 });
 export type CliTurnResult = z.infer<typeof CliTurnResultSchema>;
 
+/** Something the user says while a turn is already running. */
+export interface CliSteerInput {
+  prompt: string;
+  attachments?: CliTurnAttachment[];
+}
+
 export interface CliProviderAdapter {
   readonly provider: CliProviderKind;
+  /**
+   * Hands a message to the turn running for this session without interrupting it. Resolves to
+   * false when there is no such turn, or it can no longer take one: the caller then starts a new turn.
+   */
+  steer?(sessionId: string, input: CliSteerInput): Promise<boolean>;
   probe(): Promise<CliProviderCapabilities>;
   runTurn(
     req: CliTurnRequest,
@@ -171,6 +182,10 @@ export interface CliProviderAdapter {
 
 export const WorkerJobKindSchema = z.enum([
   'cli.turn',
+  'cli.steer',
+  'workspace.prepare',
+  'workspace.changes',
+  'workspace.remove',
   'fs.read',
   'fs.patch',
   'git.worktreeCreate',

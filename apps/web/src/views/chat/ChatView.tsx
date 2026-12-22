@@ -17,6 +17,7 @@ import {
   WaitingDots,
 } from '../../components/TurnStatusPill';
 import { useApp } from '../../store/AppContext';
+import { mainSessionOf, visibleText } from '../../store/liveStreams';
 import type { ClientTurnState } from '../../types/view-context';
 import { useWindowVisible } from '../../utils/unread';
 import { useSmartAutoScroll } from '../../utils/useSmartAutoScroll';
@@ -49,11 +50,10 @@ const TaskMessageCard: React.FC<{
   msg: Extract<ChatMessage, { k: 'task' }>;
   snapshot: WorkspaceSnapshot;
 }> = ({ msg, snapshot }) => {
-  const { navigate, getModelName } = useApp();
+  const { navigate, getModelName, streamingChunks } = useApp();
   const thread = getThreadById(msg.task, snapshot);
   if (!thread) return null;
 
-  const approval128 = snapshot.approvals['ap-128'];
 
   return (
     <div className="card task-card">
@@ -67,7 +67,7 @@ const TaskMessageCard: React.FC<{
           </span>
           <span className="muted ellipsis">
             {getThreadWho(thread, snapshot, getModelName)} ·{' '}
-            {getThreadNow(thread.id, snapshot, getModelName)}
+            {getThreadNow(thread.id, snapshot, getModelName, streamingChunks)}
           </span>
         </div>
         <StatusBadge status={thread.status} />
@@ -77,9 +77,6 @@ const TaskMessageCard: React.FC<{
         {msg.steps.map((step, idx) => {
           let st = step.status;
           if (thread.status === 'done') st = 'done';
-          if (thread.id === 'T-139' && approval128?.state === 'rejected' && st === 'wait') {
-            st = 'run';
-          }
           return (
             <div key={idx} className={`step ${st}`}>
               <span className="si">
@@ -100,35 +97,14 @@ const TaskMessageCard: React.FC<{
       </div>
 
       <div className="tc-foot">
-        {thread.id === 'T-139' ? (
-          <>
-            <button
-              type="button"
-              className="btn"
-              onClick={() => navigate('#/proto/p/login')}
-            >
-              <Icon name="eye" size="sm" />
-              查看原型
-            </button>
-            <button
-              type="button"
-              className="btn ghost"
-              onClick={() => navigate(`#/task/${thread.id}`)}
-            >
-              查看线程
-              <Icon name="right" size="xs" />
-            </button>
-          </>
-        ) : (
-          <button
-            type="button"
-            className="btn"
-            onClick={() => navigate(`#/task/${thread.id}`)}
-          >
-            <Icon name="fork" size="sm" />
-            查看线程
-          </button>
-        )}
+        <button
+          type="button"
+          className="btn"
+          onClick={() => navigate(`#/task/${thread.id}`)}
+        >
+          <Icon name="fork" size="sm" />
+          查看线程
+        </button>
         <div className="grow" />
         <div style={{ width: 120 }}>
           <Meter
@@ -239,14 +215,14 @@ const DispatchMessageCard: React.FC<{
   msg: Extract<ChatMessage, { k: 'dispatch' }>;
   snapshot: WorkspaceSnapshot;
 }> = ({ msg, snapshot }) => {
-  const { navigate, openKeys, toggleOpenKey, getModelName } = useApp();
+  const { navigate, openKeys, toggleOpenKey, getModelName, streamingChunks } = useApp();
   const thread = getThreadById(msg.task, snapshot);
   const brief = snapshot.dispatchBriefs[msg.task];
   const openKey = `dp-${msg.task}`;
   const isOpen = !!openKeys[openKey];
 
   const dot = getThreadDot(msg.task, snapshot);
-  const nowText = getThreadNow(msg.task, snapshot, getModelName);
+  const nowText = getThreadNow(msg.task, snapshot, getModelName, streamingChunks);
   const project = getThreadProject(thread, snapshot);
 
   const workerDesc = !thread
@@ -350,6 +326,14 @@ const ScheduleMessageCard: React.FC<{
 
 /* ------------------------------------------------------------- ChatView */
 
+interface PendingMessage {
+  id: string;
+  channelId: string;
+  text: string;
+  /** Number of messages in the channel when it was sent */
+  after: number;
+}
+
 export interface ChatViewProps {
   channelId: string;
   snapshot: WorkspaceSnapshot;
@@ -375,9 +359,7 @@ export const ChatView: React.FC<ChatViewProps> = ({ channelId, snapshot }) => {
   } = useApp();
   const ui = useChatUiState();
   const scrollRef = useRef<HTMLDivElement>(null);
-  const [dispatchedSessionByChannel, setDispatchedSessionByChannel] = useState<
-    Record<string, string>
-  >({});
+  const [sending, setSending] = useState<PendingMessage[]>([]);
 
   const channel = getChannelById(channelId, snapshot) ?? snapshot.channels[0];
   const activeId = channel?.id ?? 'main';
@@ -390,36 +372,25 @@ export const ChatView: React.FC<ChatViewProps> = ({ channelId, snapshot }) => {
 
   const turnKey = `channel:${activeId}`;
   const rawChannelTurn = turnStates[turnKey];
-  const linkedSessionId =
-    (rawChannelTurn && rawChannelTurn.sessionId && !rawChannelTurn.sessionId.startsWith('channel:')
-      ? rawChannelTurn.sessionId
-      : undefined) ?? dispatchedSessionByChannel[activeId];
+  const mainSessionId = mainSessionOf(activeId);
   const channelTurnState: ClientTurnState | undefined = rawChannelTurn
     ? {
         ...rawChannelTurn,
         model: rawChannelTurn.model ? getModelName(rawChannelTurn.model) : undefined,
       }
     : undefined;
-  const turnPhaseKey = channelTurnState
-    ? `${channelTurnState.phase}:${channelTurnState.updatedAt}`
-    : '';
-  const chatLiveStream =
-    (linkedSessionId ? streamingChunks[linkedSessionId] : undefined) ??
-    (activeId === 'main' ? streamingChunks['main'] : undefined);
+  const running = Boolean(channelTurnState && isTurnActive(channelTurnState.phase));
+  const chatLiveStream = streamingChunks[mainSessionId];
+  const chatLiveText = visibleText(chatLiveStream?.text ?? '');
   const chatLiveTools = chatLiveStream?.tools ?? [];
   const hasChatLiveStream = Boolean(
     chatLiveStream &&
       (chatLiveStream.thinking.trim().length > 0 ||
         chatLiveTools.length > 0 ||
-        chatLiveStream.text.trim().length > 0),
+        chatLiveText.length > 0),
   );
   const waitingForTurn = isTurnWaiting(channelTurnState, chatLiveStream);
   const waitingForSend = ui.typingChannelId === activeId && !channelTurnState;
-  const chatLiveStreamLen =
-    (chatLiveStream?.text?.length ?? 0) +
-    (chatLiveStream?.thinking?.length ?? 0) +
-    chatLiveTools.length * 16 +
-    chatLiveTools.reduce((acc, t) => acc + (t.out?.length ?? 0) + (t.running ? 1 : 0), 0);
 
   // Everything that arrives while the conversation is on screen is read
   const windowVisible = useWindowVisible();
@@ -430,10 +401,8 @@ export const ChatView: React.FC<ChatViewProps> = ({ channelId, snapshot }) => {
     }
   }, [activeId, unreadCount, windowVisible, dispatchAction]);
 
-  const scrollTriggerKey = `${messages.length}:${ui.typingChannelId ?? ''}:${turnPhaseKey}:${chatLiveStreamLen}`;
   const { showScrollToBottom, scrollToBottom, pinToBottom } = useSmartAutoScroll(
     scrollRef,
-    scrollTriggerKey,
     activeId,
   );
 
@@ -446,13 +415,22 @@ export const ChatView: React.FC<ChatViewProps> = ({ channelId, snapshot }) => {
           ? '[图片]'
           : `[附件] ${attachments[0].name}`
         : '');
-    startOptimisticTurn(turnKey, {
-      sessionId: turnKey,
+    const pending: PendingMessage = {
+      id: `${Date.now()}-${Math.random()}`,
       channelId: activeId,
-      prompt: optimisticLabel,
-      model: snapshot.settings.mainModel || undefined,
-      effort: snapshot.settings.mainEffort,
-    });
+      text: optimisticLabel,
+      after: messages.length,
+    };
+    setSending((prev) => [...prev, pending]);
+    if (!running) {
+      startOptimisticTurn(turnKey, {
+        sessionId: turnKey,
+        channelId: activeId,
+        prompt: optimisticLabel,
+        model: snapshot.settings.mainModel || undefined,
+        effort: snapshot.settings.mainEffort,
+      });
+    }
     patchChatUiState({ typingChannelId: activeId });
     try {
       const res = await dispatchAction<{ sessionId?: string; threadId?: string }>('chat.send', {
@@ -461,29 +439,22 @@ export const ChatView: React.FC<ChatViewProps> = ({ channelId, snapshot }) => {
         ...(attachments && attachments.length > 0 ? { attachments } : {}),
       });
       if (!res.ok) {
-        failOptimisticTurn(turnKey, res.error || '发送失败，请检查引擎连接');
-      } else if (res.data?.sessionId) {
-        const sid = res.data.sessionId;
-        setDispatchedSessionByChannel((prev) => ({ ...prev, [activeId]: sid }));
-      } else {
-        // Synchronous direct answer / schedule creation already committed to snapshot
+        if (!running) failOptimisticTurn(turnKey, res.error || '发送失败，请检查引擎连接');
+      } else if (!res.data?.sessionId) {
+        // Answered on the spot; the message is in the snapshot already
         clearTurnState(turnKey);
       }
     } finally {
+      setSending((prev) => prev.filter((p) => p.id !== pending.id));
       patchChatUiState({ typingChannelId: null });
     }
   };
 
-  // Immediate 0ms optimistic user bubble if newly sent prompt hasn't landed in chatMessages yet
-  const lastChatMsg = messages[messages.length - 1];
-  const showOptimisticUser = Boolean(
-    channelTurnState?.optimisticPrompt &&
-      isTurnActive(channelTurnState.phase) &&
-      !(
-        lastChatMsg &&
-        lastChatMsg.k === 'user' &&
-        lastChatMsg.text.trim() === channelTurnState.optimisticPrompt.trim()
-      ),
+  // Shown the moment they are sent, until the real message is there
+  const notYetThere = sending.filter(
+    (p) =>
+      p.channelId === activeId &&
+      !messages.slice(p.after).some((m) => m.k === 'user' && (m.text.trim() || p.text) === p.text),
   );
 
   if (!channel) {
@@ -622,11 +593,11 @@ export const ChatView: React.FC<ChatViewProps> = ({ channelId, snapshot }) => {
             }
           })}
 
-          {showOptimisticUser && channelTurnState?.optimisticPrompt && (
-            <div className="msg-user" style={{ opacity: 0.78 }}>
-              {channelTurnState.optimisticPrompt}
+          {notYetThere.map((p) => (
+            <div key={p.id} className="msg-user" style={{ opacity: 0.78 }}>
+              {p.text}
             </div>
-          )}
+          ))}
 
           {(hasChatLiveStream || waitingForTurn || waitingForSend) && (
             <div className="msg-bot">
@@ -642,13 +613,13 @@ export const ChatView: React.FC<ChatViewProps> = ({ channelId, snapshot }) => {
               {chatLiveStream?.thinking && (
                 <LiveThinkingBlock
                   text={chatLiveStream.thinking}
-                  hasTextStarted={Boolean(chatLiveStream.text.trim())}
+                  hasTextStarted={chatLiveText.length > 0}
                 />
               )}
               {chatLiveTools.length > 0 && <LiveToolsList tools={chatLiveTools} />}
-              {chatLiveStream?.text && (
+              {chatLiveText && (
                 <div className="msg-text">
-                  <MarkdownText text={chatLiveStream.text} streaming />
+                  <MarkdownText text={chatLiveText} streaming />
                 </div>
               )}
               {waitingForTurn && channelTurnState && (
@@ -690,12 +661,8 @@ export const ChatView: React.FC<ChatViewProps> = ({ channelId, snapshot }) => {
             ? `给 ${botDisplayName} 发消息`
             : `在「${channel.name}」里发消息`
         }
-        isRunning={Boolean(channelTurnState && isTurnActive(channelTurnState.phase))}
-        onStop={
-          linkedSessionId
-            ? () => void dispatchAction('session.stop', { id: linkedSessionId })
-            : () => clearTurnState(turnKey)
-        }
+        isRunning={running}
+        onStop={() => void dispatchAction('session.stop', { id: mainSessionId })}
         onSend={handleSend}
         renderBarLeft={({ openImagePicker, openFilePicker }) => (
           <button

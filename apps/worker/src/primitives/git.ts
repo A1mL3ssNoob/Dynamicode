@@ -107,7 +107,7 @@ export interface GitCommitResult {
 
 const DEFAULT_GIT_TIMEOUT_MS = 30_000;
 
-function runGit(
+export function runGit(
   cwd: string,
   args: string[],
   options: { timeoutMs?: number; env?: NodeJS.ProcessEnv; maxBuffer?: number } = {},
@@ -384,7 +384,7 @@ export async function gitDiff(
   };
 }
 
-async function branchExists(repoRoot: string, branch: string): Promise<boolean> {
+export async function branchExists(repoRoot: string, branch: string): Promise<boolean> {
   const res = await runGit(repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]);
   return res.ok;
 }

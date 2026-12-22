@@ -106,27 +106,17 @@ function asStringArray(value: unknown): string[] | undefined {
   return value.filter((item): item is string => typeof item === 'string');
 }
 
-/**
- * Deterministically formats an ISO timestamp into HH:MM (UTC) so replay never
- * depends on wall-clock time or local machine timezone.
- */
-function deterministicShortTime(isoTs: string): string {
-  const match = /T(\d{2}:\d{2})/.exec(isoTs);
-  if (match) return match[1];
-  return isoTs.slice(0, 16);
+/** Clock time of an event as the user's own clock showed it. */
+function localTime(isoTs: string): string {
+  const at = new Date(isoTs);
+  if (Number.isNaN(at.getTime())) return '00:00:00';
+  return [at.getHours(), at.getMinutes(), at.getSeconds()]
+    .map((n) => String(n).padStart(2, '0'))
+    .join(':');
 }
 
-function deterministicHmsTime(isoTs: string): string {
-  const match = /T(\d{2}:\d{2}:\d{2})/.exec(isoTs);
-  if (match) return match[1];
-  return '00:00:00';
-}
-
-function deterministicHour(isoTs: string): number | null {
-  const match = /T(\d{2}):/.exec(isoTs);
-  if (!match) return null;
-  const h = Number(match[1]);
-  return Number.isInteger(h) && h >= 0 && h <= 23 ? h : null;
+function localHour(isoTs: string): number {
+  return Number(localTime(isoTs).slice(0, 2));
 }
 
 function extractNumericSuffix(id: string, prefix: string): number | null {
@@ -233,7 +223,7 @@ function normalizeChatMessage(event: CanonicalEvent): ChatMessage {
 
   const k = asString(payload.k) ?? (event.actor.kind === 'user' ? 'user' : 'bot');
   const id = asString(payload.id) ?? `m-${event.seq}-${event.id}`;
-  const time = asString(payload.time) ?? deterministicShortTime(event.ts);
+  const time = asString(payload.time) ?? localTime(event.ts).slice(0, 5);
 
   switch (k) {
     case 'day':
@@ -594,7 +584,7 @@ function applyEventInPlace(
   event: CanonicalEvent,
 ): WorkspaceSnapshot {
   const payload = asRecord(event.payload);
-  const shortTime = deterministicShortTime(event.ts);
+  const shortTime = localTime(event.ts).slice(0, 5);
 
   switch (event.type) {
     /* ========================================================================
@@ -1002,6 +992,7 @@ function applyEventInPlace(
         effort: sanitizeReasoningEffort(raw.effort),
         providerSessionId: asString(raw.providerSessionId),
         cwd: asString(raw.cwd),
+        baseCommit: asString(raw.baseCommit),
       };
 
       const idx = state.sessions.findIndex((s) => s.id === id);
@@ -1078,6 +1069,8 @@ function applyEventInPlace(
             delete session.cwd;
           }
         }
+        const baseCommit = asString(payload.baseCommit);
+        if (baseCommit !== undefined) session.baseCommit = baseCommit;
       }
       break;
     }
@@ -2401,7 +2394,7 @@ function applyEventInPlace(
 
       const log: UsageRequestLog = {
         id: asString(raw.id) ?? event.entityId,
-        time: asString(raw.time) ?? deterministicHmsTime(event.ts),
+        time: asString(raw.time) ?? localTime(event.ts),
         session: asString(raw.session) ?? 'main',
         model,
         input,
@@ -2419,8 +2412,8 @@ function applyEventInPlace(
         state.usageLogs.length = MAX_USAGE_LOGS;
       }
 
-      const hour = asNumber(payload.hour) ?? deterministicHour(event.ts);
-      if (hour !== null && hour >= 0 && hour < state.hourlyTokensK.length) {
+      const hour = asNumber(payload.hour) ?? localHour(event.ts);
+      if (hour >= 0 && hour < state.hourlyTokensK.length) {
         const addedK = (input + output) / 1000;
         state.hourlyTokensK[hour] =
           Math.round((state.hourlyTokensK[hour] + addedK) * 100) / 100;

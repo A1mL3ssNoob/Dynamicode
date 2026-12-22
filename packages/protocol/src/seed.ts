@@ -11,7 +11,7 @@ import type {
 } from './domain.js';
 
 export const PROTOCOL_SCHEMA_VERSION = 1;
-export const DYNAMICODE_VERSION = '0.1.13';
+export const DYNAMICODE_VERSION = '0.1.14';
 
 export const DEFAULT_ORCHESTRATION_GUIDE = `一、分工
 · 权重由主 Bot 写：每类工作看哪几项评测、各占多少。
@@ -141,6 +141,13 @@ const DEFAULT_BOT_CONTEXT = {
  * What each kind of work is judged by. Only benchmarks the app really fetches belong here, mostly
  * from one board (LiveBench) so models are compared like for like.
  */
+/** How the main bot hands out work. Only it follows these; whoever does the work must not. */
+export const MAIN_BOT_DEFAULT_RULES: readonly string[] = [
+  '只调度，不自己写代码',
+  '无关的小问题直接回答',
+  '新需求开新线程，原话照抄',
+];
+
 export const DEFAULT_ROUTING_WEIGHTS: Record<string, Record<string, number>> = {
   backend: { lcb: 70, 'livebench-agent': 30 },
   front: { 'livebench-design': 70, lcb: 30 },
@@ -353,7 +360,7 @@ export function createEmptySeedState(): WorkspaceSnapshot {
         workStyle: { report: 'key' as const, tone: 'brief' as const, model: '' },
         context: { ...DEFAULT_BOT_CONTEXT, isolateOtherProjects: false },
         presets: [],
-        rules: ['只调度，不自己写代码', '无关的小问题直接回答', '新需求开新线程，原话照抄'],
+        rules: [...MAIN_BOT_DEFAULT_RULES],
         memories: [],
       },
     },

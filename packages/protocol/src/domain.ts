@@ -319,6 +319,8 @@ export const SessionSchema = z.object({
   effort: ReasoningEffortSchema.optional(),
   providerSessionId: z.string().optional(),
   cwd: z.string().optional(),
+  /** Commit its own copy of the code started from; set once that copy exists */
+  baseCommit: z.string().optional(),
 });
 export type Session = z.infer<typeof SessionSchema>;
 

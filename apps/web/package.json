@@ -7,7 +7,8 @@
     "dev": "vite --port 5175 --host 127.0.0.1",
     "build": "vite build",
     "preview": "vite preview --port 5175 --host 127.0.0.1",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
   },
   "dependencies": {
     "@dynamic/protocol": "workspace:*",

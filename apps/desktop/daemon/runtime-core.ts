@@ -165,6 +165,7 @@ export async function startDynamicodeDaemon(options: StartDaemonOptions): Promis
       workerName: workerEnv.workerName,
       repos: workerEnv.repos,
       defaultCwd,
+      home: homeDir,
       logger: {
         info: (msg) => console.log(`[dynamicode-worker] ${msg}`),
         warn: (msg) => console.warn(`[dynamicode-worker] ${msg}`),

@@ -238,6 +238,27 @@ function quoteCmdArg(arg: string): string {
   return `"${arg.replace(/"/g, '""')}"`;
 }
 
+/**
+ * What an npm-installed CLI's `.cmd` wrapper really starts. Going through cmd.exe would cut every
+ * argument at its first line break, and a system prompt has many.
+ */
+export function readNpmShim(cmdPath: string): { file: string; args: string[] } | undefined {
+  let script: string;
+  try {
+    script = fs.readFileSync(cmdPath, 'utf8');
+  } catch {
+    return undefined;
+  }
+  const target = /"%(?:~dp0|dp0%)\\([^"]+\.(?:[cm]?js|exe))"\s+%\*/i.exec(script)?.[1];
+  if (!target) return undefined;
+  const dir = path.dirname(cmdPath);
+  const file = path.join(dir, target);
+  if (!fs.existsSync(file)) return undefined;
+  if (/\.exe$/i.test(file)) return { file, args: [] };
+  const ownNode = path.join(dir, 'node.exe');
+  return { file: fs.existsSync(ownNode) ? ownNode : 'node', args: [file] };
+}
+
 export function terminateChildProcess(
   child: ChildProcess,
   platform: NodeJS.Platform = process.platform,
@@ -304,9 +325,12 @@ export function spawnCliProcess(
   }
 
   let child: ChildProcess;
-  if (platform === 'win32' && (ext === '.cmd' || ext === '.bat')) {
+  const viaCmd = platform === 'win32' && (ext === '.cmd' || ext === '.bat');
+  const shim = viaCmd ? readNpmShim(binaryPath) : undefined;
+  if (viaCmd && !shim) {
     const comspec = mergedEnv.ComSpec ?? 'cmd.exe';
-    const cmdLine = [quoteCmdArg(binaryPath), ...args.map(quoteCmdArg)].join(' ');
+    // cmd.exe drops the first and last quote of what follows /s /c
+    const cmdLine = `"${[quoteCmdArg(binaryPath), ...args.map(quoteCmdArg)].join(' ')}"`;
     child = spawn(comspec, ['/d', '/s', '/c', cmdLine], {
       cwd: options.cwd,
       env: mergedEnv,
@@ -315,7 +339,7 @@ export function spawnCliProcess(
       windowsVerbatimArguments: true,
     });
   } else {
-    child = spawn(binaryPath, args, {
+    child = spawn(shim?.file ?? binaryPath, [...(shim?.args ?? []), ...args], {
       cwd: options.cwd,
       env: mergedEnv,
       stdio: ['pipe', 'pipe', 'pipe'],

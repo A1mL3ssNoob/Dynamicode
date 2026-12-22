@@ -192,6 +192,10 @@ export interface StreamingChunkState {
   text: string;
   activeTool?: string;
   tools: LiveToolStep[];
+  /** Transcript items that already hold part of this and stay hidden until it ends */
+  held?: string[];
+  /** The transcript has all of it; only the chat still shows it, until its message arrives */
+  settled?: boolean;
 }
 
 export interface CommandResult<T = unknown> {

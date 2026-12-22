@@ -4,8 +4,6 @@ import { Icon } from '../../components/Icons';
 import { useApp } from '../../store/AppContext';
 import { uploadComposerFile } from './MessageAttachments';
 
-const STOP_LANDED_CLICK_GUARD_MS = 500;
-
 export interface ComposerAttachHelpers {
   openImagePicker: () => void;
   openFilePicker: () => void;
@@ -39,8 +37,7 @@ interface PendingAttachment {
  * Auto-sizing composer matching Prototype/app/views/chat.js `composer()` and tokens.css `.composer`.
  * Supports clipboard image/file paste, drag-and-drop, and hidden image/file pickers.
  * Enter submits, Shift+Enter inserts a newline, IME composition is respected.
- * While `isRunning && onStop`, the Send button transforms in-place into a Stop button,
- * with a 500ms landed-click guard so double-clicking Stop can never accidentally submit draft text.
+ * Sending is possible at any time. While something runs and nothing is typed, the button stops it.
  */
 export const ChatComposer: React.FC<ChatComposerProps> = ({
   draftKey,
@@ -62,8 +59,6 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   const imageInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const prevIsRunningRef = useRef<boolean>(isRunning);
-  const stopGuardUntilRef = useRef<number>(0);
   const dragCounterRef = useRef<number>(0);
   const previewUrlsRef = useRef<Set<string>>(new Set());
 
@@ -71,13 +66,8 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   const [dropActive, setDropActive] = useState<boolean>(false);
   const [pendingAtts, setPendingAtts] = useState<PendingAttachment[]>([]);
 
-  // 500ms landed-click guard when transitioning running -> idle
   useEffect(() => {
-    if (prevIsRunningRef.current && !isRunning) {
-      stopGuardUntilRef.current = Date.now() + STOP_LANDED_CLICK_GUARD_MS;
-      setStopping(false);
-    }
-    prevIsRunningRef.current = isRunning;
+    if (!isRunning) setStopping(false);
   }, [isRunning]);
 
   // Revoke any remaining object URLs on unmount
@@ -178,8 +168,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
     (value.trim().length > 0 || readyAttachments.length > 0) && !hasUploading && !disabled;
 
   const handleSubmit = () => {
-    if (Date.now() < stopGuardUntilRef.current) return;
-    if (!canSend || isRunning) return;
+    if (!canSend) return;
     const trimmed = value.trim();
     const attsToSend = readyAttachments.length > 0 ? [...readyAttachments] : undefined;
 
@@ -195,16 +184,13 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   const handleStopClick = () => {
     if (!onStop || stopping) return;
     setStopping(true);
-    stopGuardUntilRef.current = Date.now() + STOP_LANDED_CLICK_GUARD_MS;
     onStop();
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
-      if (!isRunning) {
-        handleSubmit();
-      }
+      handleSubmit();
     }
   };
 
@@ -264,7 +250,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
     }
   };
 
-  const showStop = Boolean(isRunning && onStop);
+  const showStop = Boolean(isRunning && onStop && !value.trim() && pendingAtts.length === 0);
   const resolvedBarLeft = renderBarLeft
     ? renderBarLeft({ openImagePicker, openFilePicker })
     : barLeft;

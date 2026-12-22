@@ -19,9 +19,9 @@ const ThreadRow: React.FC<{ thread: Thread; snapshot: WorkspaceSnapshot }> = ({
   thread,
   snapshot,
 }) => {
-  const { navigate, getModelName, openMenu } = useApp();
+  const { navigate, getModelName, openMenu, streamingChunks } = useApp();
   const dot = getThreadDot(thread.id, snapshot);
-  const nowText = getThreadNow(thread.id, snapshot, getModelName);
+  const nowText = getThreadNow(thread.id, snapshot, getModelName, streamingChunks);
   const who = getThreadWho(thread, snapshot, getModelName);
 
   return (
@@ -209,7 +209,7 @@ export const ChatRightPanel: React.FC<ChatRightPanelProps> = ({ snapshot }) => {
  * Compact thread strip rendered directly above the chat composer when the right panel is collapsed.
  */
 export const ThreadStrip: React.FC<{ snapshot: WorkspaceSnapshot }> = ({ snapshot }) => {
-  const { navigate, toggleRightPanel, getModelName } = useApp();
+  const { navigate, toggleRightPanel, getModelName, streamingChunks } = useApp();
   const asksCount = getPendingAsks(snapshot).length;
   const live = snapshot.threads
     .filter((t) => isThreadLive(t) && !t.archived)
@@ -230,7 +230,7 @@ export const ThreadStrip: React.FC<{ snapshot: WorkspaceSnapshot }> = ({ snapsho
         </button>
       )}
       {live.slice(0, 4).map((t) => {
-        const nowText = getThreadNow(t.id, snapshot, getModelName);
+        const nowText = getThreadNow(t.id, snapshot, getModelName, streamingChunks);
         const dot = getThreadDot(t.id, snapshot);
         return (
           <button

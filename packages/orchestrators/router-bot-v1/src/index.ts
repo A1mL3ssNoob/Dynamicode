@@ -1,5 +1,7 @@
 export * from './intent-router.js';
 export * from './context-handoff.js';
+export * from './task-result.js';
+export * from './worker-prompt.js';
 export * from './planner-scheduler.js';
 export * from './policy-gate.js';
 export * from './egress-filter.js';

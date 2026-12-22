@@ -1,4 +1,6 @@
 import { useSyncExternalStore } from 'react';
+import type { LiveStreams } from '../../store/liveStreams';
+import { formatToolDisplay } from '../../utils/toolFormat';
 import type {
   AskCard,
   AskKind,
@@ -162,6 +164,13 @@ export function getProjectById(
 ): Project | undefined {
   if (!id) return undefined;
   return snapshot.projects.find((p) => p.id === id);
+}
+
+export function getPullRequestUrl(thread: Thread, snapshot: WorkspaceSnapshot): string | undefined {
+  const repo = snapshot.projects.find((p) => p.id === thread.project)?.repo;
+  return thread.pr && repo && /^[\w.-]+\/[\w.-]+$/.test(repo)
+    ? `https://github.com/${repo}/pull/${thread.pr}`
+    : undefined;
 }
 
 export function getThreadById(id: string | undefined, snapshot: WorkspaceSnapshot): Thread | undefined {
@@ -427,10 +436,44 @@ export function getThreadWho(
   return modelId ? getModelName(modelId) : '未配置模型';
 }
 
+const STEP_WORDS: Record<string, string> = {
+  Read: '正在看',
+  Edit: '正在改',
+  Write: '正在写',
+  Search: '正在找',
+  Grep: '正在找',
+  Glob: '正在找',
+  List: '正在看',
+  Run: '正在运行',
+  Fetch: '正在看网页',
+};
+
+/** What the worker is busy with this second, from the live stream of its running session. */
+export function getThreadStep(
+  thread: Thread,
+  snapshot: WorkspaceSnapshot,
+  streams: LiveStreams,
+): string | undefined {
+  if (thread.status !== 'run') return undefined;
+  const session = getThreadSessions(thread.id, snapshot).find((s) => s.status === 'run');
+  const live = session && streams[session.id];
+  if (!live || live.settled) return undefined;
+  const tool = live.tools[live.tools.length - 1];
+  if (!tool) return '正在思考';
+  const { verb, arg } = formatToolDisplay(tool.verb, tool.arg);
+  // A folder path says nothing in one short line; the file name does
+  const isFile = ['Read', 'Edit', 'Write', 'List'].includes(verb);
+  const target = isFile ? arg.split(/[\\/]/).filter(Boolean).pop() : arg;
+  return [STEP_WORDS[verb] ?? '正在用', STEP_WORDS[verb] ? '' : verb, target]
+    .filter(Boolean)
+    .join(' ');
+}
+
 export function getThreadNow(
   threadId: string,
   snapshot: WorkspaceSnapshot,
   getModelName: (id: string) => string,
+  streams: LiveStreams,
 ): string {
   const t = getThreadById(threadId, snapshot);
   if (!t) return '';
@@ -444,7 +487,7 @@ export function getThreadNow(
     return why ? plainFailure(why) : '没跑完';
   }
   const last = tl[tl.length - 1];
-  return last?.title ?? '';
+  return getThreadStep(t, snapshot, streams) ?? last?.title ?? '';
 }
 
 export function getThreadDot(
