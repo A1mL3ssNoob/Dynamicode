@@ -12,6 +12,7 @@ import {
 } from '@dynamic/protocol';
 import {
   assertValidRepoRelativePath,
+  computeCpuPercentFromDeltas,
   detectLineEnding,
   discoverNodeCapabilities,
   execRun,
@@ -25,9 +26,14 @@ import {
   gitWorktreeRemove,
   normalizeLineEndings,
   normalizeToPosix,
+  parsePosixDfOutput,
+  parseWindowsLogicalDisksJson,
   PathTraversalError,
+  resetCpuSampleBaseline,
   resolveSafeRepoPath,
   resolveWorkerConfigFromEnv,
+  sampleDiskVolumes,
+  sampleSystemMetrics,
   toRepoRelativePosix,
   WorkerCliRunner,
   WorkerDaemon,
@@ -225,6 +231,37 @@ describe('primitives/fs: fsRead, fsPatch, fsGlob', () => {
     await expect(fsPatch(root, '../outside.txt', 'nope')).rejects.toThrow(PathTraversalError);
     await expect(fsGlob(root, '../**/*')).rejects.toThrow(PathTraversalError);
   });
+
+  it('writes atomically via temp file + rename without leaving .tmp artifacts and blocks symlink escapes', async () => {
+    const root = await createTempDir('dynamic-atomic-');
+    const outsideDir = await createTempDir('dynamic-outside-');
+    const outsideFile = path.join(outsideDir, 'secret.txt');
+    await fs.writeFile(outsideFile, 'top-secret\n', 'utf8');
+
+    // Atomic create + overwrite should leave zero stray .tmp files
+    await fsPatch(root, 'config.json', '{"version":1}\n');
+    await fsPatch(root, 'config.json', '{"version":2}\n');
+    const entries = await fs.readdir(root);
+    expect(entries).toEqual(['config.json']);
+    expect((await fsRead(root, 'config.json')).content).toBe('{"version":2}\n');
+
+    // Symlink / junction pointing outside repoRoot must be blocked by realpathSync check
+    const linkDir = path.join(root, 'escaped-dir');
+    let symlinkCreated = false;
+    try {
+      await fs.symlink(outsideDir, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
+      symlinkCreated = true;
+    } catch {
+      symlinkCreated = false;
+    }
+
+    if (symlinkCreated) {
+      await expect(fsRead(root, 'escaped-dir/secret.txt')).rejects.toThrow(PathTraversalError);
+      await expect(fsPatch(root, 'escaped-dir/secret.txt', 'overwrite')).rejects.toThrow(
+        PathTraversalError,
+      );
+    }
+  });
 });
 
 describe('primitives/git: status, diff, commit, worktree', () => {
@@ -299,14 +336,151 @@ describe('primitives/exec: cross-platform execRun', () => {
     expect(res.ok).toBe(false);
     expect(res.aborted).toBe(true);
   }, 15_000);
+
+  it('truncates multi-byte UTF-8 CJK output cleanly without garbled replacement characters', async () => {
+    const res = await execRun({
+      command: process.execPath,
+      args: ['-e', 'process.stdout.write("你好世界动态代码平台测试输出")'],
+      maxOutputBytes: 10, // 3 UTF-8 bytes per CJK char -> fits exactly 3 chars (9 bytes), not a broken 4th char
+    });
+    expect(res.ok).toBe(true);
+    expect(res.truncated).toBe(true);
+    expect(res.stdout).toBe('你好世');
+    expect(res.stdout).not.toContain('\uFFFD');
+  }, 15_000);
 });
 
-describe('capabilities: node discovery', () => {
-  it('discovers OS, arch, host metrics, and local CLIs cleanly without throwing', async () => {
+describe('capabilities: multi-disk parsing & node discovery', () => {
+  it('computes CPU usage percentage from delta ticks instead of cumulative boot average', () => {
+    // Cumulative since boot would be 1750 / 11000 = 16%, but delta is 750 / 1000 = 75%!
+    expect(
+      computeCpuPercentFromDeltas({ busy: 1000, total: 10_000 }, { busy: 1750, total: 11_000 }),
+    ).toBe(75);
+    expect(
+      computeCpuPercentFromDeltas({ busy: 5000, total: 20_000 }, { busy: 5000, total: 21_000 }),
+    ).toBe(0);
+    expect(
+      computeCpuPercentFromDeltas({ busy: 100, total: 500 }, { busy: 100, total: 500 }),
+    ).toBe(0);
+
+    resetCpuSampleBaseline();
+    const first = sampleSystemMetrics();
+    const second = sampleSystemMetrics();
+    expect(first.cpu).toBeGreaterThanOrEqual(0);
+    expect(first.cpu).toBeLessThanOrEqual(100);
+    expect(second.cpu).toBeGreaterThanOrEqual(0);
+    expect(second.cpu).toBeLessThanOrEqual(100);
+  });
+
+  it('parses Windows multi-drive JSON arrays and single-object responses accurately', () => {
+    const gb = 1024 ** 3;
+    // Multi-partition 3 TB Windows PC (unsorted input -> sorted by drive letter)
+    const multiJson = JSON.stringify([
+      {
+        DeviceID: 'E:',
+        VolumeName: 'Games',
+        Size: 1024 * gb,
+        FreeSpace: 400 * gb,
+      },
+      {
+        DeviceID: 'C:',
+        VolumeName: 'Windows',
+        Size: 512 * gb,
+        FreeSpace: 212 * gb,
+      },
+      {
+        DeviceID: 'D:',
+        VolumeName: '',
+        Size: 1536 * gb,
+        FreeSpace: 1000 * gb,
+      },
+      {
+        DeviceID: 'Z:',
+        VolumeName: 'EmptyCD',
+        Size: 0,
+        FreeSpace: 0,
+      },
+    ]);
+
+    const parsedMulti = parseWindowsLogicalDisksJson(multiJson);
+    expect(parsedMulti).not.toBeNull();
+    expect(parsedMulti!.diskGb).toEqual([1460, 3072]);
+    expect(parsedMulti!.diskVolumes).toEqual([
+      { mount: 'C:', label: 'Windows', usedGb: 300, totalGb: 512 },
+      { mount: 'D:', usedGb: 536, totalGb: 1536 },
+      { mount: 'E:', label: 'Games', usedGb: 624, totalGb: 1024 },
+    ]);
+
+    // Single-drive PowerShell ConvertTo-Json bare object response
+    const singleJson = JSON.stringify({
+      DeviceID: 'c:',
+      VolumeName: 'OS',
+      Size: 500 * gb,
+      FreeSpace: 125 * gb,
+    });
+    const parsedSingle = parseWindowsLogicalDisksJson(singleJson);
+    expect(parsedSingle).not.toBeNull();
+    expect(parsedSingle!.diskGb).toEqual([375, 500]);
+    expect(parsedSingle!.diskVolumes).toEqual([
+      { mount: 'C:', label: 'OS', usedGb: 375, totalGb: 500 },
+    ]);
+  });
+
+  it('parses POSIX df -kP output for Linux and macOS, filtering virtual mounts and deduplicating devices', () => {
+    const linuxDf = [
+      'Filesystem     1024-blocks      Used Available Capacity Mounted on',
+      'udev               8192000         0   8192000       0% /dev',
+      'tmpfs              1638400      2048   1636352       1% /run',
+      '/dev/nvme0n1p2   524288000 209715200 314572800      40% /',
+      '/dev/nvme0n1p2   524288000 209715200 314572800      40% /var/lib/docker',
+      '/dev/loop0          102400    102400         0     100% /snap/core/1',
+      '/dev/sda1       1048576000 314572800 734003200      30% /mnt/Data',
+      'overlay          524288000 209715200 314572800      40% /var/lib/docker/overlay2',
+    ].join('\n');
+
+    const parsedLinux = parsePosixDfOutput(linuxDf, 'linux');
+    expect(parsedLinux).not.toBeNull();
+    expect(parsedLinux!.diskGb).toEqual([500, 1500]);
+    expect(parsedLinux!.diskVolumes).toEqual([
+      { mount: '/', usedGb: 200, totalGb: 500 },
+      { mount: '/mnt/Data', label: 'Data', usedGb: 300, totalGb: 1000 },
+    ]);
+
+    const macDf = [
+      'Filesystem       1024-blocks      Used Available Capacity Mounted on',
+      '/dev/disk3s1s1     524288000  20971520 209715200      10% /',
+      'devfs                    200       200         0     100% /dev',
+      '/dev/disk3s5       524288000 280000000 209715200      57% /System/Volumes/Data',
+      '/dev/disk3s6       524288000   1048576 209715200       1% /System/Volumes/VM',
+      'map auto_home              0         0         0     100% /System/Volumes/Data/home',
+      '/dev/disk4s1      1048576000 419430400 629145600      40% /Volumes/External SSD',
+    ].join('\n');
+
+    const parsedMac = parsePosixDfOutput(macDf, 'darwin');
+    expect(parsedMac).not.toBeNull();
+    expect(parsedMac!.diskVolumes).toEqual([
+      { mount: '/', usedGb: 300, totalGb: 500 },
+      { mount: '/Volumes/External SSD', label: 'External SSD', usedGb: 400, totalGb: 1000 },
+    ]);
+    expect(parsedMac!.diskGb).toEqual([700, 1500]);
+  });
+
+  it('samples real local host disks and discovers OS, arch, host metrics, local CLIs, and real CLI auth status', async () => {
+    const diskAgg = await sampleDiskVolumes();
+    expect(diskAgg.diskGb[1]).toBeGreaterThan(0);
+    expect(diskAgg.diskGb[0]).toBeGreaterThanOrEqual(0);
+    expect(diskAgg.diskGb[0]).toBeLessThanOrEqual(diskAgg.diskGb[1]);
+    expect(diskAgg.diskVolumes.length).toBeGreaterThanOrEqual(1);
+    for (const vol of diskAgg.diskVolumes) {
+      expect(vol.mount.length).toBeGreaterThan(0);
+      expect(vol.totalGb).toBeGreaterThan(0);
+      expect(vol.usedGb).toBeGreaterThanOrEqual(0);
+    }
+
     const discovered = await discoverNodeCapabilities({
       workerId: 'test-node-1',
       workerName: 'Test Node',
-      cliTimeoutMs: 1500,
+      cliTimeoutMs: 2500,
       skipTailscale: true,
     });
 
@@ -319,7 +493,31 @@ describe('capabilities: node discovery', () => {
     expect(discovered.device.capabilities).toContain('exec');
     expect(discovered.device.mem[1]).toBeGreaterThan(0);
     expect(discovered.device.disk[1]).toBeGreaterThan(0);
-  }, 15_000);
+    expect(discovered.device.diskVolumes?.length).toBeGreaterThanOrEqual(1);
+
+    // Real CLI account status attached onto DeviceNode
+    expect(Array.isArray(discovered.cliAccounts)).toBe(true);
+    expect(discovered.device.cliAccounts).toEqual(discovered.cliAccounts);
+    const probedProviders = discovered.cliAccounts.map((a) => a.provider);
+    expect(probedProviders).toEqual(
+      expect.arrayContaining(['claude', 'codex', 'antigravity', 'github']),
+    );
+
+    // Unauthenticated probed AI CLIs must never be reported in cliProviders
+    for (const acc of discovered.cliAccounts) {
+      if (
+        acc.provider === 'claude' ||
+        acc.provider === 'codex' ||
+        acc.provider === 'antigravity'
+      ) {
+        if (acc.authenticated) {
+          expect(discovered.device.cliProviders).toContain(acc.provider);
+        } else {
+          expect(discovered.device.cliProviders).not.toContain(acc.provider);
+        }
+      }
+    }
+  }, 20_000);
 });
 
 describe('WorkerDaemon: WebSocket RPC dispatch, explicit sandbox opt-in, reconnect & env config', () => {
@@ -380,6 +578,7 @@ describe('WorkerDaemon: WebSocket RPC dispatch, explicit sandbox opt-in, reconne
       cliRunner,
       capabilitiesOptions: {
         skipTailscale: true,
+        skipCliAccounts: true,
         cliTimeoutMs: 1000,
       },
       transportFactory: () => {
@@ -394,14 +593,24 @@ describe('WorkerDaemon: WebSocket RPC dispatch, explicit sandbox opt-in, reconne
     const sock = sockets[0];
     sock.simulateOpen();
 
-    // 1. Registered capabilities with token
+    // 1. Registered capabilities with token & diskVolumes, plus heartbeat includes diskVolumes
     expect(sock.sent).toHaveLength(1);
     const regMsg = sock.sent[0];
     expect(regMsg.type).toBe('ws:worker.register');
     if (regMsg.type === 'ws:worker.register') {
       expect(regMsg.device.id).toBe('worker-test-node');
       expect(regMsg.token).toBe('tok-test-123');
+      expect(regMsg.device.diskVolumes?.length).toBeGreaterThanOrEqual(1);
     }
+
+    expect(daemon.sendHeartbeat()).toBe(true);
+    const hbMsg = sock.sent.find(
+      (m): m is Extract<WsClientMessage, { type: 'ws:worker.heartbeat' }> =>
+        m.type === 'ws:worker.heartbeat',
+    );
+    expect(hbMsg).toBeDefined();
+    expect(hbMsg!.disk[1]).toBeGreaterThan(0);
+    expect(hbMsg!.diskVolumes?.length).toBeGreaterThanOrEqual(1);
 
     // 2. Dispatch fs.read job
     sock.simulateServerMessage({
@@ -536,7 +745,7 @@ describe('WorkerDaemon: WebSocket RPC dispatch, explicit sandbox opt-in, reconne
       hubUrl: 'ws://127.0.0.1:5173/ws/worker',
       workerId: 'worker-term-node',
       defaultCwd: root,
-      capabilitiesOptions: { skipTailscale: true, cliTimeoutMs: 1000 },
+      capabilitiesOptions: { skipTailscale: true, skipCliAccounts: true, cliTimeoutMs: 1000 },
       transportFactory: () => {
         const sock = new MockWorkerSocket();
         sockets.push(sock);
@@ -616,6 +825,237 @@ describe('WorkerDaemon: WebSocket RPC dispatch, explicit sandbox opt-in, reconne
     const slowRes = await slowJobPromise;
     expect(slowRes.ok).toBe(false);
     expect((slowRes.data as { aborted: boolean }).aborted).toBe(true);
+
+    await daemon.stop();
+  }, 15_000);
+
+  it('aborts orphaned CLI jobs on WS disconnect, disposes drivers on stop, guards double start(), and emits ws:terminal.exit', async () => {
+    const root = await createTempDir('dynamic-hygiene-');
+    const sockets: MockWorkerSocket[] = [];
+    let cliSignalAborted = false;
+    let driverDisposed = false;
+
+    const slowCliDriver: CliProviderAdapter & { dispose(): void } = {
+      provider: 'claude',
+      probe: async () => ({
+        provider: 'claude',
+        installed: true,
+        supportsStreaming: true,
+        supportsResume: true,
+        supportsAcp: false,
+        defaultSandbox: 'workspace-write',
+      }),
+      runTurn: async (_req, _onChunk, signal) =>
+        new Promise((resolve) => {
+          const onAbort = (): void => {
+            cliSignalAborted = true;
+            resolve({ ok: false, text: '', error: 'aborted' });
+          };
+          if (signal?.aborted) {
+            onAbort();
+            return;
+          }
+          signal?.addEventListener('abort', onAbort, { once: true });
+        }),
+      dispose: () => {
+        driverDisposed = true;
+      },
+    };
+
+    const daemon = new WorkerDaemon({
+      hubUrl: 'ws://127.0.0.1:5173/ws/worker',
+      workerId: 'worker-hygiene-node',
+      defaultCwd: root,
+      reconnectInitialDelayMs: 50,
+      reconnectMaxDelayMs: 200,
+      heartbeatIntervalMs: 60_000,
+      cliRunner: new WorkerCliRunner({
+        gatewayOptions: { drivers: { claude: slowCliDriver } },
+      }),
+      capabilitiesOptions: { skipTailscale: true, skipCliAccounts: true, cliTimeoutMs: 1000 },
+      transportFactory: () => {
+        const sock = new MockWorkerSocket();
+        sockets.push(sock);
+        return sock;
+      },
+    });
+
+    // Guard double start() — second start() while connecting/connected must NOT open another socket
+    await daemon.start();
+    expect(sockets).toHaveLength(1);
+    const sock1 = sockets[0];
+    sock1.simulateOpen();
+    await daemon.start();
+    expect(sockets).toHaveLength(1);
+
+    // Verify natural shell exit emits ws:terminal.exit
+    const openRes = await daemon.executeJob({
+      id: 'job-term-exit-open',
+      kind: 'terminal.open',
+      repoPath: root,
+      payload: { ptyId: 'pty-exit-1' },
+    });
+    expect(openRes.ok).toBe(true);
+    const newline = process.platform === 'win32' ? '\r\n' : '\n';
+    await daemon.executeJob({
+      id: 'job-term-exit-cmd',
+      kind: 'terminal.input',
+      payload: { ptyId: 'pty-exit-1', data: `exit${newline}` },
+    });
+    await waitForCondition(
+      () => sock1.sent.some((m) => m.type === 'ws:terminal.exit' && m.ptyId === 'pty-exit-1'),
+      10_000,
+    );
+    const exitMsg = sock1.sent.find(
+      (m): m is Extract<WsClientMessage, { type: 'ws:terminal.exit' }> =>
+        m.type === 'ws:terminal.exit' && m.ptyId === 'pty-exit-1',
+    )!;
+    expect(exitMsg.exitCode).toBe(0);
+
+    // Start a long-running CLI job, then drop WS -> orphaned job MUST be aborted immediately!
+    sock1.simulateServerMessage({
+      type: 'ws:worker.job',
+      job: {
+        id: 'job-orphan-cli',
+        kind: 'cli.turn',
+        sessionId: 'sess-orphan',
+        repoPath: root,
+        payload: {
+          model: 'opus',
+          provider: 'claude',
+          prompt: 'Long running turn',
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    sock1.simulateDrop();
+    await waitForCondition(() => cliSignalAborted, 2000);
+    expect(cliSignalAborted).toBe(true);
+
+    // Reconnects automatically after disconnect
+    await waitForCondition(() => sockets.length === 2, 2000);
+
+    // Stopping daemon disposes native CLI driver cleanly
+    await daemon.stop();
+    expect(driverDisposed).toBe(true);
+    expect(daemon.getState()).toBe('stopped');
+  }, 20_000);
+
+  it('reconnects automatically when Hub stops responding to ws:ping (pong liveness timeout)', async () => {
+    const root = await createTempDir('dynamic-pong-');
+    const sockets: MockWorkerSocket[] = [];
+
+    const daemon = new WorkerDaemon({
+      hubUrl: 'ws://127.0.0.1:5173/ws/worker',
+      workerId: 'worker-pong-node',
+      defaultCwd: root,
+      reconnectInitialDelayMs: 50,
+      reconnectMaxDelayMs: 200,
+      heartbeatIntervalMs: 80,
+      capabilitiesOptions: { skipTailscale: true, skipCliAccounts: true, cliTimeoutMs: 1000 },
+      transportFactory: () => {
+        const sock = new MockWorkerSocket();
+        sockets.push(sock);
+        return sock;
+      },
+    });
+
+    await daemon.start();
+    expect(sockets).toHaveLength(1);
+    const sock1 = sockets[0];
+    sock1.simulateOpen();
+
+    // Send no ws:pong on sock1 -> daemon emits ws:ping, then force-closes sock1 (> 2.5 * 80ms) & opens sock2
+    await waitForCondition(() => sock1.sent.some((m) => m.type === 'ws:ping'), 2000);
+    await waitForCondition(() => sock1.closed && sockets.length === 2, 2000);
+    expect(sock1.closed).toBe(true);
+
+    // Verify ws:pong updates latency cleanly on the reconnected socket
+    const sock2 = sockets[1];
+    sock2.simulateOpen();
+    sock2.simulateServerMessage({ type: 'ws:pong', ts: new Date().toISOString() });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(daemon.getState()).toBe('connected');
+
+    await daemon.stop();
+    expect(daemon.getState()).toBe('stopped');
+  }, 15_000);
+
+  it('forwards cli.turn attachments cleanly and delegates prewarmProvider to native driver', async () => {
+    const root = await createTempDir('dynamic-att-');
+    let capturedAttachments: unknown;
+    let capturedPrompt: string | undefined;
+    let prewarmCalled = false;
+
+    const mockAntigravityDriver: CliProviderAdapter & { prewarm(): Promise<boolean> } = {
+      provider: 'antigravity',
+      probe: async () => ({
+        provider: 'antigravity',
+        installed: true,
+        supportsStreaming: true,
+        supportsResume: true,
+        supportsAcp: true,
+        defaultSandbox: 'workspace-write',
+      }),
+      prewarm: async () => {
+        prewarmCalled = true;
+        return true;
+      },
+      runTurn: async (req, onChunk) => {
+        capturedPrompt = req.prompt;
+        capturedAttachments = req.attachments;
+        onChunk({ kind: 'text', text: 'Reviewed attached screenshot.' });
+        onChunk({ kind: 'done', exitCode: 0 });
+        return { ok: true, text: 'Reviewed attached screenshot.', exitCode: 0 };
+      },
+    };
+
+    const cliRunner = new WorkerCliRunner({
+      gatewayOptions: {
+        drivers: { antigravity: mockAntigravityDriver },
+      },
+    });
+
+    expect(await cliRunner.prewarmProvider('antigravity')).toBe(true);
+    expect(prewarmCalled).toBe(true);
+
+    const daemon = new WorkerDaemon({
+      hubUrl: 'ws://127.0.0.1:5173/ws/worker',
+      workerId: 'worker-att-node',
+      defaultCwd: root,
+      cliRunner,
+      capabilitiesOptions: { skipTailscale: true, skipCliAccounts: true, cliTimeoutMs: 1000 },
+    });
+
+    const sampleAttachments = [
+      {
+        id: 'att-img-1.png',
+        kind: 'image' as const,
+        name: 'screenshot.png',
+        mimeType: 'image/png',
+        size: 128,
+        url: '/api/attachments/att-img-1.png',
+        path: path.join(root, 'screenshot.png'),
+        dataBase64: 'iVBORw0KGgo=',
+      },
+    ];
+
+    const res = await daemon.executeJob({
+      id: 'job-cli-attachments',
+      kind: 'cli.turn',
+      sessionId: 'sess-att-1',
+      repoPath: root,
+      payload: {
+        model: 'google/gemini-2.5-pro',
+        provider: 'antigravity',
+        prompt: '',
+        attachments: sampleAttachments,
+      },
+    });
+
+    expect(res.ok).toBe(true);
+    expect(capturedPrompt).toBe('');
+    expect(capturedAttachments).toEqual(sampleAttachments);
 
     await daemon.stop();
   }, 15_000);

@@ -9,19 +9,27 @@ import {
   StatusBadge,
   ToggleSwitch,
 } from '../../components/Primitives';
+import { getHubBaseUrl, isTauriRuntime } from '../../api/client';
 import { useApp } from '../../store/AppContext';
+import { formatElapsed, useElapsedSeconds } from './useElapsedSeconds';
 
 export interface DevicesViewProps {
   snapshot: WorkspaceSnapshot;
   deviceId?: string;
 }
 
-const CLI_BADGES: Array<{ id: string; label: string; provider?: string; tool?: string }> = [
-  { id: 'claude', label: 'claude (Claude Code)', provider: 'claude' },
-  { id: 'codex', label: 'codex (Codex CLI)', provider: 'codex' },
-  { id: 'gemini', label: 'gemini (Gemini CLI)', provider: 'gemini' },
-  { id: 'gh', label: 'gh (GitHub CLI)', tool: 'gh' },
+const AGENT_BADGES: Array<{ id: string; label: string; provider: 'claude' | 'antigravity' | 'codex' }> = [
+  { id: 'claude', label: 'Claude Code', provider: 'claude' },
+  { id: 'antigravity', label: 'Antigravity', provider: 'antigravity' },
+  { id: 'codex', label: 'Codex', provider: 'codex' },
 ];
+
+function formatDiskPair(usedGb: number, totalGb: number): string {
+  if (totalGb >= 1024) {
+    return `${(usedGb / 1024).toFixed(2)} / ${(totalGb / 1024).toFixed(2)} TB`;
+  }
+  return `${Math.round(usedGb)} / ${Math.round(totalGb)} GB`;
+}
 
 export const DevicesView: React.FC<DevicesViewProps> = ({ snapshot, deviceId }) => {
   const {
@@ -35,11 +43,15 @@ export const DevicesView: React.FC<DevicesViewProps> = ({ snapshot, deviceId }) 
     getModelName,
     setMobileListOpen,
     mobileListOpen,
+    desktopConfig,
+    connectionStatus,
   } = useApp();
 
   const [wakingId, setWakingId] = useState<string | null>(null);
   const [connectingId, setConnectingId] = useState<string | null>(null);
+  const [rescanningId, setRescanningId] = useState<string | null>(null);
   const [generatedCmdFor, setGeneratedCmdFor] = useState<Record<string, string>>({});
+  const rescanElapsed = useElapsedSeconds(rescanningId !== null);
 
   const devices = snapshot.devices;
   const active: DeviceNode | undefined =
@@ -143,6 +155,75 @@ export const DevicesView: React.FC<DevicesViewProps> = ({ snapshot, deviceId }) 
     if (res.ok && !res.toast) {
       showToast(`${dev.name} 已接入`);
     }
+  };
+
+  const renderRuntimeModeSection = () => {
+    const hubUrl = desktopConfig?.hubUrl || getHubBaseUrl();
+    const isRemote = desktopConfig
+      ? desktopConfig.mode === 'remote'
+      : Boolean(hubUrl && !/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(hubUrl));
+    const allowRemote = Boolean(desktopConfig?.allowRemote);
+    const inTauri = isTauriRuntime();
+    const statusKind =
+      connectionStatus === 'connected'
+        ? 'online'
+        : connectionStatus === 'offline'
+          ? 'offline'
+          : 'run';
+    const statusText =
+      connectionStatus === 'connected'
+        ? '引擎运行中'
+        : connectionStatus === 'offline'
+          ? '未连接'
+          : '连接中';
+
+    const desc = isRemote
+      ? `主节点：${desktopConfig?.remoteHubUrl || hubUrl || '远程 Hub'}${
+          desktopConfig?.connectWorkerInRemote ? ' · 本机同时作为执行节点加入协同' : ''
+        }`
+      : allowRemote
+        ? `本机内置 Hub 与执行节点已就绪，并允许其他设备接入协同（端口 ${desktopConfig?.port ?? 5173}）。`
+        : '单机即可完整使用全部功能，无需手动配置组网；需要在多台电脑间协同时随时可一键切换。';
+
+    return (
+      <div className="section">
+        <div className="section-head">
+          <span className="section-title">运行模式与多机协同</span>
+          <StatusBadge status={statusKind} label={statusText} />
+        </div>
+        <div className="rows">
+          <div className="r" style={{ paddingTop: 12, paddingBottom: 12 }}>
+            <div className="col grow" style={{ gap: 6 }}>
+              <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                <span
+                  className={`tag ${isRemote ? 'blue' : 'add'}`}
+                  style={{ fontWeight: 600 }}
+                >
+                  {isRemote ? '多机协同 · 已连接主节点' : '本机独立运行（默认 · 完全体）'}
+                </span>
+                {!isRemote && allowRemote && (
+                  <span className="tag mod">允许其他设备接入</span>
+                )}
+                {inTauri && desktopConfig?.daemonManaged && (
+                  <span className="tag">内置引擎托管</span>
+                )}
+              </div>
+              <span className="muted" style={{ fontSize: 13, lineHeight: 1.5 }}>
+                {desc}
+              </span>
+            </div>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => openModal('hubConfig')}
+            >
+              <Icon name="wifi" size="sm" />
+              切换运行模式 / 组网设置
+            </button>
+          </div>
+        </div>
+      </div>
+    );
   };
 
   const renderRoutingRulesSection = () => (
@@ -254,6 +335,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({ snapshot, deviceId }) 
         />
         <div className="main-body scroll">
           <div className="page narrow">
+            {renderRuntimeModeSection()}
             <div className="empty">
               <div className="serif">还没有接入 Worker 设备</div>
               <p>在本机或远程开发机上运行接入命令，即可将它注册为执行 Worker。</p>
@@ -342,7 +424,8 @@ export const DevicesView: React.FC<DevicesViewProps> = ({ snapshot, deviceId }) 
       <div className="main-body scroll">
         {active.status === 'offline' ? (
           <div className="page narrow">
-            <div className="empty" style={{ paddingTop: 44, paddingBottom: 24 }}>
+            {renderRuntimeModeSection()}
+            <div className="empty" style={{ paddingTop: 28, paddingBottom: 24 }}>
               <div className="serif" style={{ fontSize: 24 }}>
                 {active.name} 还没有接入
               </div>
@@ -385,6 +468,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({ snapshot, deviceId }) 
           </div>
         ) : (
           <div className="page">
+            {renderRuntimeModeSection()}
             {active.status === 'sleep' && (
               <div className="card row" style={{ padding: '12px 16px', marginTop: 8 }}>
                 <span className="muted">
@@ -429,10 +513,22 @@ export const DevicesView: React.FC<DevicesViewProps> = ({ snapshot, deviceId }) 
                   </div>
                 </div>
                 <div className="card stat">
-                  <span className="k">磁盘</span>
-                  <span className="v num">
-                    {active.disk[0]} / {active.disk[1]} GB
+                  <span className="k">
+                    磁盘
+                    {active.diskVolumes && active.diskVolumes.length > 1 && (
+                      <span className="tag" style={{ fontSize: 11.5, height: 20 }}>
+                        {active.diskVolumes.length} 个分区
+                      </span>
+                    )}
                   </span>
+                  <span className="v num">
+                    {formatDiskPair(active.disk[0], active.disk[1])}
+                  </span>
+                  {active.disk[1] >= 1024 && (
+                    <span className="muted num" style={{ fontSize: 12 }}>
+                      {Math.round(active.disk[0])} / {Math.round(active.disk[1])} GB
+                    </span>
+                  )}
                   <div style={{ marginTop: 'auto' }}>
                     <Meter
                       progress={active.disk[1] > 0 ? active.disk[0] / active.disk[1] : 0}
@@ -442,6 +538,46 @@ export const DevicesView: React.FC<DevicesViewProps> = ({ snapshot, deviceId }) 
                 </div>
               </div>
             </div>
+
+            {active.diskVolumes && active.diskVolumes.length > 0 && (
+              <div className="section">
+                <div className="section-head">
+                  <span className="section-title">各磁盘分区</span>
+                  <span className="muted num" style={{ fontSize: 13 }}>
+                    总计 {formatDiskPair(active.disk[0], active.disk[1])}
+                  </span>
+                </div>
+                <div className="card pad">
+                  <div className="disk-volumes-list">
+                    {active.diskVolumes.map((vol) => {
+                      const ratio = vol.totalGb > 0 ? vol.usedGb / vol.totalGb : 0;
+                      const pct = Math.round(ratio * 100);
+                      return (
+                        <div key={vol.mount} className="disk-volume-row">
+                          <div className="disk-volume-head">
+                            <span className="row" style={{ gap: 6 }}>
+                              <span className="disk-volume-mount">{vol.mount}</span>
+                              {vol.label && (
+                                <span className="muted" style={{ fontSize: 12.5 }}>
+                                  {vol.label}
+                                </span>
+                              )}
+                            </span>
+                            <span className="disk-volume-meta">
+                              {formatDiskPair(vol.usedGb, vol.totalGb)} · {pct}%
+                            </span>
+                          </div>
+                          <Meter
+                            progress={ratio}
+                            variant={ratio > 0.85 ? 'danger' : ratio > 0.7 ? 'warn' : 'accent'}
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            )}
 
             <div className="section">
               <div className="section-head">
@@ -486,41 +622,61 @@ export const DevicesView: React.FC<DevicesViewProps> = ({ snapshot, deviceId }) 
               </div>
             </div>
 
-            {/* Detected Native CLIs */}
+            {/* Detected Coding Agents */}
             <div className="section">
               <div className="section-head">
-                <span className="section-title">检测到的原生 CLI</span>
+                <span className="section-title">检测到的 Coding Agent</span>
                 <button
                   type="button"
                   className="text-btn"
-                  onClick={() => {
-                    void dispatchAction('device.rescan', { id: active.id }).then((res) => {
-                      if (res.ok && !res.toast) {
-                        showToast(`正在重新扫描 ${active.name} 上的 CLI 与工具…`);
-                      }
-                    });
+                  disabled={rescanningId === active.id}
+                  onClick={async () => {
+                    if (rescanningId) return;
+                    setRescanningId(active.id);
+                    const res = await dispatchAction('device.rescan', { id: active.id });
+                    setRescanningId(null);
+                    if (!res.ok) {
+                      showToast(res.error || `采样 ${active.name} 失败，请重试`);
+                    } else if (!res.toast) {
+                      showToast(`已完成 ${active.name} 硬件、多盘容量与 Coding Agent 采样`);
+                    }
                   }}
                 >
-                  <Icon name="refresh" size="xs" />
-                  重新扫描
+                  {rescanningId === active.id ? (
+                    <>
+                      <span className="spinner" />
+                      正在采样多盘容量与硬件状态… {formatElapsed(rescanElapsed)}
+                    </>
+                  ) : (
+                    <>
+                      <Icon name="refresh" size="xs" />
+                      重新扫描
+                    </>
+                  )}
                 </button>
               </div>
               <div className="rows">
-                {CLI_BADGES.map((cli) => {
+                {AGENT_BADGES.map((agent) => {
+                  const accountEntry = active.cliAccounts?.find(
+                    (a) => a.provider === agent.provider,
+                  );
                   const detected =
-                    (cli.provider &&
-                      active.cliProviders.includes(
-                        cli.provider as DeviceNode['cliProviders'][number],
-                      )) ||
-                    (cli.tool && active.tools.includes(cli.tool));
+                    Boolean(accountEntry?.installed) ||
+                    active.cliProviders.includes(agent.provider);
+                  const authed = Boolean(accountEntry?.authenticated);
                   return (
-                    <div key={cli.id} className="r">
-                      <span className="lbl mono" style={{ fontSize: 13.5 }}>
-                        {cli.label}
+                    <div key={agent.id} className="r">
+                      <span className="lbl" style={{ fontWeight: 500 }}>
+                        {agent.label}
+                        {accountEntry?.version && (
+                          <span className="muted mono" style={{ marginLeft: 8, fontSize: 12 }}>
+                            {accountEntry.version}
+                          </span>
+                        )}
                       </span>
                       <StatusBadge
-                        status={detected ? 'done' : 'idle'}
-                        label={detected ? '已检测到' : '未安装'}
+                        status={authed ? 'done' : detected ? 'wait' : 'idle'}
+                        label={authed ? '已登录' : detected ? '已安装' : '未安装'}
                       />
                     </div>
                   );

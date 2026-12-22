@@ -6,6 +6,7 @@ import { useApp } from '../../store/AppContext';
 import { getWaitLabel } from '../chat/chatHelpers';
 import {
   groupSessions,
+  isSessionUnread,
   patchSessionUiState,
   useSessionUiState,
 } from './sessionHelpers';
@@ -31,6 +32,7 @@ const SessionRow: React.FC<{
     }
   }, [isRenaming, session.title]);
 
+  const unread = isSessionUnread(session, ui);
   const isPaused = session.status === 'pause';
   const wait = session.status !== 'done' ? getWaitLabel(session.id, snapshot) : '';
   const statusKind = isPaused ? 'pause' : wait ? 'wait' : session.status;
@@ -66,7 +68,7 @@ const SessionRow: React.FC<{
         openMenu('sessCtx', { x: e.clientX, y: e.clientY }, { id: session.id });
       }}
     >
-      <span className={`unread-dot ${session.unread ? 'on' : ''}`} />
+      <span className={`unread-dot ${unread ? 'on' : ''}`} />
       <div className="col grow" style={{ gap: 2 }}>
         <div className="row">
           {isRenaming ? (
@@ -91,7 +93,7 @@ const SessionRow: React.FC<{
               }}
             />
           ) : (
-            <span className={`grow ellipsis sess-title ${session.unread ? 'b' : ''}`}>
+            <span className={`grow ellipsis sess-title ${unread ? 'b' : ''}`}>
               {session.title}
             </span>
           )}
@@ -100,7 +102,9 @@ const SessionRow: React.FC<{
         <div className="row">
           <StatusBadge status={statusKind} label={statusLabel} />
           <span className="grow" />
-          <span className="muted ellipsis sess-model">{getModelName(session.model)}</span>
+          <span className="muted ellipsis sess-model">
+            {session.model ? getModelName(session.model) : '未配置模型'}
+          </span>
         </div>
       </div>
 
@@ -137,7 +141,7 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
 }) => {
   const { navigate } = useApp();
   const ui = useSessionUiState();
-  const groups = groupSessions(snapshot, ui.justReadId);
+  const groups = groupSessions(snapshot, ui);
 
   const renderSection = (label: string, items: Session[], showCount = false) => {
     if (items.length === 0) return null;

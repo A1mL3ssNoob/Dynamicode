@@ -3,6 +3,7 @@ import type { Channel, WorkspaceSnapshot } from '@dynamic/protocol';
 import { Icon } from '../../components/Icons';
 import { Avatar } from '../../components/Primitives';
 import { useApp } from '../../store/AppContext';
+import { getOpenChannelId } from '../../utils/unread';
 import {
   getBotConfig,
   getChannelProject,
@@ -20,8 +21,9 @@ const ChannelRow: React.FC<{
   active: boolean;
   snapshot: WorkspaceSnapshot;
 }> = ({ channel, active, snapshot }) => {
-  const { navigate, openMenu, dispatchAction, showToast } = useApp();
+  const { route, navigate, openMenu, dispatchAction, showToast } = useApp();
   const ui = useChatUiState();
+  const unread = getOpenChannelId(route, snapshot) === channel.id ? 0 : channel.unread;
   const isRenaming = ui.renamingChannelId === channel.id;
   const [renameVal, setRenameVal] = useState(channel.name);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -37,6 +39,8 @@ const ChannelRow: React.FC<{
   }, [isRenaming, channel.name]);
 
   const bot = getBotConfig(channel.id, snapshot);
+  const displayName =
+    channel.kind === 'bot' ? snapshot.bots[channel.id]?.name || channel.name : channel.name;
 
   const commitRename = async (save: boolean) => {
     patchChatUiState({ renamingChannelId: null });
@@ -69,7 +73,7 @@ const ChannelRow: React.FC<{
         openMenu('chMenu', { x: e.clientX, y: e.clientY }, { id: channel.id });
       }}
     >
-      <Avatar kind={channel.kind} name={channel.name} color={bot.color} />
+      <Avatar kind={channel.kind} name={displayName} color={bot.color} />
       <div className="col grow" style={{ gap: 1 }}>
         <div className="row">
           {isRenaming ? (
@@ -96,11 +100,11 @@ const ChannelRow: React.FC<{
             <span
               className="grow ellipsis"
               style={{
-                fontWeight: channel.unread ? 600 : 500,
+                fontWeight: unread ? 600 : 500,
                 color: 'var(--text-0)',
               }}
             >
-              {channel.name}
+              {displayName}
               {channel.muted ? (
                 <span className="faint" style={{ marginLeft: 4, fontSize: 12 }}>
                   (静音)
@@ -112,7 +116,7 @@ const ChannelRow: React.FC<{
         </div>
         <div className="row">
           <span className="grow ellipsis muted">{channel.preview}</span>
-          {channel.unread > 0 && <span className="badge-n">{channel.unread}</span>}
+          {unread > 0 && <span className="badge-n">{unread}</span>}
         </div>
       </div>
       {!isRenaming && (
@@ -139,12 +143,10 @@ export const ChatSidebar: React.FC<ChatSidebarProps> = ({ activeChannelId, snaps
 
   const liveChannels = snapshot.channels.filter((c) => !c.archived);
   const mainChannel = liveChannels.find((c) => c.kind === 'bot');
-  const projectGroups = snapshot.projects
-    .map((p) => ({
-      project: p,
-      channels: liveChannels.filter((c) => c.project === p.id),
-    }))
-    .filter((g) => g.channels.length > 0);
+  const projectGroups = snapshot.projects.map((p) => ({
+    project: p,
+    channels: liveChannels.filter((c) => c.project === p.id),
+  }));
   const looseChannels = liveChannels.filter(
     (c) => c.kind !== 'bot' && !getChannelProject(c, snapshot),
   );

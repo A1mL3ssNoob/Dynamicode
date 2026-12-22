@@ -35,7 +35,7 @@ export interface RunCliTurnOptions {
 /**
  * Worker-side AI CLI Turn Runner.
  *
- * Strictly enforces T3 Code BYOS native CLI / ACP execution (`claude`, `codex`, `gemini`, `acp`)
+ * Strictly enforces T3 Code BYOS native CLI / ACP execution (`claude`, `codex`, `antigravity`, `acp`)
  * via `@dynamic/model-gateway`'s `ModelGatewayRegistry`.
  * - ZERO reverse-proxying, ZERO credential spoofing.
  * - Sandbox mode is completely isolated and ONLY invoked when `sandboxMode: true` is explicitly
@@ -67,6 +67,14 @@ export class WorkerCliRunner {
 
   async probeProviders(): Promise<Record<CliProviderKind, CliProviderCapabilities>> {
     return this.nativeRegistry.probeAll();
+  }
+
+  /**
+   * Pre-warm a native provider's persistent background harness (e.g. `agy acp --stdio --disable-telemetry`)
+   * so the first interactive turn avoids cold-start latency.
+   */
+  async prewarmProvider(provider: CliProviderKind): Promise<boolean> {
+    return this.nativeRegistry.prewarmProvider(provider);
   }
 
   async runTurn(
@@ -153,5 +161,14 @@ export class WorkerCliRunner {
     for (const jobId of Array.from(this.activeJobControllers.keys())) {
       this.abortJob(jobId);
     }
+  }
+
+  /**
+   * Abort all active turns and tear down warm pooled CLI processes across both registries.
+   */
+  dispose(): void {
+    this.abortAll();
+    this.nativeRegistry.dispose();
+    this.sandboxRegistry.dispose();
   }
 }

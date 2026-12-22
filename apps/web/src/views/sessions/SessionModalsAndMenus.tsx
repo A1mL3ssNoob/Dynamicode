@@ -16,6 +16,7 @@ import { registerMenu, registerModal } from '../registry';
 import { getSessionById } from '../chat/chatHelpers';
 import { NewSessionModal } from './NewSessionView';
 import {
+  clampEffort,
   getDefaultSessionId,
   getSessionUiState,
   patchSessionUiState,
@@ -96,7 +97,7 @@ const DelSessionModal: React.FC<{ modal: ModalState; ctx: AppContextValue }> = (
                       ...snapshot,
                       sessions: snapshot.sessions.filter((x) => x.id !== s.id),
                     },
-                    null,
+                    getSessionUiState(),
                   );
                   navigate(next ? `#/sessions/${next}` : '#/sessions/new');
                 }
@@ -140,7 +141,7 @@ function renderSessCtxMenu(menu: PopoverMenuState, ctx: AppContextValue): React.
         onClick={async () => {
           closeMenu();
           const nextUnread = !s.unread;
-          patchSessionUiState({ justReadId: null });
+          patchSessionUiState({ justReadId: null, markedUnreadId: nextUnread ? s.id : null });
           const res = await dispatchAction('session.update', {
             id: s.id,
             unread: nextUnread,
@@ -262,24 +263,48 @@ function renderSessViewMenu(menu: PopoverMenuState, ctx: AppContextValue): React
 }
 
 function renderSessModelMenu(menu: PopoverMenuState, ctx: AppContextValue): React.ReactNode {
-  const { snapshot, closeMenu, dispatchAction, showToast, vendors, models, getModelName } = ctx;
+  const { snapshot, closeMenu, navigate, dispatchAction, showToast, vendors, getModelName } = ctx;
   if (!snapshot) return null;
   const sid = String(menu.data?.id ?? '');
   const s = getSessionById(sid, snapshot);
   if (!s) return null;
 
+  if (snapshot.models.length === 0) {
+    return (
+      <>
+        <div className="menu-label">暂无可用模型</div>
+        <PopoverMenuItem
+          icon="user"
+          label="请先登录至少一个 Coding Agent"
+          onClick={() => {
+            closeMenu();
+            navigate('#/settings/account');
+          }}
+        />
+      </>
+    );
+  }
+
   return (
     <VendorModelPicker
       value={s.model}
       vendors={vendors}
-      models={models}
+      models={snapshot.models}
       headerLabel="切换后用交接包接续上下文"
       onSelect={async (modelId) => {
         closeMenu();
         if (modelId === s.model) return;
+        const nextModel = snapshot.models.find((m) => m.id === modelId);
+        const nextEffort = clampEffort(
+          s.effort ?? snapshot.settings.mainEffort ?? 'medium',
+          nextModel?.supportedEfforts,
+        );
         const res = await dispatchAction('session.switchModel', {
           id: s.id,
+          sessionId: s.id,
           model: modelId,
+          modelId,
+          effort: nextEffort,
         });
         if (res.ok && !res.toast) {
           showToast(`已切换到 ${getModelName(modelId)}，上下文用交接包接续`);

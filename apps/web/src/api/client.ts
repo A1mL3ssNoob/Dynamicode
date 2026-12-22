@@ -4,33 +4,40 @@ import type {
   WsClientMessage,
   WsServerMessage,
 } from '@dynamic/protocol';
-import type { CommandResult, ConnectionStatus } from '../types/view-context';
+import type {
+  CommandResult,
+  ConnectionStatus,
+  DesktopModePatch,
+  DesktopRuntimeConfig,
+} from '../types/view-context';
 
+export type { DesktopModePatch, DesktopRuntimeConfig };
 export type WsEnvelope = WsServerMessage | { type: string; [key: string]: unknown };
 
 const HUB_URL_STORAGE_KEY = 'dade-hub-url';
 const DEFAULT_TAURI_HUB_URL = 'http://127.0.0.1:5173';
-
-interface TauriRuntimeConfig {
-  hubUrl?: string;
-  port?: number;
-  homeDir?: string;
-  channel?: string;
-  version?: string;
-}
+const NETWORK_ERROR_MESSAGE =
+  '无法连接到 Dynamicode 引擎（请稍候自动重连，或点左下角状态点检查/重启引擎）';
 
 interface TauriInternals {
   invoke?: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
 }
 
-let resolvedApiBase: string = '';
+let resolvedApiBase = '';
 let initialized = false;
 let initPromise: Promise<string> | null = null;
+let cachedDesktopConfig: DesktopRuntimeConfig | null = null;
 const hubUrlListeners = new Set<(url: string) => void>();
+const desktopConfigListeners = new Set<(cfg: DesktopRuntimeConfig | null) => void>();
 
 function normalizeBaseUrl(raw: string | null | undefined): string {
   if (!raw) return '';
   return raw.trim().replace(/\/+$/, '');
+}
+
+function getTauriInternals(): TauriInternals | undefined {
+  if (typeof window === 'undefined') return undefined;
+  return (window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__;
 }
 
 export function isTauriRuntime(): boolean {
@@ -50,18 +57,80 @@ function readStoredHubUrl(): string {
   }
 }
 
+function normalizeDesktopConfig(raw: Partial<DesktopRuntimeConfig> | null | undefined): DesktopRuntimeConfig {
+  const port = typeof raw?.port === 'number' && raw.port > 0 ? raw.port : 5173;
+  const mode = raw?.mode === 'remote' ? 'remote' : 'standalone';
+  const remoteHubUrl = normalizeBaseUrl(raw?.remoteHubUrl);
+  const fallbackHubUrl =
+    mode === 'remote' && remoteHubUrl ? remoteHubUrl : `http://127.0.0.1:${port}`;
+  return {
+    hubUrl: normalizeBaseUrl(raw?.hubUrl) || fallbackHubUrl,
+    port,
+    homeDir: raw?.homeDir ?? '~/.dynamic',
+    channel: raw?.channel ?? 'stable',
+    version: raw?.version ?? '0.1.0',
+    buildTag: raw?.buildTag ?? null,
+    mode,
+    allowRemote: Boolean(raw?.allowRemote),
+    remoteHubUrl,
+    workerToken: raw?.workerToken ?? '',
+    connectWorkerInRemote: raw?.connectWorkerInRemote ?? true,
+    daemonManaged: Boolean(raw?.daemonManaged),
+    daemonRunning: Boolean(raw?.daemonRunning),
+    daemonError: raw?.daemonError ?? null,
+  };
+}
+
+function emitHubUrlChange(url: string): void {
+  for (const fn of hubUrlListeners) {
+    fn(url);
+  }
+}
+
+function emitDesktopConfigChange(cfg: DesktopRuntimeConfig | null): void {
+  for (const fn of desktopConfigListeners) {
+    fn(cfg);
+  }
+}
+
+export function getDesktopRuntimeConfig(): DesktopRuntimeConfig | null {
+  return cachedDesktopConfig;
+}
+
+export async function fetchDesktopRuntimeConfig(): Promise<DesktopRuntimeConfig | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    const raw = await getTauriInternals()?.invoke?.<Partial<DesktopRuntimeConfig>>(
+      'get_runtime_config',
+    );
+    const cfg = normalizeDesktopConfig(raw);
+    cachedDesktopConfig = cfg;
+    emitDesktopConfigChange(cfg);
+    return cfg;
+  } catch {
+    return cachedDesktopConfig;
+  }
+}
+
 /**
  * Resolves the Hub base URL once on startup:
- *   1. User override in `localStorage.getItem('dade-hub-url')`
- *   2. Build-time `import.meta.env.VITE_HUB_URL`
- *   3. In Tauri v2 desktop runtime: `get_runtime_config` IPC (fallback `http://127.0.0.1:5173`)
- *   4. In browser/PWA: `''` (same-origin `/api/*` & `/ws`)
+ *   - In Tauri v2 desktop runtime: `desktop-mode.json` via `get_runtime_config` IPC is the
+ *     single source of truth (never overridden by stale browser `localStorage`), defaulting
+ *     to `http://127.0.0.1:5173`.
+ *   - In browser/PWA: `localStorage.getItem('dade-hub-url')` -> `VITE_HUB_URL` -> `''` (same-origin).
  */
 export async function initApiBase(): Promise<string> {
   if (initialized) return resolvedApiBase;
   if (initPromise) return initPromise;
 
   initPromise = (async () => {
+    if (isTauriRuntime()) {
+      const cfg = await fetchDesktopRuntimeConfig();
+      resolvedApiBase = cfg?.hubUrl || DEFAULT_TAURI_HUB_URL;
+      initialized = true;
+      return resolvedApiBase;
+    }
+
     const stored = readStoredHubUrl();
     if (stored) {
       resolvedApiBase = stored;
@@ -76,20 +145,6 @@ export async function initApiBase(): Promise<string> {
       return resolvedApiBase;
     }
 
-    if (isTauriRuntime()) {
-      try {
-        const internals = (window as unknown as { __TAURI_INTERNALS__?: TauriInternals })
-          .__TAURI_INTERNALS__;
-        const cfg = await internals?.invoke?.<TauriRuntimeConfig>('get_runtime_config');
-        const fromTauri = normalizeBaseUrl(cfg?.hubUrl);
-        resolvedApiBase = fromTauri || DEFAULT_TAURI_HUB_URL;
-      } catch {
-        resolvedApiBase = DEFAULT_TAURI_HUB_URL;
-      }
-      initialized = true;
-      return resolvedApiBase;
-    }
-
     resolvedApiBase = '';
     initialized = true;
     return resolvedApiBase;
@@ -100,24 +155,28 @@ export async function initApiBase(): Promise<string> {
 
 export function getHubBaseUrl(): string {
   if (initialized) return resolvedApiBase;
+  if (isTauriRuntime()) {
+    return cachedDesktopConfig?.hubUrl || DEFAULT_TAURI_HUB_URL;
+  }
   const stored = readStoredHubUrl();
   if (stored) return stored;
   const fromEnv = normalizeBaseUrl(import.meta.env.VITE_HUB_URL);
   if (fromEnv) return fromEnv;
-  if (isTauriRuntime()) return DEFAULT_TAURI_HUB_URL;
   return '';
 }
 
 export function setHubBaseUrl(url: string): string {
   const normalized = normalizeBaseUrl(url);
-  try {
-    if (normalized) {
-      window.localStorage.setItem(HUB_URL_STORAGE_KEY, normalized);
-    } else {
-      window.localStorage.removeItem(HUB_URL_STORAGE_KEY);
+  if (!isTauriRuntime()) {
+    try {
+      if (normalized) {
+        window.localStorage.setItem(HUB_URL_STORAGE_KEY, normalized);
+      } else {
+        window.localStorage.removeItem(HUB_URL_STORAGE_KEY);
+      }
+    } catch {
+      // ignore storage errors
     }
-  } catch {
-    // ignore storage errors
   }
 
   if (normalized) {
@@ -129,16 +188,106 @@ export function setHubBaseUrl(url: string): string {
     initialized = true;
   }
 
-  for (const fn of hubUrlListeners) {
-    fn(resolvedApiBase);
-  }
+  emitHubUrlChange(resolvedApiBase);
   return resolvedApiBase;
+}
+
+/**
+ * Updates Tauri desktop mode (`standalone` vs `remote` mesh), persists `~/.dynamic/desktop-mode.json`,
+ * restarts the bundled sidecar accordingly, updates the active Hub URL, and notifies WS/store listeners.
+ */
+export async function setDesktopMode(
+  patch: DesktopModePatch,
+): Promise<DesktopRuntimeConfig | null> {
+  if (!isTauriRuntime()) {
+    if (patch.mode === 'remote') {
+      setHubBaseUrl(patch.remoteHubUrl ?? '');
+    } else if (patch.mode === 'standalone') {
+      setHubBaseUrl('');
+    }
+    return null;
+  }
+
+  const invoke = getTauriInternals()?.invoke;
+  if (!invoke) {
+    throw new Error('桌面引擎接口不可用');
+  }
+
+  const raw = await invoke<Partial<DesktopRuntimeConfig>>('set_desktop_mode', { patch });
+  const cfg = normalizeDesktopConfig(raw);
+  cachedDesktopConfig = cfg;
+  resolvedApiBase = cfg.hubUrl || DEFAULT_TAURI_HUB_URL;
+  initialized = true;
+  emitDesktopConfigChange(cfg);
+  emitHubUrlChange(resolvedApiBase);
+  return cfg;
+}
+
+/**
+ * Restarts the managed Tauri sidecar daemon cleanly and refreshes runtime status.
+ */
+export async function restartDesktopDaemon(): Promise<DesktopRuntimeConfig | null> {
+  if (!isTauriRuntime()) return null;
+  const invoke = getTauriInternals()?.invoke;
+  if (!invoke) {
+    throw new Error('桌面引擎接口不可用');
+  }
+
+  const raw = await invoke<Partial<DesktopRuntimeConfig>>('restart_daemon');
+  const cfg = normalizeDesktopConfig(raw);
+  cachedDesktopConfig = cfg;
+  resolvedApiBase = cfg.hubUrl || DEFAULT_TAURI_HUB_URL;
+  initialized = true;
+  emitDesktopConfigChange(cfg);
+  emitHubUrlChange(resolvedApiBase);
+  return cfg;
+}
+
+/**
+ * Invokes Tauri v2 `apply_downloaded_update` to stop the managed sidecar,
+ * launch the SHA-256 verified platform installer, and exit the old desktop app.
+ */
+export async function applyDownloadedUpdate(
+  installerPath: string,
+  silent = false,
+): Promise<{ ok: boolean; message?: string; error?: string }> {
+  if (!isTauriRuntime()) {
+    return {
+      ok: false,
+      error: '仅桌面客户端支持自动启动安装程序，请手动打开已下载的安装包。',
+    };
+  }
+  const invoke = getTauriInternals()?.invoke;
+  if (!invoke) {
+    return { ok: false, error: '桌面更新接口不可用' };
+  }
+  try {
+    const message = await invoke<string>('apply_downloaded_update', {
+      installerPath,
+      silent,
+    });
+    return { ok: true, message };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 }
 
 export function subscribeHubUrlChange(listener: (url: string) => void): () => void {
   hubUrlListeners.add(listener);
   return () => {
     hubUrlListeners.delete(listener);
+  };
+}
+
+export function subscribeDesktopConfigChange(
+  listener: (cfg: DesktopRuntimeConfig | null) => void,
+): () => void {
+  desktopConfigListeners.add(listener);
+  return () => {
+    desktopConfigListeners.delete(listener);
   };
 }
 
@@ -155,18 +304,36 @@ function getWsUrl(): string {
   return `${proto}//${window.location.host}/ws`;
 }
 
+function isNetworkFailure(err: unknown): boolean {
+  if (err instanceof TypeError) return true;
+  if (err instanceof Error) {
+    return /failed to fetch|networkerror|load failed|fetch failed|econnrefused|err_connection/i.test(
+      err.message,
+    );
+  }
+  return false;
+}
+
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const url = `${getApiBase()}${path}`;
-  const res = await fetch(url, {
-    ...init,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(init?.headers ?? {}),
-    },
-  });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      ...init,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(init?.headers ?? {}),
+      },
+    });
+  } catch (err) {
+    if (isNetworkFailure(err)) {
+      throw new Error(NETWORK_ERROR_MESSAGE);
+    }
+    throw err;
+  }
 
   if (!res.ok) {
-    let message = `HTTP ${res.status}`;
+    let message = `请求失败（HTTP ${res.status}）`;
     try {
       const body = (await res.json()) as { error?: string; message?: string };
       if (body.error) message = body.error;
@@ -230,23 +397,16 @@ export const apiClient = {
     });
   },
 
-  async seedWorkspace(): Promise<WorkspaceSnapshot> {
-    try {
-      const data = await requestJson<WorkspaceSnapshot | { snapshot: WorkspaceSnapshot }>(
-        '/api/workspace/seed',
-        { method: 'POST' },
-      );
-      return unwrapSnapshot(data);
-    } catch {
-      const data = await requestJson<WorkspaceSnapshot | { snapshot: WorkspaceSnapshot }>(
-        '/api/workspace/reset',
-        {
-          method: 'POST',
-          body: JSON.stringify({ mode: 'prototype' }),
-        },
-      );
-      return unwrapSnapshot(data);
-    }
+  async sendTrace(entries: unknown[]): Promise<void> {
+    await requestJson('/api/trace', {
+      method: 'POST',
+      body: JSON.stringify({ entries }),
+      keepalive: true,
+    });
+  },
+
+  async exportTrace(): Promise<{ ok: boolean; path?: string; error?: string }> {
+    return requestJson('/api/trace/export', { method: 'POST', body: '{}' });
   },
 
   async resetWorkspace(): Promise<WorkspaceSnapshot> {

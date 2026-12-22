@@ -1,12 +1,22 @@
 import React, { useEffect, useRef } from 'react';
-import type { SessionViewMode, WorkspaceSnapshot } from '@dynamic/protocol';
+import type {
+  MessageAttachment,
+  ReasoningEffort,
+  SessionViewMode,
+  WorkspaceSnapshot,
+} from '@dynamic/protocol';
 import { Icon } from '../../components/Icons';
 import {
+  EffortPicker,
   MainHeader,
   SelectButton,
   StatusBadge,
 } from '../../components/Primitives';
+import { isTurnActive } from '../../components/TurnStatusPill';
 import { useApp } from '../../store/AppContext';
+import type { ClientTurnState } from '../../types/view-context';
+import { useWindowVisible } from '../../utils/unread';
+import { useSmartAutoScroll } from '../../utils/useSmartAutoScroll';
 import { ChatComposer } from '../chat/ChatComposer';
 import {
   getSessionById,
@@ -17,13 +27,24 @@ import {
 } from '../chat/chatHelpers';
 import { JumpScrubber } from './JumpScrubber';
 import {
+  clampEffort,
   getDefaultSessionId,
-  getSessionUiState,
   patchSessionUiState,
   SESS_VIEW_MODES,
   useSessionUiState,
 } from './sessionHelpers';
 import { TranscriptView } from './TranscriptView';
+
+const fallbackSessionStartMs = new Map<string, number>();
+
+function getFallbackStartMs(sessionId: string): number {
+  let ts = fallbackSessionStartMs.get(sessionId);
+  if (!ts) {
+    ts = Date.now();
+    fallbackSessionStartMs.set(sessionId, ts);
+  }
+  return ts;
+}
 
 export interface SessionDetailViewProps {
   sessionId: string | undefined;
@@ -43,6 +64,11 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
     dispatchAction,
     showToast,
     sessionViewOverrides,
+    streamingChunks,
+    turnStates,
+    startOptimisticTurn,
+    failOptimisticTurn,
+    clearTurnState,
     getModelName,
     mobileListOpen,
     setMobileListOpen,
@@ -50,37 +76,33 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
   const ui = useSessionUiState();
   const chatUi = useChatUiState();
   const scrollRef = useRef<HTMLDivElement>(null);
-  const lastOpenedIdRef = useRef<string | null>(null);
 
   const resolvedId =
     sessionId && getSessionById(sessionId, snapshot)
       ? sessionId
-      : getDefaultSessionId(snapshot, ui.justReadId);
+      : getDefaultSessionId(snapshot, ui);
   const session = getSessionById(resolvedId, snapshot);
 
-  // Opening an unread session marks it read, but keeps it in the "未读" group until navigating away!
-  useEffect(() => {
-    if (!session) return;
-    if (lastOpenedIdRef.current !== session.id) {
-      lastOpenedIdRef.current = session.id;
-      const curJustRead = getSessionUiState().justReadId;
-      if (curJustRead && curJustRead !== session.id) {
-        patchSessionUiState({ justReadId: null });
-      }
-      if (session.unread) {
-        patchSessionUiState({ justReadId: session.id });
-        void dispatchAction('session.update', { id: session.id, unread: false });
-      }
-    }
-  }, [session, dispatchAction]);
+  const openId = session?.id ?? null;
+  const unread = Boolean(session?.unread);
 
-  // Clear justReadId & locatedId when navigating away from sessions view
+  // A session that was unread when opened keeps its place in the "未读" group until the user
+  // leaves, so only its state at opening matters here
   useEffect(() => {
-    return () => {
-      patchSessionUiState({ justReadId: null });
-      patchChatUiState({ locatedId: null });
-    };
-  }, []);
+    patchSessionUiState({ openId, justReadId: unread ? openId : null });
+    return () => patchSessionUiState({ openId: null, justReadId: null, markedUnreadId: null });
+  }, [openId]);
+
+  // Everything that arrives while the session is on screen is read, unless marked unread by hand
+  const windowVisible = useWindowVisible();
+  const markedUnread = openId !== null && ui.markedUnreadId === openId;
+  useEffect(() => {
+    if (openId && unread && windowVisible && !markedUnread) {
+      void dispatchAction('session.update', { id: openId, unread: false });
+    }
+  }, [openId, unread, windowVisible, markedUnread, dispatchAction]);
+
+  useEffect(() => () => patchChatUiState({ locatedId: null }), []);
 
   const transcript = session ? (snapshot.transcripts[session.id] ?? []) : [];
 
@@ -104,14 +126,22 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
     }
   }, [chatUi.jumpToId, session]);
 
-  // Stick scroll to bottom when switching sessions (unless jumping to a specific anchor)
-  useEffect(() => {
-    if (chatUi.jumpToId) return;
-    const sc = scrollRef.current;
-    if (sc) {
-      sc.scrollTop = sc.scrollHeight;
-    }
-  }, [session?.id, transcript.length, ui.typingSessionId, chatUi.jumpToId]);
+  const liveStream = session ? streamingChunks?.[session.id] : undefined;
+  const liveStreamLen =
+    (liveStream?.text?.length ?? 0) +
+    (liveStream?.thinking?.length ?? 0) +
+    (liveStream?.tools?.length ?? 0) * 16 +
+    (liveStream?.tools?.reduce((acc, t) => acc + (t.out?.length ?? 0) + (t.running ? 1 : 0), 0) ?? 0);
+
+  const trackedTurn = session ? turnStates[session.id] : undefined;
+  const turnPhaseKey = trackedTurn ? `${trackedTurn.phase}:${trackedTurn.updatedAt}` : '';
+  const scrollTriggerKey = `${transcript.length}:${ui.typingSessionId ?? ''}:${liveStreamLen}:${turnPhaseKey}`;
+
+  const { showScrollToBottom, scrollToBottom, pinToBottom } = useSmartAutoScroll(
+    scrollRef,
+    chatUi.jumpToId ? '' : scrollTriggerKey,
+    session?.id ?? '',
+  );
 
   if (!session) {
     return (
@@ -155,6 +185,11 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
           : '已结束');
 
   const parentThread = session.thread ? getThreadById(session.thread, snapshot) : undefined;
+  const currentModel = snapshot.models.find((m) => m.id === session.model);
+  const currentEffort = clampEffort(
+    session.effort ?? snapshot.settings.mainEffort ?? 'medium',
+    currentModel?.supportedEfforts,
+  );
   const viewMode: SessionViewMode =
     sessionViewOverrides[session.id] ??
     session.viewMode ??
@@ -162,6 +197,17 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
     'auto';
   const viewModeLabel =
     SESS_VIEW_MODES.find(([k]) => k === viewMode)?.[1] ?? SESS_VIEW_MODES[0][1];
+
+  const handleEffortChange = async (effort: ReasoningEffort) => {
+    if (effort === currentEffort) return;
+    await dispatchAction('session.switchModel', {
+      id: session.id,
+      sessionId: session.id,
+      model: session.model,
+      modelId: session.model,
+      effort,
+    });
+  };
 
   const handlePauseToggle = async () => {
     const action = isPaused ? 'session.resume' : 'session.pause';
@@ -178,13 +224,62 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
     }
   };
 
-  const handleSend = async (text: string) => {
+  const isRunningActiveSession =
+    session.status === 'run' &&
+    session.id !== 'main' &&
+    session.state !== '待命中' &&
+    session.state !== '调度中';
+
+  const effectiveTurnState: ClientTurnState | undefined = trackedTurn
+    ? {
+        ...trackedTurn,
+        model: trackedTurn.model ? getModelName(trackedTurn.model) : undefined,
+      }
+    : isRunningActiveSession
+      ? {
+          sessionId: session.id,
+          phase: 'waiting_model',
+          detail: session.state || '会话执行中，等待模型响应…',
+          model: session.model ? getModelName(session.model) : undefined,
+          effort: currentEffort,
+          startedAt: getFallbackStartMs(session.id),
+          updatedAt: getFallbackStartMs(session.id),
+        }
+      : undefined;
+
+  const handleSend = async (text: string, attachments?: MessageAttachment[]) => {
+    pinToBottom();
+    const optimisticLabel =
+      text ||
+      (attachments && attachments.length > 0
+        ? attachments.some((a) => a.kind === 'image')
+          ? '[图片]'
+          : `[附件] ${attachments[0].name}`
+        : '');
+    startOptimisticTurn(session.id, {
+      sessionId: session.id,
+      prompt: optimisticLabel,
+      model: session.model,
+      effort: currentEffort,
+    });
     patchSessionUiState({ typingSessionId: session.id });
     try {
-      await dispatchAction('session.send', { id: session.id, text });
+      const res = await dispatchAction('session.send', {
+        id: session.id,
+        text,
+        effort: currentEffort,
+        ...(attachments && attachments.length > 0 ? { attachments } : {}),
+      });
+      if (!res.ok) {
+        failOptimisticTurn(session.id, res.error || '发送失败，请检查引擎连接');
+      }
     } finally {
       patchSessionUiState({ typingSessionId: null });
     }
+  };
+
+  const handleStopTurn = () => {
+    void dispatchAction('session.stop', { id: session.id });
   };
 
   return (
@@ -233,6 +328,14 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
         }
         right={
           <>
+            {session.model && (
+              <EffortPicker
+                value={currentEffort}
+                supported={currentModel?.supportedEfforts}
+                onChange={(effort) => void handleEffortChange(effort)}
+                compact
+              />
+            )}
             <SelectButton
               label={viewModeLabel}
               data-tip="这个会话显示多少过程"
@@ -283,18 +386,42 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
       />
 
       <div
-        ref={scrollRef}
-        className="main-body scroll"
-        data-scroll={`tr-${session.id}`}
+        style={{
+          position: 'relative',
+          flex: 1,
+          minHeight: 0,
+          display: 'flex',
+          flexDirection: 'column',
+        }}
       >
-        <TranscriptView
-          session={session}
-          items={transcript}
-          mode={viewMode}
-          paused={isPaused}
-          typing={ui.typingSessionId === session.id}
-          snapshot={snapshot}
-        />
+        <div
+          ref={scrollRef}
+          className="main-body scroll"
+          data-scroll={`tr-${session.id}`}
+        >
+          <TranscriptView
+            session={session}
+            items={transcript}
+            mode={viewMode}
+            paused={isPaused}
+            typing={ui.typingSessionId === session.id && !isTurnActive(effectiveTurnState?.phase)}
+            snapshot={snapshot}
+            turnState={effectiveTurnState}
+            onRetryTurn={(retryText) => void handleSend(retryText)}
+            onDismissTurn={() => clearTurnState(session.id)}
+          />
+        </div>
+
+        {showScrollToBottom && (
+          <button
+            type="button"
+            className="scroll-bottom-btn"
+            onClick={() => scrollToBottom('smooth')}
+          >
+            回到底部
+            <Icon name="down" size="xs" />
+          </button>
+        )}
       </div>
 
       <JumpScrubber sessionId={session.id} items={transcript} scrollRef={scrollRef} />
@@ -332,12 +459,34 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
               ? '会话已结束，发消息会重新打开'
               : '继续这个会话'
           }
+          isRunning={isTurnActive(effectiveTurnState?.phase)}
+          onStop={handleStopTurn}
           onSend={handleSend}
-          barLeft={
+          renderBarLeft={({ openImagePicker, openFilePicker }) => (
             <>
+              <button
+                type="button"
+                className="tool"
+                data-tip="添加图片或文件"
+                aria-label="添加附件"
+                onClick={(e) =>
+                  openMenu('attach', e.currentTarget, {
+                    onPickImages: openImagePicker,
+                    onPickFiles: openFilePicker,
+                  })
+                }
+              >
+                <Icon name="plus" size="sm" />
+              </button>
               <SelectButton
                 boxed
-                label={getModelName(session.model)}
+                label={
+                  session.model
+                    ? getModelName(session.model)
+                    : snapshot.models.length > 0
+                      ? '选择模型'
+                      : '未配置模型'
+                }
                 onClick={(e) => openMenu('sessModel', e.currentTarget, { id: session.id })}
               />
               <SelectButton
@@ -346,7 +495,7 @@ export const SessionDetailView: React.FC<SessionDetailViewProps> = ({
                 onClick={(e) => openMenu('sessDevice', e.currentTarget, { id: session.id })}
               />
             </>
-          }
+          )}
         />
       </div>
     </>

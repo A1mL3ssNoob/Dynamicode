@@ -2,6 +2,7 @@ import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { resolveSafeRepoPath } from '../path-utils.js';
 
 export interface ShellSpec {
@@ -156,7 +157,32 @@ export function resolveDefaultShell(
 }
 
 /**
- * Terminate a child process (and its process tree on Windows) safely.
+ * Truncate a UTF-8 string cleanly at code-point boundaries so multi-byte characters
+ * (such as CJK or emoji) are never split into garbled replacement characters.
+ */
+function truncateUtf8Safe(text: string, maxBytes: number): { text: string; bytes: number; truncated: boolean } {
+  if (maxBytes <= 0) {
+    return { text: '', bytes: 0, truncated: text.length > 0 };
+  }
+  const fullBytes = Buffer.byteLength(text, 'utf8');
+  if (fullBytes <= maxBytes) {
+    return { text, bytes: fullBytes, truncated: false };
+  }
+  let usedBytes = 0;
+  let out = '';
+  for (const ch of text) {
+    const chBytes = Buffer.byteLength(ch, 'utf8');
+    if (usedBytes + chBytes > maxBytes) {
+      break;
+    }
+    out += ch;
+    usedBytes += chBytes;
+  }
+  return { text: out, bytes: usedBytes, truncated: true };
+}
+
+/**
+ * Terminate a child process (and its process tree on Windows / process group on POSIX) safely.
  */
 export function terminateProcessTree(child: ChildProcess): void {
   const pid = child.pid;
@@ -190,19 +216,24 @@ export function terminateProcessTree(child: ChildProcess): void {
     return;
   }
 
-  try {
-    child.kill('SIGTERM');
-  } catch {
-    return;
-  }
+  // On POSIX, children are spawned with `detached: true` so `-pid` targets the entire process group
+  const killPosixGroup = (sig: NodeJS.Signals): void => {
+    try {
+      process.kill(-pid, sig);
+    } catch {
+      try {
+        child.kill(sig);
+      } catch {
+        // Ignore already exited
+      }
+    }
+  };
+
+  killPosixGroup('SIGTERM');
 
   const killTimer = setTimeout(() => {
-    try {
-      if (child.exitCode === null) {
-        child.kill('SIGKILL');
-      }
-    } catch {
-      // Ignore
+    if (child.exitCode === null) {
+      killPosixGroup('SIGKILL');
     }
   }, 1500);
   killTimer.unref();
@@ -305,16 +336,21 @@ export function execRun(options: ExecRunOptions): Promise<ExecRunResult> {
     let timedOut = false;
     let aborted = false;
     let settled = false;
+    let forceSettleTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
 
     const child = spawn(executable, spawnArgs, {
       cwd,
       env: { ...process.env, ...options.env },
       windowsHide: true,
+      detached: process.platform !== 'win32',
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
-    const appendOutput = (stream: 'stdout' | 'stderr', chunkBuf: Buffer): void => {
-      const text = chunkBuf.toString('utf8');
+    const appendDecodedText = (stream: 'stdout' | 'stderr', text: string): void => {
+      if (!text) return;
       options.onData?.({ stream, data: text });
 
       const remaining = maxOutputBytes - totalBytes;
@@ -323,26 +359,31 @@ export function execRun(options: ExecRunOptions): Promise<ExecRunResult> {
         return;
       }
 
-      const slice =
-        chunkBuf.byteLength > remaining
-          ? chunkBuf.subarray(0, remaining).toString('utf8')
-          : text;
-      if (chunkBuf.byteLength > remaining) {
+      const safeSlice = truncateUtf8Safe(text, remaining);
+      if (safeSlice.truncated) {
         truncated = true;
       }
-      totalBytes += Buffer.byteLength(slice, 'utf8');
+      totalBytes += safeSlice.bytes;
       if (stream === 'stdout') {
-        stdout += slice;
+        stdout += safeSlice.text;
       } else {
-        stderr += slice;
+        stderr += safeSlice.text;
       }
+    };
+
+    const appendOutput = (stream: 'stdout' | 'stderr', chunkBuf: Buffer): void => {
+      const decoder = stream === 'stdout' ? stdoutDecoder : stderrDecoder;
+      appendDecodedText(stream, decoder.write(chunkBuf));
     };
 
     child.stdout?.on('data', (chunk: Buffer) => appendOutput('stdout', chunk));
     child.stderr?.on('data', (chunk: Buffer) => appendOutput('stderr', chunk));
+    child.stdout?.on('end', () => appendDecodedText('stdout', stdoutDecoder.end()));
+    child.stderr?.on('end', () => appendDecodedText('stderr', stderrDecoder.end()));
 
     const cleanup = (): void => {
       if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (forceSettleTimer) clearTimeout(forceSettleTimer);
       options.signal?.removeEventListener('abort', onAbort);
     };
 
@@ -351,6 +392,33 @@ export function execRun(options: ExecRunOptions): Promise<ExecRunResult> {
       settled = true;
       cleanup();
       resolve(result);
+    };
+
+    const settleWithExit = (exitCode: number | null, signal: NodeJS.Signals | null): void => {
+      appendDecodedText('stdout', stdoutDecoder.end());
+      appendDecodedText('stderr', stderrDecoder.end());
+
+      const ok = !timedOut && !aborted && exitCode === 0;
+      const error = timedOut
+        ? `Command timed out after ${timeoutMs}ms`
+        : aborted
+          ? 'Command aborted'
+          : exitCode !== 0
+            ? stderr.trim() || `Process exited with code ${exitCode ?? 'unknown'}`
+            : undefined;
+
+      finish({
+        ok,
+        exitCode,
+        signal,
+        stdout,
+        stderr,
+        durationMs: Date.now() - startMs,
+        timedOut,
+        aborted,
+        truncated,
+        error,
+      });
     };
 
     const onAbort = (): void => {
@@ -386,28 +454,25 @@ export function execRun(options: ExecRunOptions): Promise<ExecRunResult> {
       });
     });
 
-    child.on('close', (exitCode, signal) => {
-      const ok = !timedOut && !aborted && exitCode === 0;
-      const error = timedOut
-        ? `Command timed out after ${timeoutMs}ms`
-        : aborted
-          ? 'Command aborted'
-          : exitCode !== 0
-            ? stderr.trim() || `Process exited with code ${exitCode ?? 'unknown'}`
-            : undefined;
+    child.on('exit', (exitCode, signal) => {
+      // On abort/timeout, prevent inherited grandchild stdout/stderr FDs from hanging `close` forever
+      if ((aborted || timedOut) && !settled && !forceSettleTimer) {
+        forceSettleTimer = setTimeout(() => {
+          if (settled) return;
+          try {
+            child.stdout?.destroy();
+            child.stderr?.destroy();
+          } catch {
+            // Ignore stream destroy errors
+          }
+          settleWithExit(exitCode, signal);
+        }, 500);
+        forceSettleTimer.unref();
+      }
+    });
 
-      finish({
-        ok,
-        exitCode,
-        signal,
-        stdout,
-        stderr,
-        durationMs: Date.now() - startMs,
-        timedOut,
-        aborted,
-        truncated,
-        error,
-      });
+    child.on('close', (exitCode, signal) => {
+      settleWithExit(exitCode, signal);
     });
   });
 }
@@ -445,8 +510,12 @@ export class TerminalSessionManager {
         ...options.env,
       },
       windowsHide: true,
+      detached: process.platform !== 'win32',
       stdio: ['pipe', 'pipe', 'pipe'],
     });
+
+    // Guard against unhandled EPIPE errors when writing to an already-exited shell
+    child.stdin?.on('error', () => {});
 
     const info: TerminalSessionInfo = {
       ptyId,
@@ -466,16 +535,26 @@ export class TerminalSessionManager {
 
     this.sessions.set(ptyId, entry);
 
-    const emitData = (buf: Buffer): void => {
-      if (entry.closed) return;
-      this.callbacks.onData?.(ptyId, buf.toString('utf8'));
-    };
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
 
-    child.stdout?.on('data', emitData);
-    child.stderr?.on('data', emitData);
+    child.stdout?.on('data', (buf: Buffer) => {
+      if (entry.closed) return;
+      const text = stdoutDecoder.write(buf);
+      if (text) this.callbacks.onData?.(ptyId, text);
+    });
+    child.stderr?.on('data', (buf: Buffer) => {
+      if (entry.closed) return;
+      const text = stderrDecoder.write(buf);
+      if (text) this.callbacks.onData?.(ptyId, text);
+    });
 
     const handleExit = (code: number | null): void => {
       if (entry.closed) return;
+      const tailOut = stdoutDecoder.end();
+      const tailErr = stderrDecoder.end();
+      if (tailOut) this.callbacks.onData?.(ptyId, tailOut);
+      if (tailErr) this.callbacks.onData?.(ptyId, tailErr);
       entry.closed = true;
       this.sessions.delete(ptyId);
       this.callbacks.onExit?.(ptyId, code ?? 0);

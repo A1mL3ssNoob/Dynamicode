@@ -6,6 +6,7 @@ import {
 } from '@dynamic/protocol';
 import { Icon } from '../../components/Icons';
 import {
+  EffortPicker,
   MainHeader,
   PopoverMenuItem,
   RankModelPicker,
@@ -34,7 +35,7 @@ interface ParetoChartProps {
 }
 
 const ParetoChart: React.FC<ParetoChartProps> = ({ rule, rank }) => {
-  if (rank.rows.length === 0) return null;
+  if (!rank.hasScores || rank.rows.length === 0) return null;
   const W = 660;
   const H = 270;
   const L = 40;
@@ -299,6 +300,7 @@ const RouteCategoryDetail: React.FC<RouteCategoryDetailProps> = ({ snapshot, rul
   const {
     canBack,
     goBack,
+    navigate,
     openMenu,
     dispatchAction,
     showToast,
@@ -477,9 +479,11 @@ const RouteCategoryDetail: React.FC<RouteCategoryDetailProps> = ({ snapshot, rul
     return `输入 ${formatTokensK(inputK)} × $${p.inputPerM}/M + 输出 ${formatTokensK(outputK)} × $${p.outputPerM}/M`;
   };
 
+  const hasAnyBenchmarks = Object.keys(snapshot.benchmarks).length > 0;
   const canAddBench = Object.keys(snapshot.benchmarks).some(
     (bId) => !(bId in rule.weights),
   );
+  const activeRuleModelDef = snapshot.models.find((m) => m.id === resolved.modelId);
 
   return (
     <>
@@ -490,20 +494,36 @@ const RouteCategoryDetail: React.FC<RouteCategoryDetailProps> = ({ snapshot, rul
         onMobileListToggle={() => setMobileListOpen(!mobileListOpen)}
         left={<span className="head-title">{rule.name}</span>}
         right={
-          <>
-            <span className="muted ellipsis">
-              {resolved.isManual ? '你指定的' : routeWhy(rule, rank)}
-            </span>
-            <SelectButton
-              boxed
-              label={
-                resolved.isManual
-                  ? `${resolved.modelName} · 手动`
-                  : resolved.modelName
-              }
-              onClick={(e) => openPickMenu(e.currentTarget)}
-            />
-          </>
+          snapshot.models.length > 0 ? (
+            <>
+              <span className="muted ellipsis">
+                {resolved.isManual ? '你指定的' : routeWhy(rule, rank)}
+              </span>
+              <SelectButton
+                boxed
+                label={
+                  resolved.isManual
+                    ? `${resolved.modelName} · 手动`
+                    : resolved.modelName
+                }
+                onClick={(e) => openPickMenu(e.currentTarget)}
+              />
+              <EffortPicker
+                value={rule.effort ?? 'medium'}
+                supported={activeRuleModelDef?.supportedEfforts}
+                onChange={(effort) => void updateRule({ effort })}
+                compact
+              />
+            </>
+          ) : (
+            <button
+              type="button"
+              className="btn primary"
+              onClick={() => navigate('#/settings/account')}
+            >
+              前往 Coding Agent 登录
+            </button>
+          )
         }
       />
 
@@ -523,6 +543,7 @@ const RouteCategoryDetail: React.FC<RouteCategoryDetailProps> = ({ snapshot, rul
                 <button
                   type="button"
                   className="btn"
+                  disabled={!hasAnyBenchmarks}
                   onClick={() => void handleRewriteWeights()}
                 >
                   <Icon name="sparkles" size="sm" />
@@ -531,40 +552,61 @@ const RouteCategoryDetail: React.FC<RouteCategoryDetailProps> = ({ snapshot, rul
               )}
             </div>
             <div className="rows">
-              {weightEntries.map(([bId, weight]) => {
-                const bench = snapshot.benchmarks[bId];
-                if (!bench) return null;
-                return (
-                  <div key={bId} className="r">
-                    <span className="lbl" style={{ flex: 'none', width: 168, fontWeight: 600 }}>
-                      {bench.name}
-                    </span>
-                    <span className="grow muted ellipsis">{bench.what}</span>
-                    <input
-                      type="range"
-                      min={5}
-                      max={80}
-                      step={5}
-                      value={weight}
-                      aria-label={`${bench.name} 权重`}
-                      style={{ width: 88, accentColor: 'var(--accent)' }}
-                      onChange={(e) => {
-                        const nextW = rebalanceWeights(
-                          rule.weights,
-                          bId,
-                          Number(e.target.value),
-                        );
-                        void updateRule({ weights: nextW });
-                      }}
-                    />
-                    <SelectButton
-                      boxed
-                      label={`${weight}%`}
-                      onClick={(e) => openWeightMenu(e.currentTarget, bId)}
-                    />
-                  </div>
-                );
-              })}
+              {!hasAnyBenchmarks ? (
+                <div className="r">
+                  <span className="lbl muted">
+                    暂无评测分 — 请先拉取官方评测数据，再配置或生成权重
+                  </span>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => navigate('#/settings/bench')}
+                  >
+                    前往模型评测拉取
+                  </button>
+                </div>
+              ) : weightEntries.length === 0 ? (
+                <div className="r">
+                  <span className="lbl muted">
+                    尚未给该类别分配评测权重，可添加评测项或让主 Bot 自动生成
+                  </span>
+                </div>
+              ) : (
+                weightEntries.map(([bId, weight]) => {
+                  const bench = snapshot.benchmarks[bId];
+                  if (!bench) return null;
+                  return (
+                    <div key={bId} className="r">
+                      <span className="lbl" style={{ flex: 'none', width: 168, fontWeight: 600 }}>
+                        {bench.name}
+                      </span>
+                      <span className="grow muted ellipsis">{bench.what}</span>
+                      <input
+                        type="range"
+                        min={5}
+                        max={80}
+                        step={5}
+                        value={weight}
+                        aria-label={`${bench.name} 权重`}
+                        style={{ width: 88, accentColor: 'var(--accent)' }}
+                        onChange={(e) => {
+                          const nextW = rebalanceWeights(
+                            rule.weights,
+                            bId,
+                            Number(e.target.value),
+                          );
+                          void updateRule({ weights: nextW });
+                        }}
+                      />
+                      <SelectButton
+                        boxed
+                        label={`${weight}%`}
+                        onClick={(e) => openWeightMenu(e.currentTarget, bId)}
+                      />
+                    </div>
+                  );
+                })
+              )}
               {canAddBench && (
                 <div className="r">
                   <button
@@ -636,9 +678,25 @@ const RouteCategoryDetail: React.FC<RouteCategoryDetailProps> = ({ snapshot, rul
               />
             </div>
 
-            {tab === 'par' && (
+            {tab === 'par' && rank.hasScores && (
               <div className="card pareto-card">
                 <ParetoChart rule={rule} rank={rank} />
+              </div>
+            )}
+
+            {!rank.hasScores && (
+              <div className="card row" style={{ padding: '12px 14px', marginBottom: 12 }}>
+                <Icon name="info" size="sm" />
+                <span className="grow muted" style={{ fontSize: 13.5 }}>
+                  暂无评测分 — 以下仅列出已登录厂商的真实模型与实时折合费用；拉取官方评测后即可计算帕累托前沿与推荐排行。
+                </span>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => navigate('#/settings/bench')}
+                >
+                  前往模型评测拉取
+                </button>
               </div>
             )}
 
@@ -660,54 +718,66 @@ const RouteCategoryDetail: React.FC<RouteCategoryDetailProps> = ({ snapshot, rul
                   </tr>
                 </thead>
                 <tbody>
-                  {list.map((r, i) => {
-                    const isPick = r.modelId === rank.pick.modelId;
-                    const isDominated = tab === 'par' && r.layer > 1;
-                    return (
-                      <tr
-                        key={r.modelId}
-                        className={`${isPick ? 'top' : ''} ${isDominated ? 'dim' : ''}`.trim()}
-                      >
-                        <td className="rk num">{i + 1}</td>
-                        <td className="bm">
-                          {r.modelName}
-                          {isPick ? (
-                            <span className="tag blue">推荐</span>
-                          ) : tab === 'par' && r.layer === 1 ? (
-                            <span className="tag">前沿</span>
-                          ) : null}
-                          {isDominated && r.dominatedByName && (
-                            <div className="by">被 {r.dominatedByName} 全面超过</div>
-                          )}
-                        </td>
-                        {weightEntries.map(([bId]) => {
-                          const bench = snapshot.benchmarks[bId];
-                          const rawVal = bench?.scores[r.modelId];
-                          const ns = normScore(bench, r.modelId);
-                          if (ns === null || rawVal === undefined) {
+                  {list.length === 0 ? (
+                    <tr>
+                      <td colSpan={weightEntries.length + 4}>
+                        <div className="empty">
+                          尚未检测到已登录的 Coding Agent 模型，请先前往「Coding Agent」登录。
+                        </div>
+                      </td>
+                    </tr>
+                  ) : (
+                    list.map((r, i) => {
+                      const isPick = rank.hasScores && r.modelId === rank.pick.modelId;
+                      const isDominated = rank.hasScores && tab === 'par' && r.layer > 1;
+                      return (
+                        <tr
+                          key={r.modelId}
+                          className={`${isPick ? 'top' : ''} ${isDominated ? 'dim' : ''}`.trim()}
+                        >
+                          <td className="rk num">{i + 1}</td>
+                          <td className="bm">
+                            {r.modelName}
+                            {isPick ? (
+                              <span className="tag blue">推荐</span>
+                            ) : rank.hasScores && tab === 'par' && r.layer === 1 ? (
+                              <span className="tag">前沿</span>
+                            ) : null}
+                            {isDominated && r.dominatedByName && (
+                              <div className="by">被 {r.dominatedByName} 全面超过</div>
+                            )}
+                          </td>
+                          {weightEntries.map(([bId]) => {
+                            const bench = snapshot.benchmarks[bId];
+                            const rawVal = bench?.scores[r.modelId];
+                            const ns = normScore(bench, r.modelId);
+                            if (ns === null || rawVal === undefined) {
+                              return (
+                                <td key={bId} className="num ra muted">
+                                  —
+                                </td>
+                              );
+                            }
                             return (
-                              <td key={bId} className="num ra muted">
-                                —
+                              <td
+                                key={bId}
+                                className="num ra muted"
+                                data-tip={`${bench.name} ${formatScore(bench, rawVal)}，第一名的 ${Math.round(ns)}%`}
+                              >
+                                {Math.round(ns)}
                               </td>
                             );
-                          }
-                          return (
-                            <td
-                              key={bId}
-                              className="num ra muted"
-                              data-tip={`${bench.name} ${formatScore(bench, rawVal)}，第一名的 ${Math.round(ns)}%`}
-                            >
-                              {Math.round(ns)}
-                            </td>
-                          );
-                        })}
-                        <td className="num ra sc">{r.score.toFixed(1)}</td>
-                        <td className="num ra" data-tip={costTip(r.modelId)}>
-                          {formatCost(r.cost)}
-                        </td>
-                      </tr>
-                    );
-                  })}
+                          })}
+                          <td className="num ra sc">
+                            {r.hasScore ? r.score.toFixed(1) : <span className="muted">—</span>}
+                          </td>
+                          <td className="num ra" data-tip={costTip(r.modelId)}>
+                            {r.hasPrice ? formatCost(r.cost) : <span className="muted">—</span>}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
                 </tbody>
               </table>
             </div>
@@ -887,6 +957,137 @@ export const RouteView: React.FC<RouteViewProps> = ({ snapshot, subSegment }) =>
     snapshot.orchestrationGuide?.isCustom ||
     snapshot.orchestrationGuide?.content !== DEFAULT_ORCHESTRATION_GUIDE;
 
+  // Summarize authenticated CLI providers for the active catalog banner
+  const activeCliAccounts = useMemo(() => {
+    const map = new Map<string, { provider: string; label?: string }>();
+    const sources = [
+      ...(snapshot.cliAccounts ?? []),
+      ...snapshot.devices.flatMap((d) => (d.status !== 'offline' ? (d.cliAccounts ?? []) : [])),
+    ];
+    for (const acc of sources) {
+      if (acc.authenticated && acc.provider !== 'github') {
+        map.set(acc.provider, { provider: acc.provider, label: acc.accountLabel });
+      }
+    }
+    return Array.from(map.values());
+  }, [snapshot.cliAccounts, snapshot.devices]);
+
+  const providerDisplayName = (p: string) =>
+    p === 'claude'
+      ? 'Claude Code'
+      : p === 'codex'
+        ? 'Codex'
+        : p === 'antigravity'
+          ? 'Antigravity'
+          : p;
+
+  const hiddenAgents = new Set(snapshot.settings.hiddenAgents ?? []);
+  const hiddenModels = new Set(snapshot.settings.hiddenModels ?? []);
+  const vendorToAgent = (vendor: string) =>
+    vendor === 'anthropic'
+      ? 'claude'
+      : vendor === 'openai'
+        ? 'codex'
+        : vendor === 'antigravity' || vendor === 'google'
+          ? 'antigravity'
+          : vendor;
+
+  const visibleSnapshotModels = snapshot.models.filter(
+    (m) =>
+      !hiddenModels.has(m.id) &&
+      !hiddenAgents.has(vendorToAgent(m.vendor)) &&
+      !hiddenAgents.has(m.vendor),
+  );
+  const filteredRankSnapshot = useMemo(
+    () => ({
+      models: visibleSnapshotModels,
+      benchmarks: snapshot.benchmarks,
+      modelPrices: snapshot.modelPrices,
+    }),
+    [visibleSnapshotModels, snapshot.benchmarks, snapshot.modelPrices],
+  );
+  const mainModelDef = snapshot.models.find(
+    (m) => m.id === snapshot.settings.mainModel,
+  );
+
+  if (snapshot.models.length === 0) {
+    return (
+      <>
+        <MainHeader
+          showBack={canBack}
+          onBack={() => goBack()}
+          showMobileListToggle
+          onMobileListToggle={() => setMobileListOpen(!mobileListOpen)}
+          left={<span className="head-title">模型与路由</span>}
+          right={
+            <button
+              type="button"
+              className="btn ghost"
+              onClick={() => navigate('#/settings/bench')}
+            >
+              <Icon name="target" size="sm" />
+              查看评测分数
+            </button>
+          }
+        />
+
+        <div className="main-body scroll">
+          <div className="page narrow" style={{ paddingTop: 0 }}>
+            <div className="section">
+              <div className="card pad" style={{ padding: '32px 24px', textAlign: 'center' }}>
+                <div className="serif" style={{ fontSize: 20, fontWeight: 600, marginBottom: 8 }}>
+                  尚未检测到已登录的 Coding Agent 模型
+                </div>
+                <p
+                  className="muted"
+                  style={{ maxWidth: 480, margin: '0 auto 18px', fontSize: 14, lineHeight: 1.65 }}
+                >
+                  Dynamicode 仅展示并调度你本机已安装且已完成官方登录的 Coding Agent 模型，绝不虚构或预填未登录厂商的模型。
+                </p>
+                <button
+                  type="button"
+                  className="btn primary"
+                  onClick={() => navigate('#/settings/account')}
+                >
+                  <Icon name="bot" size="sm" />
+                  前往 Coding Agent 检测登录
+                </button>
+              </div>
+            </div>
+
+            <div className="section">
+              <div className="section-head">
+                <span className="section-title">编排指南</span>
+              </div>
+              <div className="rows">
+                <div
+                  className="r click"
+                  onClick={() => navigate('#/settings/route/guide')}
+                >
+                  <span className="lbl">编排指南</span>
+                  <span className="muted">{isGuideCustom ? '改过' : '内置'}</span>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      navigate('#/settings/route/guide');
+                    }}
+                  >
+                    查看与编辑
+                  </button>
+                  <span className="muted" style={{ display: 'grid' }}>
+                    <Icon name="right" size="xs" />
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </>
+    );
+  }
+
   return (
     <>
       <MainHeader
@@ -909,24 +1110,66 @@ export const RouteView: React.FC<RouteViewProps> = ({ snapshot, subSegment }) =>
 
       <div className="main-body scroll">
         <div className="page narrow" style={{ paddingTop: 0 }}>
+          {/* Active Authenticated Coding Agent Banner */}
+          <div className="section">
+            <div className="card row" style={{ padding: '10px 14px' }}>
+              <span className="tag add" style={{ fontWeight: 600 }}>
+                实装模型目录
+              </span>
+              <span className="muted grow" style={{ fontSize: 13 }}>
+                {activeCliAccounts.length > 0
+                  ? `当前已登录：${activeCliAccounts
+                      .map((a) =>
+                        a.label
+                          ? `${providerDisplayName(a.provider)} (${a.label})`
+                          : providerDisplayName(a.provider),
+                      )
+                      .join('、')} · 可用模型 ${visibleSnapshotModels.length} / ${snapshot.models.length}`
+                  : `仅展示已同步的真实模型（可用 ${visibleSnapshotModels.length} / ${snapshot.models.length}）`}
+              </span>
+              <button
+                type="button"
+                className="text-btn"
+                style={{ fontSize: 13 }}
+                onClick={() => navigate('#/settings/account')}
+              >
+                管理 Coding Agent
+                <Icon name="right" size="xs" />
+              </button>
+            </div>
+          </div>
+
           {/* 主 Bot */}
           <div className="section">
             <div className="section-head">
               <span className="section-title">主 Bot</span>
             </div>
             <div className="rows">
-              <div className="r">
+              <div className="r" style={{ paddingTop: 10, paddingBottom: 10, flexWrap: 'wrap' }}>
                 <div className="col grow">
                   <span className="lbl">主 Bot 用的模型</span>
                   <span className="muted" style={{ fontSize: 12.5 }}>
                     主 Bot 只负责对话与调度；这是修改主 Bot 模型的唯一入口
                   </span>
                 </div>
-                <SelectButton
-                  boxed
-                  label={getModelName(snapshot.settings.mainModel)}
-                  onClick={(e) => openMainModelMenu(e.currentTarget)}
-                />
+                <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                  <SelectButton
+                    boxed
+                    label={
+                      snapshot.settings.mainModel
+                        ? getModelName(snapshot.settings.mainModel)
+                        : '未选择模型'
+                    }
+                    onClick={(e) => openMainModelMenu(e.currentTarget)}
+                  />
+                  <EffortPicker
+                    value={snapshot.settings.mainEffort ?? 'medium'}
+                    supported={mainModelDef?.supportedEfforts}
+                    onChange={(mainEffort) =>
+                      void dispatchAction('settings.update', { mainEffort })
+                    }
+                  />
+                </div>
               </div>
             </div>
           </div>
@@ -938,26 +1181,48 @@ export const RouteView: React.FC<RouteViewProps> = ({ snapshot, subSegment }) =>
             </div>
             <div className="rows">
               {rules.map((rule) => {
-                const resolved = resolveRouteModel(rule, snapshot);
+                const resolved = resolveRouteModel(rule, filteredRankSnapshot);
+                const ruleModelDef = snapshot.models.find(
+                  (m) => m.id === resolved.modelId,
+                );
                 const stratLabel = rule.strategy === 'strongest' ? '要最强' : '兼顾成本';
                 const btnLabel = resolved.isManual
                   ? `${resolved.modelName} · 手动`
-                  : resolved.modelName;
+                  : resolved.rank.hasScores
+                    ? resolved.modelName
+                    : resolved.modelId
+                      ? `${resolved.modelName} · 待评测`
+                      : '待选择';
                 return (
                   <div
                     key={rule.id}
                     className="r click"
+                    style={{ flexWrap: 'wrap', paddingTop: 8, paddingBottom: 8 }}
                     onClick={() => navigate(`#/settings/route/${rule.id}`)}
                   >
                     <span className="lbl">{rule.name}</span>
                     <span className={`tag ${rule.strategy === 'strongest' ? '' : 'blue'}`}>
                       {stratLabel}
                     </span>
-                    <SelectButton
-                      boxed
-                      label={btnLabel}
-                      onClick={(e) => openRuleModelMenu(e, rule)}
-                    />
+                    <div
+                      className="row"
+                      style={{ gap: 8 }}
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <SelectButton
+                        boxed
+                        label={btnLabel}
+                        onClick={(e) => openRuleModelMenu(e, rule)}
+                      />
+                      <EffortPicker
+                        value={rule.effort ?? 'medium'}
+                        supported={ruleModelDef?.supportedEfforts}
+                        onChange={(effort) =>
+                          void dispatchAction('route.update', { id: rule.id, effort })
+                        }
+                        compact
+                      />
+                    </div>
                     <span className="muted" style={{ display: 'grid' }}>
                       <Icon name="right" size="xs" />
                     </span>

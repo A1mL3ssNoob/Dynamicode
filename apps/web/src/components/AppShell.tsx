@@ -10,6 +10,7 @@ import { GlobalModals } from './GlobalModals';
 import { useApp } from '../store/AppContext';
 import { getRegisteredMenu } from '../views/registry';
 import type { RailSection } from '../types/view-context';
+import { getOpenChannelId } from '../utils/unread';
 
 interface RailItem {
   id: RailSection;
@@ -56,7 +57,6 @@ export const AppShell: React.FC<AppShellProps> = ({
     openModal,
     toast,
     dismissToast,
-    seedWorkspace,
     resetWorkspace,
     mobileListOpen,
     setMobileListOpen,
@@ -64,10 +64,19 @@ export const AppShell: React.FC<AppShellProps> = ({
 
   // Corner red badges matching Prototype/app/core.js `rail()`
   const badges = useMemo(() => {
+    const openChannelId = snapshot ? getOpenChannelId(ctx.route, snapshot) : null;
     const chatUnread = (snapshot?.channels ?? []).reduce(
-      (sum, c) => sum + (c.archived ? 0 : c.unread || 0),
+      (sum, c) => sum + (c.archived || c.id === openChannelId ? 0 : c.unread || 0),
       0,
     );
+    // Sessions waiting for the user already have a card in chat; on the sessions page the list
+    // itself shows what is unread
+    const sessionUnread =
+      ctx.route.a === 'sessions'
+        ? 0
+        : (snapshot?.sessions ?? []).filter(
+            (s) => s.unread && !s.archived && s.status !== 'wait',
+          ).length;
     const triageCount = snapshot?.triage?.length ?? 0;
 
     const reviews = Object.values(snapshot?.reviews ?? {});
@@ -92,12 +101,23 @@ export const AppShell: React.FC<AppShellProps> = ({
       return pendingApproveReviews.has(r.pr);
     }).length;
 
+    const release = snapshot?.release;
+    const hasUpdate = Boolean(
+      release?.availableVersion &&
+        (release.availableVersion !== release.currentVersion ||
+          (release.availableTag &&
+            ctx.desktopConfig?.buildTag &&
+            release.availableTag !== ctx.desktopConfig.buildTag)),
+    );
+
     return {
       chat: chatUnread,
+      sessions: sessionUnread,
       tasks: triageCount,
       review: reviewNeedCount,
+      hasUpdate,
     };
-  }, [snapshot]);
+  }, [snapshot, ctx.route, ctx.desktopConfig?.buildTag]);
 
   const handleToastAction = () => {
     const act = toast?.action;
@@ -137,7 +157,7 @@ export const AppShell: React.FC<AppShellProps> = ({
         />
         <PopoverMenuItem
           icon="server"
-          label="配置 Hub 地址"
+          label="运行模式与多机连接"
           onClick={() => {
             close();
             openModal('hubConfig');
@@ -145,16 +165,8 @@ export const AppShell: React.FC<AppShellProps> = ({
         />
         <div className="menu-sep" />
         <PopoverMenuItem
-          icon="refresh"
-          label="恢复示例数据"
-          onClick={() => {
-            close();
-            void seedWorkspace();
-          }}
-        />
-        <PopoverMenuItem
           icon="trash"
-          label="清空为空白工作区"
+          label="清空工作区数据"
           danger
           onClick={() => {
             close();
@@ -176,12 +188,14 @@ export const AppShell: React.FC<AppShellProps> = ({
 
   const connLabel =
     connectionStatus === 'connected'
-      ? 'Hub 已连接'
+      ? ctx.desktopConfig?.mode === 'remote'
+        ? '已连接远程主节点'
+        : '本机引擎已连接'
       : connectionStatus === 'connecting'
-        ? '正在连接 Hub…'
+        ? '正在连接 Dynamicode 引擎…'
         : connectionStatus === 'reconnecting'
-          ? '正在重连 Hub…'
-          : 'Hub 离线';
+          ? '正在重连 Dynamicode 引擎…'
+          : 'Dynamicode 引擎离线';
 
   return (
     <>
@@ -200,11 +214,13 @@ export const AppShell: React.FC<AppShellProps> = ({
             const count =
               item.id === 'chat'
                 ? badges.chat
-                : item.id === 'tasks'
-                  ? badges.tasks
-                  : item.id === 'review'
-                    ? badges.review
-                    : 0;
+                : item.id === 'sessions'
+                  ? badges.sessions
+                  : item.id === 'tasks'
+                    ? badges.tasks
+                    : item.id === 'review'
+                      ? badges.review
+                      : 0;
             return (
               <button
                 key={item.id}
@@ -233,11 +249,26 @@ export const AppShell: React.FC<AppShellProps> = ({
           <button
             type="button"
             className={`rail-btn ${activeRail === 'settings' ? 'on' : ''}`}
-            data-tip="设置"
-            aria-label="设置"
-            onClick={() => navigate('#/settings')}
+            data-tip={badges.hasUpdate ? '发现新版本 · 点击更新' : '设置'}
+            aria-label={badges.hasUpdate ? '设置（发现新版本）' : '设置'}
+            onClick={() => navigate(badges.hasUpdate ? '#/settings/release' : '#/settings')}
           >
             <Icon name="settings" size="lg" />
+            {badges.hasUpdate && (
+              <span
+                className="dot-badge"
+                data-tip="发现新版本 · 点击更新"
+                style={{
+                  top: 3,
+                  right: 3,
+                  width: 9,
+                  minWidth: 9,
+                  height: 9,
+                  padding: 0,
+                  background: 'var(--accent)',
+                }}
+              />
+            )}
           </button>
 
           <button

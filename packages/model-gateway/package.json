@@ -22,6 +22,10 @@
       "types": "./dist/handoff.d.ts",
       "import": "./dist/handoff.js"
     },
+    "./live-catalog": {
+      "types": "./dist/live-catalog.d.ts",
+      "import": "./dist/live-catalog.js"
+    },
     "./drivers": {
       "types": "./dist/drivers/index.d.ts",
       "import": "./dist/drivers/index.js"

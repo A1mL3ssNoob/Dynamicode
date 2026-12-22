@@ -1,7 +1,15 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { Issue, IssuePriority, IssueStatus, WorkspaceSnapshot } from '@dynamic/protocol';
+import type {
+  Issue,
+  IssuePriority,
+  IssueStatus,
+  ReasoningEffort,
+  WorkspaceSnapshot,
+} from '@dynamic/protocol';
 import { Icon } from '../../components/Icons';
+import { MarkdownText } from '../../components/MarkdownText';
 import {
+  EffortPicker,
   MainHeader,
   PopoverMenuItem,
   StatusBadge,
@@ -10,7 +18,6 @@ import {
 import { useApp } from '../../store/AppContext';
 import {
   DEFAULT_ISSUE_LABELS,
-  formatTimeNow,
   ISSUE_STATUSES,
   LabelChips,
   PRI_NAME,
@@ -18,6 +25,7 @@ import {
   PriorityIcon,
   STATUS_NAME,
   StatusIcon,
+  useElapsedText,
   whoName,
   WhoAvatar,
 } from './shared';
@@ -32,6 +40,14 @@ interface ActivityEntry {
   who: string;
   what: string;
   when: string;
+  markdown?: boolean;
+}
+
+interface DispatchRunState {
+  phase: 'idle' | 'dispatching' | 'dispatched' | 'error';
+  sessionId?: string;
+  threadId?: string;
+  error?: string;
 }
 
 export interface IssueDetailViewProps {
@@ -58,13 +74,22 @@ export const IssueDetailView: React.FC<IssueDetailViewProps> = ({ issue, snapsho
   const [title, setTitle] = useState(issue.title);
   const [desc, setDesc] = useState(issue.desc ?? '');
   const [newSub, setNewSub] = useState('');
-  const [localComments, setLocalComments] = useState<ActivityEntry[]>([]);
+  const [runEffort, setRunEffort] = useState<ReasoningEffort>('medium');
+  const [runState, setRunState] = useState<DispatchRunState>({ phase: 'idle' });
+  const [commentSending, setCommentSending] = useState(false);
+  const [commentError, setCommentError] = useState<{ text: string; msg: string } | null>(null);
   const descRef = useRef<HTMLTextAreaElement>(null);
+
+  const dispatchElapsed = useElapsedText(runState.phase === 'dispatching');
+
+  const assignedModelDef =
+    issue.who && issue.who !== 'me' ? models.find((m) => m.id === issue.who) : undefined;
 
   useEffect(() => {
     setTitle(issue.title);
     setDesc(issue.desc ?? '');
-    setLocalComments([]);
+    setRunState({ phase: 'idle' });
+    setCommentError(null);
   }, [issue.id, issue.title, issue.desc]);
 
   useLayoutEffect(() => {
@@ -114,7 +139,12 @@ export const IssueDetailView: React.FC<IssueDetailViewProps> = ({ issue, snapsho
     ...(issue.status === 'review'
       ? [{ who: whoName(issue.who, models), what: '做完了，等你审查', when: issue.updated }]
       : []),
-    ...localComments,
+    ...(issue.comments ?? []).map((c) => ({
+      who: c.author || '我',
+      what: c.text,
+      when: c.time,
+      markdown: true,
+    })),
   ];
 
   const commentKey = `cmt-${issue.id}`;
@@ -150,25 +180,52 @@ export const IssueDetailView: React.FC<IssueDetailViewProps> = ({ issue, snapsho
     void dispatchAction('issue.update', { id: issue.id, subs: nextSubs });
   };
 
-  const submitComment = async () => {
-    const text = commentDraft.trim();
-    if (!text) return;
-    setDraft(commentKey, '');
-    setLocalComments((prev) => [...prev, { who: '我', what: `评论：${text}`, when: formatTimeNow() }]);
-    await dispatchAction('issue.comment', { id: issue.id, text });
+  const submitComment = async (overrideText?: string) => {
+    const text = (overrideText ?? commentDraft).trim();
+    if (!text || commentSending) return;
+    setCommentSending(true);
+    setCommentError(null);
+    if (overrideText === undefined) setDraft(commentKey, '');
+    try {
+      const res = await dispatchAction('issue.comment', { id: issue.id, text });
+      if (!res.ok) {
+        setCommentError({ text, msg: res.error || '发送评论失败，请重试' });
+      }
+    } finally {
+      setCommentSending(false);
+    }
   };
 
   const handleRunIssue = async () => {
-    const model = issue.who && issue.who !== 'me' ? issue.who : 'sonnet';
-    const res = await dispatchAction<{ threadId?: string }>('issue.run', {
+    if (runState.phase === 'dispatching') return;
+    const defaultModel = models.some((m) => m.id === 'sonnet')
+      ? 'sonnet'
+      : (models[0]?.id ?? 'sonnet');
+    const model = issue.who && issue.who !== 'me' ? issue.who : defaultModel;
+    setRunState({ phase: 'dispatching' });
+    const res = await dispatchAction<{ threadId?: string; sessionId?: string }>('issue.run', {
       id: issue.id,
       model,
+      effort: runEffort,
     });
-    if (res.ok && !res.toast) {
-      const tid = res.data?.threadId;
+    if (!res.ok) {
+      setRunState({
+        phase: 'error',
+        error: res.error || '派发给 Agent 失败，请检查 Coding Agent 连接状态后重试',
+      });
+      return;
+    }
+    const tid = res.data?.threadId;
+    const sid = res.data?.sessionId;
+    setRunState({ phase: 'dispatched', sessionId: sid, threadId: tid });
+    if (!res.toast) {
       showToast(
         `${whoName(model, models)} 开始执行 ${issue.id}`,
-        tid ? { label: '查看线程', go: `#/task/${encodeURIComponent(tid)}` } : undefined,
+        sid
+          ? { label: '查看实时会话', go: `#/sessions/${encodeURIComponent(sid)}` }
+          : tid
+            ? { label: '查看线程', go: `#/task/${encodeURIComponent(tid)}` }
+            : undefined,
       );
     }
   };
@@ -415,6 +472,80 @@ export const IssueDetailView: React.FC<IssueDetailViewProps> = ({ issue, snapsho
       <div className="main-body scroll">
         <div className="issue-page">
           <div className="issue-main">
+            {runState.phase !== 'idle' && (
+              <div
+                className="card"
+                style={{
+                  padding: '10px 14px',
+                  marginBottom: 10,
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 10,
+                  background:
+                    runState.phase === 'error'
+                      ? 'var(--danger-soft)'
+                      : runState.phase === 'dispatched'
+                        ? 'var(--ok-soft)'
+                        : 'var(--bg-200)',
+                  boxShadow:
+                    runState.phase === 'error'
+                      ? 'inset 0 0 0 1px color-mix(in srgb, var(--danger) 35%, transparent)'
+                      : runState.phase === 'dispatched'
+                        ? 'inset 0 0 0 1px color-mix(in srgb, var(--ok) 35%, transparent)'
+                        : 'inset 0 0 0 0.5px var(--border-strong)',
+                }}
+              >
+                {runState.phase === 'dispatching' && (
+                  <>
+                    <span className="spinner" />
+                    <span className="grow">
+                      正在创建会话并派发给 Agent…{' '}
+                      <span className="num muted">{dispatchElapsed}</span>
+                    </span>
+                  </>
+                )}
+                {runState.phase === 'error' && (
+                  <>
+                    <Icon name="xCircle" size="sm" style={{ color: 'var(--danger)' }} />
+                    <span className="grow" style={{ color: 'var(--danger)' }}>
+                      {runState.error}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => void handleRunIssue()}
+                    >
+                      重试
+                    </button>
+                  </>
+                )}
+                {runState.phase === 'dispatched' && (
+                  <>
+                    <Icon name="okCircle" size="sm" style={{ color: 'var(--ok)' }} />
+                    <span className="grow" style={{ fontWeight: 500 }}>
+                      已派发执行
+                      {runState.sessionId ? `（${runState.sessionId}）` : ''}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn primary"
+                      onClick={() =>
+                        navigate(
+                          runState.sessionId
+                            ? `#/sessions/${encodeURIComponent(runState.sessionId)}`
+                            : runState.threadId
+                              ? `#/task/${encodeURIComponent(runState.threadId)}`
+                              : '#/sessions',
+                        )
+                      }
+                    >
+                      查看实时会话 →
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+
             <input
               className="issue-title"
               value={title}
@@ -422,7 +553,9 @@ export const IssueDetailView: React.FC<IssueDetailViewProps> = ({ issue, snapsho
               onChange={(e) => setTitle(e.target.value)}
               onBlur={commitTitle}
               onKeyDown={(e) => {
-                if (e.key === 'Enter') e.currentTarget.blur();
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                  e.currentTarget.blur();
+                }
               }}
             />
             <textarea
@@ -461,7 +594,7 @@ export const IssueDetailView: React.FC<IssueDetailViewProps> = ({ issue, snapsho
                 value={newSub}
                 onChange={(e) => setNewSub(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
                     e.preventDefault();
                     addSub();
                   }
@@ -543,25 +676,63 @@ export const IssueDetailView: React.FC<IssueDetailViewProps> = ({ issue, snapsho
             <div className="issue-sec">
               <div className="issue-sec-h">动态</div>
               <div className="acts">
-                {baseActivity.map((act, idx) => (
-                  <div key={idx} className="act-row">
-                    <span className="act-dot" />
-                    <b>{act.who}</b>
-                    <span>{act.what}</span>
-                    <span className="muted">{act.when}</span>
-                  </div>
-                ))}
+                {baseActivity.map((act, idx) =>
+                  act.markdown ? (
+                    <div key={idx} className="col" style={{ gap: 4 }}>
+                      <div className="act-row">
+                        <span className="act-dot" />
+                        <b>{act.who}</b>
+                        <span className="muted">评论</span>
+                        <span className="muted">{act.when}</span>
+                      </div>
+                      <div style={{ paddingLeft: 19 }}>
+                        <MarkdownText text={act.what} />
+                      </div>
+                    </div>
+                  ) : (
+                    <div key={idx} className="act-row">
+                      <span className="act-dot" />
+                      <b>{act.who}</b>
+                      <span>{act.what}</span>
+                      <span className="muted">{act.when}</span>
+                    </div>
+                  ),
+                )}
               </div>
+              {commentError && (
+                <div
+                  className="row"
+                  style={{
+                    marginTop: 8,
+                    padding: '8px 12px',
+                    borderRadius: 'var(--r-md)',
+                    background: 'var(--danger-soft)',
+                    color: 'var(--danger)',
+                    fontSize: 13.5,
+                  }}
+                >
+                  <Icon name="xCircle" size="sm" />
+                  <span className="grow">{commentError.msg}</span>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => void submitComment(commentError.text)}
+                  >
+                    重试
+                  </button>
+                </div>
+              )}
               <div style={{ marginTop: 12 }}>
                 <div className="composer-wrap">
                   <div className="composer">
                     <textarea
                       rows={1}
                       value={commentDraft}
+                      disabled={commentSending}
                       placeholder="写评论，或者 @ 一个模型让它处理"
                       onChange={(e) => setDraft(commentKey, e.target.value)}
                       onKeyDown={(e) => {
-                        if (e.key === 'Enter' && !e.shiftKey) {
+                        if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                           e.preventDefault();
                           void submitComment();
                         }
@@ -571,11 +742,12 @@ export const IssueDetailView: React.FC<IssueDetailViewProps> = ({ issue, snapsho
                       <div className="grow" />
                       <button
                         type="button"
-                        className={`send ${commentDraft.trim() ? '' : 'off'}`}
+                        disabled={commentSending || !commentDraft.trim()}
+                        className={`send ${commentDraft.trim() && !commentSending ? '' : 'off'}`}
                         aria-label="发送评论"
                         onClick={() => void submitComment()}
                       >
-                        <Icon name="arrowUp" size="sm" />
+                        {commentSending ? <span className="spinner" /> : <Icon name="arrowUp" size="sm" />}
                       </button>
                     </div>
                   </div>
@@ -652,24 +824,86 @@ export const IssueDetailView: React.FC<IssueDetailViewProps> = ({ issue, snapsho
               <span className="prop-v">{issue.created}</span>
             </div>
 
-            <div className="side-cta">
-              {thread && thread.status !== 'done' ? (
+            {(!thread || thread.status === 'done') &&
+              issue.status !== 'done' &&
+              issue.status !== 'canceled' && (
+                <div className="prop" style={{ marginTop: 4 }}>
+                  <span className="muted">思考深度</span>
+                  <EffortPicker
+                    compact
+                    value={runEffort}
+                    supported={assignedModelDef?.supportedEfforts}
+                    onChange={setRunEffort}
+                  />
+                </div>
+              )}
+
+            <div className="side-cta col" style={{ gap: 8 }}>
+              {runState.phase === 'dispatched' && (runState.sessionId || runState.threadId) ? (
                 <button
                   type="button"
-                  className="btn block"
-                  onClick={() => navigate(`#/task/${encodeURIComponent(thread.id)}`)}
+                  className="btn primary block"
+                  onClick={() =>
+                    navigate(
+                      runState.sessionId
+                        ? `#/sessions/${encodeURIComponent(runState.sessionId)}`
+                        : `#/task/${encodeURIComponent(runState.threadId!)}`,
+                    )
+                  }
                 >
-                  <Icon name="fork" size="sm" />
-                  查看线程 {thread.id}
+                  <Icon name="sessions" size="sm" />
+                  已派发执行 · 查看实时会话 →
                 </button>
+              ) : thread && thread.status !== 'done' ? (
+                <>
+                  {linkedSession && (
+                    <button
+                      type="button"
+                      className="btn primary block"
+                      onClick={() =>
+                        navigate(`#/sessions/${encodeURIComponent(linkedSession.id)}`)
+                      }
+                    >
+                      <Icon name="sessions" size="sm" />
+                      查看实时会话 {linkedSession.id} →
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn block"
+                    onClick={() => navigate(`#/task/${encodeURIComponent(thread.id)}`)}
+                  >
+                    <Icon name="fork" size="sm" />
+                    查看线程 {thread.id}
+                  </button>
+                </>
               ) : issue.status === 'done' || issue.status === 'canceled' ? null : (
                 <button
                   type="button"
                   className="btn primary block"
+                  disabled={runState.phase === 'dispatching'}
                   onClick={() => void handleRunIssue()}
                 >
-                  <Icon name="play" size="sm" />
-                  交给 AI 执行
+                  {runState.phase === 'dispatching' ? (
+                    <>
+                      <span className="spinner" />
+                      正在派发… {dispatchElapsed}
+                    </>
+                  ) : (
+                    <>
+                      <Icon name="play" size="sm" />
+                      交给 AI 执行
+                    </>
+                  )}
+                </button>
+              )}
+              {runState.phase === 'error' && (
+                <button
+                  type="button"
+                  className="btn danger block"
+                  onClick={() => void handleRunIssue()}
+                >
+                  重试派发
                 </button>
               )}
             </div>

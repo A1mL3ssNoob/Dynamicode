@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from 'react';
-import type { Thread, WorkspaceSnapshot } from '@dynamic/protocol';
+import type { MessageAttachment, Thread, WorkspaceSnapshot } from '@dynamic/protocol';
 import { Icon, type IconName } from '../../components/Icons';
 import {
   MainHeader,
@@ -8,6 +8,7 @@ import {
   StatusBadge,
 } from '../../components/Primitives';
 import { useApp } from '../../store/AppContext';
+import { formatToolDisplay } from '../../utils/toolFormat';
 import {
   AskCardView,
   CiSideCard,
@@ -29,7 +30,6 @@ import {
   getWaitLabel,
   isAskPending,
   patchChatUiState,
-  SAMPLE_TOOL_CALLS,
   useChatUiState,
 } from './chatHelpers';
 
@@ -149,16 +149,23 @@ export const ThreadDetailMain: React.FC<ThreadDetailProps> = ({ threadId, snapsh
   const badgeStatus = thread.status === 'pause' ? 'pause' : wait ? 'wait' : thread.status;
   const badgeLabel = thread.status === 'pause' ? '已暂停' : wait || undefined;
 
-  const handleFollowUp = async (text: string) => {
+  const handleFollowUp = async (text: string, attachments?: MessageAttachment[]) => {
     const activeSess = getActiveSession(thread.id, snapshot);
     const res = await dispatchAction('thread.followUp', {
       threadId: thread.id,
       text,
+      ...(attachments && attachments.length > 0 ? { attachments } : {}),
     });
+    if (!res.ok) {
+      if (!res.toast) {
+        showToast(res.error || '发送补充说明失败，请检查引擎连接');
+      }
+      return;
+    }
     if (scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-    if (res.ok && !res.toast) {
+    if (!res.toast) {
       showToast(
         activeSess
           ? `已转给 ${activeSess.id}，做完手头这一步就按你说的改`
@@ -313,31 +320,53 @@ export const ThreadDetailMain: React.FC<ThreadDetailProps> = ({ threadId, snapsh
                     )}
                   </div>
 
-                  {typeof item.tools === 'number' && item.tools > 0 && (
-                    <div className="tl-sub">
-                      <button
-                        type="button"
-                        className="collapse-btn"
-                        onClick={() => toggleOpenKey(toolsKey, false)}
-                      >
-                        {item.tools} 次工具调用
-                        <Icon name={toolsOpen ? 'up' : 'down'} size="xs" />
-                      </button>
-                      {toolsOpen && (
-                        <div className="code" style={{ marginTop: 8 }}>
-                          {SAMPLE_TOOL_CALLS.join('\n')}
-                          {item.tools > SAMPLE_TOOL_CALLS.length && (
-                            <>
-                              {'\n'}
-                              <span className="c">
-                                … 还有 {item.tools - SAMPLE_TOOL_CALLS.length} 条
-                              </span>
-                            </>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  )}
+                  {typeof item.tools === 'number' && item.tools > 0 && (() => {
+                    const sessTranscript = item.session
+                      ? (snapshot.transcripts[item.session] ?? [])
+                      : [];
+                    const realToolLines = sessTranscript
+                      .filter((tr) => tr.k === 'tool' || tr.k === 'cmd')
+                      .map((tr) => {
+                        if (tr.k === 'tool') {
+                          const fmt = formatToolDisplay(tr.verb, tr.arg);
+                          return fmt.arg ? `${fmt.verb} ${fmt.arg}` : fmt.verb;
+                        }
+                        const fmt = formatToolDisplay('Run', tr.command);
+                        return fmt.arg ? `${fmt.verb} ${fmt.arg}` : fmt.verb;
+                      });
+                    const displayedLines = realToolLines.slice(0, 12);
+                    const hiddenCount = Math.max(0, realToolLines.length - displayedLines.length);
+
+                    return (
+                      <div className="tl-sub">
+                        <button
+                          type="button"
+                          className="collapse-btn"
+                          onClick={() => toggleOpenKey(toolsKey, false)}
+                        >
+                          {item.tools} 次工具调用
+                          <Icon name={toolsOpen ? 'up' : 'down'} size="xs" />
+                        </button>
+                        {toolsOpen && (
+                          <div className="code" style={{ marginTop: 8 }}>
+                            {displayedLines.length > 0 ? (
+                              <>
+                                {displayedLines.join('\n')}
+                                {hiddenCount > 0 && (
+                                  <>
+                                    {'\n'}
+                                    <span className="c">… 还有 {hiddenCount} 条</span>
+                                  </>
+                                )}
+                              </>
+                            ) : (
+                              <span className="c">暂无详细工具日志</span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
 
                   {item.link && (
                     <div className="tl-sub">
@@ -384,17 +413,22 @@ export const ThreadDetailMain: React.FC<ThreadDetailProps> = ({ threadId, snapsh
             : '补充或修改要求，主 Bot 会转给这个线程'
         }
         onSend={handleFollowUp}
-        barLeft={
+        renderBarLeft={({ openImagePicker, openFilePicker }) => (
           <button
             type="button"
             className="tool"
-            data-tip="添加"
+            data-tip="添加图片或文件"
             aria-label="添加附件"
-            onClick={(e) => openMenu('attach', e.currentTarget)}
+            onClick={(e) =>
+              openMenu('attach', e.currentTarget, {
+                onPickImages: openImagePicker,
+                onPickFiles: openFilePicker,
+              })
+            }
           >
             <Icon name="plus" size="sm" />
           </button>
-        }
+        )}
       />
     </>
   );

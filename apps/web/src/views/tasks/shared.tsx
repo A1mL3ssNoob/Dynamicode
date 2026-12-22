@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import type {
   Issue,
   IssueLabelDef,
@@ -60,6 +60,25 @@ export const DEFAULT_ISSUE_LABELS: Record<string, IssueLabelDef> = {
 export function formatTimeNow(): string {
   const d = new Date();
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+export function useElapsedText(active: boolean): string {
+  const [elapsedMs, setElapsedMs] = useState(0);
+
+  useEffect(() => {
+    if (!active) {
+      setElapsedMs(0);
+      return;
+    }
+    const start = Date.now();
+    setElapsedMs(0);
+    const id = window.setInterval(() => {
+      setElapsedMs(Date.now() - start);
+    }, 100);
+    return () => window.clearInterval(id);
+  }, [active]);
+
+  return `${(elapsedMs / 1000).toFixed(1)}s`;
 }
 
 export function whoName(who: string | null | undefined, models: ModelDefinition[]): string {

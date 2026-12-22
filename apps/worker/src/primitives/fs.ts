@@ -1,3 +1,5 @@
+import crypto from 'node:crypto';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { DiffLine } from '@dynamic/protocol';
@@ -81,6 +83,39 @@ export interface FsGlobOptions {
 const DEFAULT_GLOB_IGNORE = new Set(['.git', 'node_modules', '.pnpm-store']);
 
 /**
+ * Verify that `targetAbsPath` (or its nearest existing ancestor directory when creating a new file)
+ * resolves via `fs.realpathSync` strictly inside `fs.realpathSync(repoRoot)`.
+ * Blocks symlink escapes out of the workspace root.
+ */
+function assertRealPathInsideRoot(
+  repoRoot: string,
+  targetAbsPath: string,
+  originalInputPath: string,
+): void {
+  const realRoot = fsSync.realpathSync(path.resolve(repoRoot));
+  let probe = path.resolve(targetAbsPath);
+
+  while (!fsSync.existsSync(probe)) {
+    const parent = path.dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+
+  if (!fsSync.existsSync(probe)) {
+    return;
+  }
+
+  const realTarget = fsSync.realpathSync(probe);
+  const rel = path.relative(realRoot, realTarget);
+  if (rel.startsWith('..') || path.isAbsolute(rel) || /^[a-zA-Z]:/.test(rel)) {
+    throw new PathTraversalError(
+      originalInputPath,
+      `Symlink target "${realTarget}" escapes workspace root "${realRoot}"`,
+    );
+  }
+}
+
+/**
  * Read a UTF-8 text file safely inside `repoRoot`, returning normalized LF content
  * and optional 1-based inclusive line slicing.
  */
@@ -91,6 +126,7 @@ export async function fsRead(
 ): Promise<FsReadResult> {
   const normalizedPath = assertValidRepoRelativePath(posixPath);
   const absPath = resolveSafeRepoPath(repoRoot, normalizedPath);
+  assertRealPathInsideRoot(repoRoot, absPath, posixPath);
 
   const rawBuffer = await fs.readFile(absPath);
   const rawText = rawBuffer.toString('utf8');
@@ -280,6 +316,7 @@ export async function fsPatch(
 ): Promise<FsPatchResult> {
   const normalizedPath = assertValidRepoRelativePath(posixPath);
   const absPath = resolveSafeRepoPath(repoRoot, normalizedPath);
+  assertRealPathInsideRoot(repoRoot, absPath, posixPath);
 
   const spec: FsPatchSpec =
     typeof patch === 'string'
@@ -336,8 +373,25 @@ export async function fsPatch(
   const targetEol = resolveTargetEol(existingEol, spec.eol);
   const finalOutput = normalizeLineEndings(afterLf, targetEol);
 
-  await fs.mkdir(path.dirname(absPath), { recursive: true });
-  await fs.writeFile(absPath, finalOutput, 'utf8');
+  const parentDir = path.dirname(absPath);
+  await fs.mkdir(parentDir, { recursive: true });
+  assertRealPathInsideRoot(repoRoot, absPath, posixPath);
+
+  const tmpPath = path.join(
+    parentDir,
+    `.${path.basename(absPath)}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`,
+  );
+  try {
+    await fs.writeFile(tmpPath, finalOutput, 'utf8');
+    fsSync.renameSync(tmpPath, absPath);
+  } catch (err) {
+    try {
+      fsSync.rmSync(tmpPath, { force: true });
+    } catch {
+      // Ignore cleanup errors
+    }
+    throw err;
+  }
 
   const linesBefore = beforeLf === '' ? 0 : beforeLf.split('\n').length;
   const linesAfter = afterLf === '' ? 0 : afterLf.split('\n').length;

@@ -1,18 +1,36 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import type {
   CliProviderKind,
+  CliTurnAttachment,
   CliTurnRequest,
   CliTurnResult,
   ModelPrice,
 } from '@dynamic/protocol';
 import { calculateUsageCost, formatHandoffPacketPrompt } from '../handoff.js';
+import { extractToolArg } from './tool-normalizer.js';
+
+export class AbortBeforeSpawnError extends Error {
+  constructor(message = '任务已取消') {
+    super(message);
+    this.name = 'AbortBeforeSpawnError';
+  }
+}
 
 export interface SpawnCliOptions {
   cwd: string;
-  env?: Record<string, string>;
+  env?: Record<string, string | undefined>;
   signal?: AbortSignal;
   timeoutMs?: number;
+  /** Hard wall-clock ceiling when inactivity/idle timeout mode is active (default: max(timeoutMs * 4, 900_000)) */
+  maxWallMs?: number;
+  /** Override whether timeoutMs acts as an inactivity/idle timeout (default: timeoutMs >= 30_000) */
+  idleTimeoutMode?: boolean;
+  /** Called BEFORE terminating the child process on abort (e.g. send `session/cancel` or `turn/interrupt`) */
+  onBeforeTerminate?: () => void;
+  /** Grace period in ms after `onBeforeTerminate` before force-killing child (default: 0) */
+  gracefulAbortMs?: number;
   platform?: NodeJS.Platform;
 }
 
@@ -21,6 +39,7 @@ export interface SpawnedCliHandle {
   dispose: () => void;
   wasAborted: () => boolean;
   wasTimedOut: () => boolean;
+  setOnBeforeTerminate: (fn?: () => void) => void;
 }
 
 const DEFAULT_MODEL_ALIASES: Record<CliProviderKind, Record<string, string>> = {
@@ -29,23 +48,172 @@ const DEFAULT_MODEL_ALIASES: Record<CliProviderKind, Record<string, string>> = {
     sonnet: 'sonnet',
     haiku: 'haiku',
   },
-  codex: {
-    codex: 'gpt-5-codex',
-    astra: 'gpt-5',
-    gpt6: 'gpt-5',
-    gptmini: 'gpt-5-mini',
-  },
-  gemini: {
-    gemini: 'gemini-2.5-pro',
-    flash: 'gemini-2.5-flash',
-    flashlite: 'gemini-2.5-flash-lite',
-  },
+  codex: {},
+  antigravity: {},
   acp: {},
 };
 
 export function mapModelAliasToCliModel(provider: CliProviderKind, model: string): string {
+  const trimmed = model.trim();
+  if (!trimmed) return trimmed;
+
   const aliases = DEFAULT_MODEL_ALIASES[provider];
-  return aliases[model] ?? model;
+  if (trimmed in aliases) {
+    return aliases[trimmed];
+  }
+
+  // Strip vendor namespace prefix (e.g. "anthropic/claude-opus-5.5:thinking" -> "claude-opus-5.5:thinking")
+  const slashIdx = trimmed.indexOf('/');
+  const withoutVendor = slashIdx >= 0 ? trimmed.slice(slashIdx + 1) : trimmed;
+
+  // Strip any OpenRouter ":variant" suffix (e.g. ":thinking", ":beta", ":free", ":batch")
+  const colonIdx = withoutVendor.indexOf(':');
+  const bare = (colonIdx >= 0 ? withoutVendor.slice(0, colonIdx) : withoutVendor).trim();
+
+  if (provider === 'claude') {
+    if (bare in aliases) return aliases[bare];
+    // Official Claude CLI requires hyphenated version numbers (e.g. "claude-haiku-5-5", "claude-3-7-sonnet")
+    return bare.replace(/(?<=\d)\.(?=\d)/g, '-');
+  }
+
+  if (provider === 'codex' || provider === 'antigravity') {
+    return bare;
+  }
+
+  // ACP accepts full IDs; still strip trailing ":variant" if present
+  const fullColonIdx = trimmed.indexOf(':');
+  return fullColonIdx >= 0 ? trimmed.slice(0, fullColonIdx).trim() : trimmed;
+}
+
+export const MAX_IMAGE_ATTACHMENT_BYTES = 10 * 1024 * 1024; // 10 MiB
+
+const SUPPORTED_IMAGE_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/bmp',
+  'image/gif',
+]);
+
+function normalizeImageMime(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const lowered = raw.trim().toLowerCase().split(';')[0]?.trim() ?? '';
+  if (lowered === 'image/jpg') return 'image/jpeg';
+  return SUPPORTED_IMAGE_MIMES.has(lowered) ? lowered : undefined;
+}
+
+export function sniffImageMime(buf: Buffer): string | undefined {
+  if (buf.length >= 8) {
+    // PNG: 89 50 4E 47 0D 0A 1A 0A
+    if (
+      buf[0] === 0x89 &&
+      buf[1] === 0x50 &&
+      buf[2] === 0x4e &&
+      buf[3] === 0x47 &&
+      buf[4] === 0x0d &&
+      buf[5] === 0x0a &&
+      buf[6] === 0x1a &&
+      buf[7] === 0x0a
+    ) {
+      return 'image/png';
+    }
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (
+    buf.length >= 4 &&
+    buf[0] === 0x47 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x38
+  ) {
+    return 'image/gif';
+  }
+  if (buf.length >= 2 && buf[0] === 0x42 && buf[1] === 0x4d) {
+    return 'image/bmp';
+  }
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'image/webp';
+  }
+  return undefined;
+}
+
+/**
+ * Resolve an image attachment to raw base64 + validated MIME type (`image/png|jpeg|webp|bmp|gif`),
+ * reading from `att.dataBase64` if present or `att.path` via `fs.promises.readFile` (up to 10 MiB).
+ * Returns `undefined` safely for non-images, oversized files, or unreadable paths.
+ */
+export async function resolveAttachmentImageBase64(
+  att: CliTurnAttachment,
+): Promise<{ data: string; mimeType: string } | undefined> {
+  const declaredMime = normalizeImageMime(att.mimeType);
+  if (att.kind !== 'image' && !declaredMime) {
+    return undefined;
+  }
+
+  if (typeof att.dataBase64 === 'string' && att.dataBase64.trim().length > 0) {
+    let raw = att.dataBase64.trim();
+    let dataUriMime: string | undefined;
+    const dataUriMatch = raw.match(/^data:([^;]+);base64,(.+)$/is);
+    if (dataUriMatch) {
+      dataUriMime = normalizeImageMime(dataUriMatch[1]);
+      raw = dataUriMatch[2].trim();
+    }
+    const buf = Buffer.from(raw, 'base64');
+    if (buf.length === 0 || buf.length > MAX_IMAGE_ATTACHMENT_BYTES) {
+      return undefined;
+    }
+    const mimeType = sniffImageMime(buf) ?? dataUriMime ?? declaredMime;
+    if (!mimeType) return undefined;
+    return { data: raw, mimeType };
+  }
+
+  if (att.path && att.path.trim().length > 0) {
+    try {
+      const stat = await fs.promises.stat(att.path);
+      if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_IMAGE_ATTACHMENT_BYTES) {
+        return undefined;
+      }
+      const buf = await fs.promises.readFile(att.path);
+      if (buf.length === 0 || buf.length > MAX_IMAGE_ATTACHMENT_BYTES) {
+        return undefined;
+      }
+      const mimeType = sniffImageMime(buf) ?? declaredMime;
+      if (!mimeType) return undefined;
+      return { data: buf.toString('base64'), mimeType };
+    } catch {
+      return undefined;
+    }
+  }
+
+  return undefined;
+}
+
+/**
+ * Format concise fallback attachment reference lines for non-image files or text-only CLI fallbacks.
+ */
+export function formatAttachmentFallbackNotes(
+  attachments?: CliTurnAttachment[],
+  options: { includeImages?: boolean } = {},
+): string {
+  if (!attachments || attachments.length === 0) return '';
+  const includeImages = options.includeImages === true;
+  const lines: string[] = [];
+
+  for (const att of attachments) {
+    const isImage = att.kind === 'image' || Boolean(normalizeImageMime(att.mimeType));
+    if (isImage && !includeImages) continue;
+    const loc = att.path?.trim() || att.url?.trim() || att.name;
+    const label = isImage ? 'Attached image' : 'Attached file';
+    lines.push(`[${label}: "${att.name}" (${loc})]`);
+  }
+
+  return lines.join('\n');
 }
 
 export function composePromptWithContext(
@@ -107,20 +275,33 @@ export function terminateChildProcess(
 }
 
 /**
- * Cross-platform child_process.spawn wrapper that safely handles Windows `.cmd`/`.bat` shims
- * (avoiding Node 24 EINVAL on direct `.cmd` spawn) without shell injection on `.exe`/POSIX binaries.
+ * Cross-platform child_process.spawn wrapper that:
+ * - Short-circuits BEFORE spawning if `signal?.aborted === true`
+ * - Safely handles Windows `.cmd`/`.bat` shims without shell injection
+ * - Supports `onBeforeTerminate` + `gracefulAbortMs` so `session/cancel` / `turn/interrupt` flushes before kill
+ * - Uses inactivity/idle timeout when `timeoutMs >= 30_000` (reset on stdout/stderr data) + hard ceiling
  */
 export function spawnCliProcess(
   binaryPath: string,
   args: string[],
   options: SpawnCliOptions,
 ): SpawnedCliHandle {
+  if (options.signal?.aborted) {
+    throw new AbortBeforeSpawnError();
+  }
+
   const platform = options.platform ?? process.platform;
   const ext = path.extname(binaryPath).toLowerCase();
-  const mergedEnv: NodeJS.ProcessEnv = {
-    ...process.env,
-    ...(options.env ?? {}),
-  };
+  const mergedEnv: NodeJS.ProcessEnv = { ...process.env };
+  if (options.env) {
+    for (const [k, v] of Object.entries(options.env)) {
+      if (v === undefined) {
+        delete mergedEnv[k];
+      } else {
+        mergedEnv[k] = v;
+      }
+    }
+  }
 
   let child: ChildProcess;
   if (platform === 'win32' && (ext === '.cmd' || ext === '.bat')) {
@@ -144,33 +325,81 @@ export function spawnCliProcess(
 
   let aborted = false;
   let timedOut = false;
-  let timeoutHandle: NodeJS.Timeout | undefined;
+  let idleHandle: NodeJS.Timeout | undefined;
+  let wallHandle: NodeJS.Timeout | undefined;
+  let gracefulKillHandle: NodeJS.Timeout | undefined;
+  let onActivity: (() => void) | undefined;
+  let beforeTerminate = options.onBeforeTerminate;
+  const gracefulAbortMs = Math.max(0, options.gracefulAbortMs ?? 0);
 
-  const onAbort = (): void => {
-    aborted = true;
+  const triggerTimeout = (): void => {
+    timedOut = true;
     terminateChildProcess(child, platform);
   };
 
-  if (options.signal) {
-    if (options.signal.aborted) {
-      onAbort();
-    } else {
-      options.signal.addEventListener('abort', onAbort, { once: true });
+  const onAbort = (): void => {
+    aborted = true;
+    try {
+      beforeTerminate?.();
+    } catch {
+      // ignore pre-terminate hook errors
     }
+    if (gracefulAbortMs > 0) {
+      gracefulKillHandle = setTimeout(() => {
+        terminateChildProcess(child, platform);
+      }, gracefulAbortMs);
+      gracefulKillHandle.unref();
+    } else {
+      terminateChildProcess(child, platform);
+    }
+  };
+
+  if (options.signal) {
+    options.signal.addEventListener('abort', onAbort, { once: true });
   }
 
   if (options.timeoutMs && options.timeoutMs > 0) {
-    timeoutHandle = setTimeout(() => {
-      timedOut = true;
-      terminateChildProcess(child, platform);
-    }, options.timeoutMs);
-    timeoutHandle.unref();
+    const useIdleMode = options.idleTimeoutMode ?? options.timeoutMs >= 30_000;
+    if (useIdleMode) {
+      const idleMs = options.timeoutMs;
+      const maxWallMs = options.maxWallMs ?? Math.max(idleMs * 4, 900_000);
+
+      const resetIdleTimer = (): void => {
+        if (idleHandle) clearTimeout(idleHandle);
+        idleHandle = setTimeout(triggerTimeout, idleMs);
+        idleHandle.unref();
+      };
+
+      onActivity = resetIdleTimer;
+      resetIdleTimer();
+      child.stdout?.on('data', resetIdleTimer);
+      child.stderr?.on('data', resetIdleTimer);
+
+      wallHandle = setTimeout(triggerTimeout, maxWallMs);
+      wallHandle.unref();
+    } else {
+      wallHandle = setTimeout(triggerTimeout, options.timeoutMs);
+      wallHandle.unref();
+    }
   }
 
   const dispose = (): void => {
-    if (timeoutHandle) {
-      clearTimeout(timeoutHandle);
-      timeoutHandle = undefined;
+    if (idleHandle) {
+      clearTimeout(idleHandle);
+      idleHandle = undefined;
+    }
+    if (wallHandle) {
+      clearTimeout(wallHandle);
+      wallHandle = undefined;
+    }
+    if (gracefulKillHandle) {
+      clearTimeout(gracefulKillHandle);
+      gracefulKillHandle = undefined;
+    }
+    if (onActivity) {
+      child.stdout?.off('data', onActivity);
+      child.stderr?.off('data', onActivity);
+      onActivity = undefined;
     }
     if (options.signal) {
       options.signal.removeEventListener('abort', onAbort);
@@ -182,6 +411,35 @@ export function spawnCliProcess(
     dispose,
     wasAborted: () => aborted,
     wasTimedOut: () => timedOut,
+    setOnBeforeTerminate: (fn?: () => void) => {
+      beforeTerminate = fn;
+    },
+  };
+}
+
+/**
+ * Stateful thinking-delta whitespace filter:
+ * Drops leading whitespace BEFORE the first non-whitespace thinking token of a turn,
+ * then preserves ALL subsequent single-space (`" "`) and newline (`"\n"`) streamed tokens intact!
+ */
+export function createThinkingDeltaFilter(): {
+  accept: (text: string) => string | undefined;
+  reset: () => void;
+} {
+  let seenNonWhitespace = false;
+  return {
+    accept(text: string): string | undefined {
+      if (!text) return undefined;
+      if (!seenNonWhitespace) {
+        if (text.trim().length === 0) return undefined;
+        seenNonWhitespace = true;
+        return text;
+      }
+      return text;
+    },
+    reset(): void {
+      seenNonWhitespace = false;
+    },
   };
 }
 
@@ -215,19 +473,7 @@ export function createLineSplitter(onLine: (line: string) => void): {
 }
 
 export function summarizeToolArgs(input: unknown): string {
-  if (typeof input === 'string') return input.slice(0, 180);
-  if (!input || typeof input !== 'object') return '';
-  const obj = input as Record<string, unknown>;
-  for (const key of ['file_path', 'path', 'command', 'pattern', 'query', 'url', 'description']) {
-    if (typeof obj[key] === 'string' && obj[key].trim().length > 0) {
-      return (obj[key] as string).slice(0, 180);
-    }
-  }
-  try {
-    return JSON.stringify(obj).slice(0, 180);
-  } catch {
-    return '';
-  }
+  return extractToolArg(input);
 }
 
 export function buildUsageSummary(params: {

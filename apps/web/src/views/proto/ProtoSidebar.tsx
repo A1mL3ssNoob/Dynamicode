@@ -111,6 +111,16 @@ export const ProtoSidebar: React.FC<ProtoSidebarProps> = ({ active, snapshot }) 
           <span className="grow ellipsis">{currentProj?.name ?? '暂无项目'}</span>
           <Icon name="down" size="xs" />
         </button>
+        {currentProj && (
+          <button
+            type="button"
+            className="icon-btn"
+            data-tip="新建页面"
+            onClick={() => openModal('newProtoPage', { project: projId })}
+          >
+            <Icon name="plus" size="sm" />
+          </button>
+        )}
       </div>
 
       <div className="list-body scroll">
@@ -144,7 +154,20 @@ export const ProtoSidebar: React.FC<ProtoSidebarProps> = ({ active, snapshot }) 
 
         {features.length > 0 && (
           <>
-            <div className="list-section">功能流程</div>
+            <div className="list-section">
+              <span className="grow">功能流程</span>
+              {currentProj && (
+                <button
+                  type="button"
+                  className="icon-btn"
+                  style={{ width: 24, height: 24 }}
+                  data-tip="新建页面"
+                  onClick={() => openModal('newProtoPage', { project: projId })}
+                >
+                  <Icon name="plus" size="xs" />
+                </button>
+              )}
+            </div>
             {features.map((feat) => {
               const featPages = pages.filter((p) => p.feature === feat.id);
               const needPages = featPages.filter(pageNeedsAttention);

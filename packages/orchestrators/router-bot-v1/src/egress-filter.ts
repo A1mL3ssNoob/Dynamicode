@@ -49,6 +49,7 @@ function nextId(prefix: string): string {
  */
 export function isNoisyChunk(chunk: CliStreamChunk): boolean {
   return (
+    chunk.kind === 'status' ||
     chunk.kind === 'thinking' ||
     chunk.kind === 'tool_start' ||
     chunk.kind === 'tool_output' ||
@@ -66,13 +67,27 @@ export function chunkToTranscriptItem(
   activeTools?: Map<string, { verb: string; arg: string; out: string }>,
 ): TranscriptItem | null {
   switch (chunk.kind) {
-    case 'thinking':
+    case 'thinking': {
+      const trimmed = chunk.text.trim();
+      if (chunk.redacted === true) {
+        return {
+          id: nextId('tr-think'),
+          k: 'think',
+          secs: chunk.secs ?? 1,
+          text: trimmed,
+          redacted: true,
+        };
+      }
+      if (!trimmed) {
+        return null;
+      }
       return {
         id: nextId('tr-think'),
         k: 'think',
         secs: chunk.secs ?? 1,
         text: chunk.text,
       };
+    }
     case 'plan':
       return {
         id: nextId('tr-plan'),
@@ -128,6 +143,7 @@ export function chunkToTranscriptItem(
         ...(chunk.meta ? { meta: chunk.meta } : {}),
         ...(out ? { out } : {}),
         ...(chunk.diff ? { diff: chunk.diff } : {}),
+        ...(chunk.ok === false ? { ok: false } : {}),
         running: false,
       };
     }
@@ -151,6 +167,7 @@ export function chunkToTranscriptItem(
         k: 'assistant',
         text: `执行出错：${chunk.message}`,
       };
+    case 'status':
     case 'usage':
     case 'done':
       return null;

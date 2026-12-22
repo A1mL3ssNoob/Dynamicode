@@ -1,36 +1,56 @@
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { DefaultIntegrationsGateway } from '@dynamic/integrations';
-import { evaluateMergeGate } from '@dynamic/integrations';
+import { DEFAULT_RELEASE_REPO, evaluateMergeGate } from '@dynamic/integrations';
 import type { KernelHost } from '@dynamic/kernel';
 import {
   buildHandoffPacket,
+  buildMainBotBenchmarkPrompt,
   detectAllClis,
-  refreshBenchmarks,
+  fetchLiveBenchmarks,
+  mergeMainBotScoresIntoBenchmarks,
+  parseMainBotResearchResponse,
   resolveProviderForModel,
+  updateCodingAgentCli,
+  type CodingAgentProvider,
+  type CodingAgentUpdateResult,
   type ModelGatewayRegistry,
 } from '@dynamic/model-gateway';
 import {
   DEFAULT_ORCHESTRATION_GUIDE,
+  MessageAttachmentSchema,
   type CanonicalEvent,
+  type CliAccountStatus,
   type CliProviderKind,
   type CliStreamChunk,
   type EventActor,
   type IssuePriority,
   type IssueStatus,
+  type MessageAttachment,
+  type ModelDefinition,
   type ProtoNode,
   type ProtoPage,
+  type ReasoningEffort,
+  type SandboxMode,
   type ScheduleItem,
   type TranscriptItem,
   type TriageItem,
+  type TurnPhase,
   type WorkerJob,
   type WorkspaceSnapshot,
+  type WsServerMessage,
 } from '@dynamic/protocol';
 import {
   createStageHandoff,
+  MAIN_BOT_SYSTEM_PROMPT,
+  parseDispatchThreadDirective,
   parseNaturalSchedule,
   PolicyGate,
   projectWorkerStream,
   resolveChannelContext,
+  resolveModelEffort,
   rewriteRoutingRuleFromGuide,
   selectModelForTask,
   selectWorkerDevice,
@@ -54,12 +74,31 @@ export interface CommandResponse<T = unknown> {
   error?: string;
 }
 
+export interface LiveCatalogSyncSummary {
+  cliAccounts: CliAccountStatus[];
+  authenticatedProviders: string[];
+  modelsCount: number;
+  warnings: string[];
+}
+
 export interface CommandHandlerOptions {
   kernel: KernelHost;
   workerHub: WorkerHub;
   gatewayRegistry: ModelGatewayRegistry;
   integrationsGateway: DefaultIntegrationsGateway;
   routerBot: RouterBotV1Engine;
+  /** Whether chat/issue/proto commands should dispatch background `cli.turn` jobs (default: true) */
+  autoDispatchJobs?: boolean;
+  /** Injectable fetch implementation for live benchmark / catalog requests (useful for tests) */
+  fetchImpl?: typeof fetch;
+  /** Live CLI account + OpenRouter model catalog synchronization callback */
+  syncLiveCatalog?: (forceRefresh?: boolean) => Promise<LiveCatalogSyncSummary>;
+  /** Injectable Coding Agent updater override (useful for unit tests) */
+  updateAgentCli?: (provider: CodingAgentProvider) => Promise<CodingAgentUpdateResult>;
+  /** Broadcast callback to push live WS frames (`ws:turn.status`, etc.) to connected Web clients */
+  broadcast?: (message: WsServerMessage) => void;
+  /** Optional environment variable map (defaults to `process.env`) */
+  env?: Record<string, string | undefined>;
 }
 
 const DEFAULT_USER_ACTOR: EventActor = {
@@ -77,12 +116,6 @@ const SYSTEM_ACTOR: EventActor = {
 function shortNow(): string {
   const now = new Date();
   return `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
-}
-
-function isSandboxEnabled(settings: unknown): boolean {
-  if (!settings || typeof settings !== 'object') return false;
-  const sb = (settings as { sandbox?: { enabled?: unknown } }).sandbox;
-  return sb?.enabled === true;
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -107,13 +140,117 @@ function asBoolean(value: unknown): boolean | undefined {
   return typeof value === 'boolean' ? value : undefined;
 }
 
+const VALID_EFFORTS = new Set<string>(['none', 'low', 'medium', 'high', 'xhigh', 'max']);
+
+function parseReasoningEffort(value: unknown): ReasoningEffort | undefined {
+  return typeof value === 'string' && VALID_EFFORTS.has(value)
+    ? (value as ReasoningEffort)
+    : undefined;
+}
+
+function parseCodingAgentProvider(value: unknown): CodingAgentProvider | undefined {
+  if (value === 'claude' || value === 'codex' || value === 'antigravity') {
+    return value;
+  }
+  return undefined;
+}
+
 function asStringArray(value: unknown): string[] | undefined {
   if (!Array.isArray(value)) return undefined;
   return value.filter((item): item is string => typeof item === 'string');
 }
 
+function parseAttachments(value: unknown): MessageAttachment[] {
+  if (!Array.isArray(value) || value.length === 0) return [];
+  const parsed = MessageAttachmentSchema.array().safeParse(value);
+  return parsed.success ? parsed.data : [];
+}
+
+function compareSemverCore(a: string, b: string): number {
+  const parse = (raw: string): [number, number, number] => {
+    const cleaned = raw.trim().replace(/^v/i, '').split('-')[0] ?? '';
+    const parts = cleaned.split('.').map((p) => Number.parseInt(p, 10));
+    return [
+      Number.isFinite(parts[0]) ? parts[0] : 0,
+      Number.isFinite(parts[1]) ? parts[1] : 0,
+      Number.isFinite(parts[2]) ? parts[2] : 0,
+    ];
+  };
+  const [aMaj, aMin, aPat] = parse(a);
+  const [bMaj, bMin, bPat] = parse(b);
+  if (aMaj !== bMaj) return aMaj > bMaj ? 1 : -1;
+  if (aMin !== bMin) return aMin > bMin ? 1 : -1;
+  if (aPat !== bPat) return aPat > bPat ? 1 : -1;
+  return 0;
+}
+
+function extractTarGz(archivePath: string, destDir: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      'tar',
+      ['-xzf', archivePath, '-C', destDir],
+      { timeout: 60_000, windowsHide: true },
+      (err, _stdout, stderr) => {
+        if (err) {
+          reject(new Error(stderr?.trim() || err.message || 'tar 解压失败'));
+          return;
+        }
+        resolve();
+      },
+    );
+  });
+}
+
 function slugId(prefix: string): string {
   return `${prefix}-${crypto.randomBytes(3).toString('hex')}`;
+}
+
+function resolveDefaultDeviceId(
+  snapshot: WorkspaceSnapshot,
+  requested?: string,
+): string {
+  if (requested && requested.trim()) return requested.trim();
+  if (snapshot.settings.defaultDevice && snapshot.settings.defaultDevice.trim()) {
+    return snapshot.settings.defaultDevice.trim();
+  }
+  const online = snapshot.devices.find((d) => d.status === 'online');
+  if (online) return online.id;
+  return 'local';
+}
+
+function filterVisibleWorkspaceModels(snapshot: WorkspaceSnapshot): ModelDefinition[] {
+  const hiddenAgents = new Set(snapshot.settings.hiddenAgents ?? []);
+  const hiddenModels = new Set(snapshot.settings.hiddenModels ?? []);
+  return snapshot.models.filter((m) => {
+    if (hiddenModels.has(m.id)) return false;
+    const provider = resolveProviderForModel(m.id, snapshot.models);
+    if (hiddenAgents.has(provider)) return false;
+    return true;
+  });
+}
+
+function resolveAuthenticatedVisibleModel(snapshot: WorkspaceSnapshot): ModelDefinition | null {
+  const visible = filterVisibleWorkspaceModels(snapshot);
+  if (visible.length === 0) return null;
+
+  const accounts = snapshot.cliAccounts ?? [];
+  let pool: ModelDefinition[];
+  if (accounts.length > 0) {
+    const authProviders = new Set(
+      accounts.filter((a) => a.authenticated === true).map((a) => a.provider),
+    );
+    pool = visible.filter((m) => authProviders.has(resolveProviderForModel(m.id, snapshot.models)));
+    if (pool.length === 0) return null;
+  } else {
+    pool = visible;
+  }
+
+  const preferred = snapshot.settings.mainModel;
+  if (preferred) {
+    const match = pool.find((m) => m.id === preferred);
+    if (match) return match;
+  }
+  return pool[0] ?? null;
 }
 
 function bumpVersionString(ver: string): string {
@@ -267,12 +404,62 @@ function buildStructuredTriageDraft(
  * Unified Command Dispatcher for `/api/commands` covering every UI action from
  * `web-shell`, `web-chat`, `web-work`, and `web-settings`.
  */
+const PROVIDER_DISPLAY_LABEL: Record<CliProviderKind, string> = {
+  claude: 'Claude Code',
+  codex: 'Codex',
+  antigravity: 'Antigravity',
+  acp: 'ACP Agent',
+};
+
+export type TurnAbortReason = 'stop' | 'pause' | 'delete' | 'shutdown' | 'superseded';
+
+interface BufferedToolState {
+  callId: string;
+  verb: string;
+  arg: string;
+  done: boolean;
+  ok?: boolean;
+  out?: string;
+  diff?: Extract<CliStreamChunk, { kind: 'tool_end' }>['diff'];
+}
+
+interface ActiveTurnState {
+  turnId: string;
+  sessionId: string;
+  channelId?: string;
+  model?: string;
+  effort?: ReasoningEffort;
+  startedAt: string;
+  updatedAt: string;
+  phase: TurnPhase;
+  detail?: string;
+  toolName?: string;
+  error?: string;
+  controller: AbortController;
+  abortReason?: TurnAbortReason;
+  thinking: string;
+  thinkingRedacted: boolean;
+  text: string;
+  tools: BufferedToolState[];
+}
+
 export class CommandHandler {
   private readonly kernel: KernelHost;
   private readonly workerHub: WorkerHub;
   private readonly gatewayRegistry: ModelGatewayRegistry;
   private readonly integrationsGateway: DefaultIntegrationsGateway;
   private readonly routerBot: RouterBotV1Engine;
+  private readonly autoDispatchJobs: boolean;
+  private readonly fetchImpl?: typeof fetch;
+  private readonly syncLiveCatalogFn?: (forceRefresh?: boolean) => Promise<LiveCatalogSyncSummary>;
+  private readonly updateAgentCliFn: (
+    provider: CodingAgentProvider,
+  ) => Promise<CodingAgentUpdateResult>;
+  private readonly broadcastFn?: (message: WsServerMessage) => void;
+  private readonly env: Record<string, string | undefined>;
+  private readonly activeTurns = new Map<string, ActiveTurnState>();
+  private readonly inFlightTurns = new Set<Promise<unknown>>();
+  private readonly mainBotPromptAppliedSessions = new Set<string>();
 
   constructor(options: CommandHandlerOptions) {
     this.kernel = options.kernel;
@@ -280,6 +467,413 @@ export class CommandHandler {
     this.gatewayRegistry = options.gatewayRegistry;
     this.integrationsGateway = options.integrationsGateway;
     this.routerBot = options.routerBot;
+    this.autoDispatchJobs = options.autoDispatchJobs ?? true;
+    this.fetchImpl = options.fetchImpl;
+    this.syncLiveCatalogFn = options.syncLiveCatalog;
+    this.updateAgentCliFn = options.updateAgentCli ?? updateCodingAgentCli;
+    this.broadcastFn = options.broadcast;
+    this.env = options.env ?? process.env;
+  }
+
+  private trackInFlight<T>(promise: Promise<T>): Promise<T> {
+    this.inFlightTurns.add(promise);
+    void promise.finally(() => {
+      this.inFlightTurns.delete(promise);
+    });
+    return promise;
+  }
+
+  /**
+   * Aborts all active turns and awaits settlement (up to `timeoutMs`, default 2500ms)
+   * so partial chunks and final statuses flush cleanly to SQLite before shutdown or reset.
+   */
+  async abortAllActiveTurns(
+    options: {
+      reason?: TurnAbortReason;
+      timeoutMs?: number;
+      clearProviderSessions?: boolean;
+    } = {},
+  ): Promise<void> {
+    const reason = options.reason ?? 'shutdown';
+    const timeoutMs = options.timeoutMs ?? 2500;
+    const sessionIds = Array.from(this.activeTurns.keys());
+    for (const sessionId of sessionIds) {
+      this.abortActiveSessionTurn(sessionId, reason, reason !== 'shutdown');
+    }
+
+    if (this.inFlightTurns.size > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.allSettled(Array.from(this.inFlightTurns)),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, timeoutMs);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+    this.activeTurns.clear();
+    if (options.clearProviderSessions) {
+      this.mainBotPromptAppliedSessions.clear();
+    }
+  }
+
+  async dispose(): Promise<void> {
+    await this.abortAllActiveTurns({ reason: 'shutdown', timeoutMs: 2500 });
+  }
+
+  /**
+   * Returns replay frames (`ws:turn.status` + accumulated `ws:session.chunk` frames for
+   * thinking, tools, and text) for all currently active turns so newly connected or
+   * reconnected Web clients immediately restore mid-turn progress without going blank.
+   */
+  getActiveTurnReplayFrames(): WsServerMessage[] {
+    const frames: WsServerMessage[] = [];
+    for (const state of this.activeTurns.values()) {
+      frames.push({
+        type: 'ws:turn.status',
+        sessionId: state.sessionId,
+        ...(state.channelId ? { channelId: state.channelId } : {}),
+        phase: state.phase,
+        ...(state.detail ? { detail: state.detail } : {}),
+        ...(state.model ? { model: state.model } : {}),
+        ...(state.effort ? { effort: state.effort } : {}),
+        ...(state.toolName ? { toolName: state.toolName } : {}),
+        startedAt: state.startedAt,
+        updatedAt: state.updatedAt,
+        ...(state.error ? { error: state.error } : {}),
+      });
+
+      if (state.thinking.length > 0 || state.thinkingRedacted) {
+        frames.push({
+          type: 'ws:session.chunk',
+          sessionId: state.sessionId,
+          chunk: {
+            kind: 'thinking',
+            text: state.thinking,
+            ...(state.thinkingRedacted ? { redacted: true } : {}),
+          },
+        });
+      }
+
+      for (const tool of state.tools) {
+        frames.push({
+          type: 'ws:session.chunk',
+          sessionId: state.sessionId,
+          chunk: {
+            kind: 'tool_start',
+            callId: tool.callId,
+            verb: tool.verb,
+            arg: tool.arg,
+          },
+        });
+        if (tool.done) {
+          frames.push({
+            type: 'ws:session.chunk',
+            sessionId: state.sessionId,
+            chunk: {
+              kind: 'tool_end',
+              callId: tool.callId,
+              ok: tool.ok ?? true,
+              ...(tool.out !== undefined ? { out: tool.out } : {}),
+              ...(tool.diff !== undefined ? { diff: tool.diff } : {}),
+            },
+          });
+        }
+      }
+
+      if (state.text.length > 0) {
+        frames.push({
+          type: 'ws:session.chunk',
+          sessionId: state.sessionId,
+          chunk: {
+            kind: 'text',
+            text: state.text,
+          },
+        });
+      }
+    }
+    return frames;
+  }
+
+  private emitTurnStatus(
+    params: {
+      sessionId: string;
+      channelId?: string;
+      phase: TurnPhase;
+      detail?: string;
+      model?: string;
+      effort?: ReasoningEffort;
+      toolName?: string;
+      startedAt: string;
+      error?: string;
+    },
+    turnState?: ActiveTurnState,
+  ): void {
+    const updatedAt = new Date().toISOString();
+    const target = turnState ?? this.activeTurns.get(params.sessionId);
+    if (target && (!turnState || this.activeTurns.get(params.sessionId)?.turnId === turnState.turnId)) {
+      target.phase = params.phase;
+      target.detail = params.detail;
+      target.toolName = params.toolName;
+      target.error = params.error;
+      target.updatedAt = updatedAt;
+    }
+
+    this.broadcastFn?.({
+      type: 'ws:turn.status',
+      sessionId: params.sessionId,
+      ...(params.channelId ? { channelId: params.channelId } : {}),
+      phase: params.phase,
+      ...(params.detail ? { detail: params.detail } : {}),
+      ...(params.model ? { model: params.model } : {}),
+      ...(params.effort ? { effort: params.effort } : {}),
+      ...(params.toolName ? { toolName: params.toolName } : {}),
+      startedAt: params.startedAt,
+      updatedAt,
+      ...(params.error ? { error: params.error } : {}),
+    });
+  }
+
+  private abortActiveSessionTurn(
+    sessionId: string,
+    reason: TurnAbortReason = 'stop',
+    emitAborted = true,
+  ): void {
+    const state = this.activeTurns.get(sessionId);
+    if (state) {
+      state.abortReason = reason;
+      this.activeTurns.delete(sessionId);
+      state.controller.abort();
+    }
+    this.workerHub.cancelJob(undefined, sessionId);
+    if (state && emitAborted) {
+      this.emitTurnStatus({
+        sessionId,
+        channelId: state.channelId,
+        phase: 'aborted',
+        detail: reason === 'pause' ? '已暂停执行' : '已停止执行',
+        model: state.model,
+        effort: state.effort,
+        startedAt: state.startedAt,
+      });
+    }
+  }
+
+  private registerActiveTurn(params: {
+    sessionId: string;
+    channelId?: string;
+    model?: string;
+    effort?: ReasoningEffort;
+    startedAt: string;
+    initialPhase?: TurnPhase;
+    initialDetail?: string;
+  }): ActiveTurnState {
+    // Supersede any existing active turn on this session cleanly (CAS)
+    if (this.activeTurns.has(params.sessionId)) {
+      this.abortActiveSessionTurn(params.sessionId, 'superseded', false);
+    }
+
+    const state: ActiveTurnState = {
+      turnId: slugId('turn'),
+      sessionId: params.sessionId,
+      channelId: params.channelId,
+      model: params.model,
+      effort: params.effort,
+      startedAt: params.startedAt,
+      updatedAt: params.startedAt,
+      phase: params.initialPhase ?? 'queued',
+      detail: params.initialDetail,
+      controller: new AbortController(),
+      thinking: '',
+      thinkingRedacted: false,
+      text: '',
+      tools: [],
+    };
+    this.activeTurns.set(params.sessionId, state);
+    return state;
+  }
+
+  private mapChunkToTurnStatus(
+    chunk: CliStreamChunk,
+    meta: ActiveTurnState,
+  ): void {
+    // Ignore late chunks from superseded or aborted turns
+    if (this.activeTurns.get(meta.sessionId)?.turnId !== meta.turnId) {
+      return;
+    }
+
+    switch (chunk.kind) {
+      case 'status':
+        this.emitTurnStatus(
+          {
+            sessionId: meta.sessionId,
+            channelId: meta.channelId,
+            phase: chunk.phase,
+            model: meta.model,
+            effort: meta.effort,
+            startedAt: meta.startedAt,
+          },
+          meta,
+        );
+        return;
+      case 'thinking': {
+        const redacted = (chunk as { redacted?: boolean }).redacted === true;
+        if (redacted) {
+          meta.thinkingRedacted = true;
+        }
+        if (chunk.text.length > 0 && (meta.thinking.length > 0 || chunk.text.trim().length > 0)) {
+          meta.thinking += chunk.text;
+        }
+        if (chunk.text.trim().length > 0 || redacted) {
+          this.emitTurnStatus(
+            {
+              sessionId: meta.sessionId,
+              channelId: meta.channelId,
+              phase: 'thinking',
+              detail: '模型思考中…',
+              model: meta.model,
+              effort: meta.effort,
+              startedAt: meta.startedAt,
+            },
+            meta,
+          );
+        }
+        return;
+      }
+      case 'tool_start': {
+        const toolName = chunk.verb || chunk.callId;
+        const existing = meta.tools.find((t) => t.callId === chunk.callId);
+        if (existing) {
+          existing.verb = chunk.verb;
+          existing.arg = chunk.arg;
+        } else {
+          meta.tools.push({
+            callId: chunk.callId,
+            verb: chunk.verb,
+            arg: chunk.arg,
+            done: false,
+          });
+        }
+        this.emitTurnStatus(
+          {
+            sessionId: meta.sessionId,
+            channelId: meta.channelId,
+            phase: 'tool_calling',
+            toolName,
+            detail: `正在调用工具：${toolName}`,
+            model: meta.model,
+            effort: meta.effort,
+            startedAt: meta.startedAt,
+          },
+          meta,
+        );
+        return;
+      }
+      case 'tool_end': {
+        const existing = meta.tools.find((t) => t.callId === chunk.callId);
+        if (existing) {
+          existing.done = true;
+          existing.ok = chunk.ok;
+          existing.out = chunk.out;
+          existing.diff = chunk.diff;
+        } else {
+          meta.tools.push({
+            callId: chunk.callId,
+            verb: 'Tool',
+            arg: chunk.callId,
+            done: true,
+            ok: chunk.ok,
+            out: chunk.out,
+            diff: chunk.diff,
+          });
+        }
+        this.emitTurnStatus(
+          {
+            sessionId: meta.sessionId,
+            channelId: meta.channelId,
+            phase: 'waiting_model',
+            detail: '工具执行完成，等待模型继续…',
+            model: meta.model,
+            effort: meta.effort,
+            startedAt: meta.startedAt,
+          },
+          meta,
+        );
+        return;
+      }
+      case 'text': {
+        if (chunk.text.length > 0) {
+          meta.text += chunk.text;
+        }
+        if (chunk.text.trim().length > 0) {
+          this.emitTurnStatus(
+            {
+              sessionId: meta.sessionId,
+              channelId: meta.channelId,
+              phase: 'streaming',
+              detail: '正在输出回复…',
+              model: meta.model,
+              effort: meta.effort,
+              startedAt: meta.startedAt,
+            },
+            meta,
+          );
+        }
+        return;
+      }
+      case 'error': {
+        this.emitTurnStatus(
+          {
+            sessionId: meta.sessionId,
+            channelId: meta.channelId,
+            phase: 'failed',
+            detail: chunk.message,
+            error: chunk.message,
+            model: meta.model,
+            effort: meta.effort,
+            startedAt: meta.startedAt,
+          },
+          meta,
+        );
+        return;
+      }
+      default:
+        return;
+    }
+  }
+
+  private scheduleBackgroundTurn(
+    sessionId: string,
+    prompt: string,
+    actor: EventActor,
+    projectOverride?: string,
+    includeChatSummary = false,
+    effortOverride?: ReasoningEffort,
+    turnContext?: {
+      channelId?: string;
+      startedAt?: string;
+      systemPromptOverride?: string;
+      sandboxOverride?: SandboxMode;
+      attachments?: MessageAttachment[];
+    },
+  ): void {
+    void this.trackInFlight(
+      this.runSessionTurn(
+        sessionId,
+        prompt,
+        actor,
+        projectOverride,
+        includeChatSummary,
+        effortOverride,
+        turnContext,
+      ),
+    ).catch(() => {
+      // Errors are surfaced via session/thread events; avoid unhandled rejections
+    });
   }
 
   async execute(request: CommandRequest): Promise<CommandResponse> {
@@ -347,8 +941,11 @@ export class CommandHandler {
        * ================================================================== */
       case 'chat.send': {
         const channelId = asString(payload.channelId) ?? 'main';
-        const text = asString(payload.text)?.trim();
-        if (!text) return { ok: false, error: '消息内容不能为空' };
+        const text = asOptionalString(payload.text)?.trim() ?? '';
+        const attachments = parseAttachments(payload.attachments);
+        if (!text && attachments.length === 0) {
+          return { ok: false, error: '消息内容不能为空' };
+        }
 
         await this.kernel.commitEvent(
           {
@@ -361,14 +958,285 @@ export class CommandHandler {
               k: 'user',
               text,
               clearUnread: true,
-              ...(Array.isArray(payload.attachments)
-                ? { attachments: payload.attachments }
-                : {}),
+              ...(attachments.length > 0 ? { attachments } : {}),
             },
           },
-          { dispatch: true },
+          { dispatch: false },
         );
-        return { ok: true };
+
+        const snapshot = this.kernel.getSnapshot();
+        const chosenModel = resolveAuthenticatedVisibleModel(snapshot);
+        if (!chosenModel) {
+          const notice =
+            '尚未登录任何 Coding Agent，无法调用真实模型回复。请先前往「设置 → Coding Agent」完成登录。';
+          await this.kernel.commitEvent(
+            {
+              type: 'chat.message.created',
+              actor: { kind: 'bot', id: 'main', name: '主 Bot' },
+              entityType: 'chat',
+              entityId: channelId,
+              payload: {
+                channelId,
+                k: 'bot',
+                time: shortNow(),
+                text: notice,
+              },
+            },
+            { dispatch: false },
+          );
+          return { ok: true, toast: notice };
+        }
+
+        const channel = snapshot.channels.find((c) => c.id === channelId);
+        const botCfg = snapshot.bots[channelId] ?? snapshot.bots.main;
+        const mainSessionId = channelId === 'main' ? 'main' : `main-${channelId}`;
+        const targetProvider = resolveProviderForModel(chosenModel.id, snapshot.models);
+        const targetEffort = resolveModelEffort(
+          parseReasoningEffort(payload.effort) ?? snapshot.settings.mainEffort ?? 'medium',
+          chosenModel.supportedEfforts,
+        );
+        const targetDevice = resolveDefaultDeviceId(snapshot);
+        const now = shortNow();
+
+        const channelContext = resolveChannelContext({
+          snapshot,
+          channelId,
+          overrideProjectId: channel?.project,
+        });
+        const desiredCwd = channelContext.localPath ?? undefined;
+
+        const existingMainSess = snapshot.sessions.find((s) => s.id === mainSessionId);
+        if (!existingMainSess) {
+          await this.kernel.commitEvent(
+            {
+              type: 'session.created',
+              actor: { kind: 'bot', id: 'main', name: botCfg?.name ?? '主 Bot' },
+              entityType: 'session',
+              entityId: mainSessionId,
+              payload: {
+                session: {
+                  id: mainSessionId,
+                  title: channelId === 'main' ? (botCfg?.name ?? '主 Bot') : `${channel?.name ?? channelId} · ${botCfg?.name ?? '助手'}`,
+                  model: chosenModel.id,
+                  device: targetDevice,
+                  status: 'run',
+                  time: now,
+                  state: '思考中',
+                  pinned: channelId === 'main',
+                  cliProvider: targetProvider,
+                  sandbox: 'workspace-write',
+                  ...(desiredCwd ? { cwd: desiredCwd } : {}),
+                  ...(targetEffort ? { effort: targetEffort } : {}),
+                },
+                transcript: [
+                  {
+                    id: slugId('tr-user'),
+                    k: 'user',
+                    text,
+                    ...(attachments.length > 0 ? { attachments } : {}),
+                  },
+                ],
+              },
+            },
+            { dispatch: false },
+          );
+        } else {
+          const prevProvider =
+            existingMainSess.cliProvider ??
+            resolveProviderForModel(existingMainSess.model, snapshot.models);
+          const shouldResetProviderSession =
+            prevProvider !== targetProvider ||
+            (existingMainSess.cwd ?? undefined) !== desiredCwd ||
+            !this.mainBotPromptAppliedSessions.has(mainSessionId);
+
+          await this.kernel.commitEvent(
+            {
+              type: 'transcript.entry.appended',
+              actor,
+              entityType: 'transcript',
+              entityId: mainSessionId,
+              payload: {
+                sessionId: mainSessionId,
+                state: '思考中',
+                item: {
+                  id: slugId('tr-user'),
+                  k: 'user',
+                  text,
+                  ...(attachments.length > 0 ? { attachments } : {}),
+                },
+              },
+            },
+            { dispatch: false },
+          );
+          await this.kernel.commitEvent(
+            {
+              type: 'session.updated',
+              actor,
+              entityType: 'session',
+              entityId: mainSessionId,
+              payload: {
+                model: chosenModel.id,
+                cliProvider: targetProvider,
+                device: targetDevice,
+                status: 'run',
+                state: '思考中',
+                time: now,
+                cwd: desiredCwd ?? null,
+                ...(shouldResetProviderSession ? { providerSessionId: null } : {}),
+                ...(targetEffort ? { effort: targetEffort } : {}),
+              },
+            },
+            { dispatch: false },
+          );
+        }
+
+        const startedAt = new Date().toISOString();
+        this.emitTurnStatus({
+          sessionId: mainSessionId,
+          channelId,
+          phase: 'queued',
+          detail: '引擎已收到消息，正在准备执行…',
+          model: chosenModel.id,
+          effort: targetEffort,
+          startedAt,
+        });
+
+        const freshChannelContext = resolveChannelContext({
+          snapshot: this.kernel.getSnapshot(),
+          channelId,
+          overrideProjectId: channel?.project,
+        });
+        const composedSystemPrompt = [
+          MAIN_BOT_SYSTEM_PROMPT,
+          '',
+          freshChannelContext.systemPrompt,
+        ].join('\n');
+
+        const runMainBotTurn = async (): Promise<void> => {
+          const turnRes = await this.runSessionTurn(
+            mainSessionId,
+            text,
+            actor,
+            channel?.project,
+            false,
+            targetEffort,
+            {
+              channelId,
+              startedAt,
+              systemPromptOverride: composedSystemPrompt,
+              sandboxOverride: 'workspace-write',
+              ...(attachments.length > 0 ? { attachments } : {}),
+            },
+          );
+
+          if (turnRes.aborted) {
+            return;
+          }
+
+          if (!turnRes.ok) {
+            const errMsg = turnRes.error || '主 Bot 执行失败，请检查 Coding Agent 登录与连接状态。';
+            await this.kernel.commitEvent(
+              {
+                type: 'chat.message.created',
+                actor: { kind: 'bot', id: 'main', name: botCfg?.name ?? '主 Bot' },
+                entityType: 'chat',
+                entityId: channelId,
+                payload: {
+                  channelId,
+                  k: 'bot',
+                  time: shortNow(),
+                  text: errMsg,
+                },
+              },
+              { dispatch: false },
+            );
+            return;
+          }
+
+          const rawReply = (turnRes.text ?? '').trim();
+          const parsed = parseDispatchThreadDirective(rawReply);
+          const replyText = parsed.cleanReply || rawReply || '已收到。';
+
+          await this.kernel.commitEvent(
+            {
+              type: 'chat.message.created',
+              actor: { kind: 'bot', id: 'main', name: botCfg?.name ?? '主 Bot' },
+              entityType: 'chat',
+              entityId: channelId,
+              payload: {
+                channelId,
+                k: 'bot',
+                time: shortNow(),
+                text: replyText,
+              },
+            },
+            { dispatch: false },
+          );
+
+          // ONLY open a background Thread/Session when the real Main Bot LLM explicitly
+          // emits a valid `<dispatch_thread>` directive!
+          if (parsed.dispatch) {
+            const dispatched = await this.routerBot.dispatchStructuredThread(
+              this.kernel.getKernelContext(),
+              {
+                channelId,
+                userText: text,
+                directive: parsed.dispatch,
+                nowTime: shortNow(),
+                actor,
+                autoDispatch: false,
+              },
+            );
+
+            if (this.autoDispatchJobs && dispatched.sessionId) {
+              const execStartedAt = new Date().toISOString();
+              this.emitTurnStatus({
+                sessionId: dispatched.sessionId,
+                channelId,
+                phase: 'queued',
+                detail: `已派发至线程 ${dispatched.threadId}，正在启动执行…`,
+                model: dispatched.model,
+                effort: dispatched.effort,
+                startedAt: execStartedAt,
+              });
+
+              if (asBoolean(payload.awaitTurn) === true) {
+                await this.runSessionTurn(
+                  dispatched.sessionId,
+                  parsed.dispatch.prompt,
+                  actor,
+                  dispatched.projectId ?? undefined,
+                  true,
+                  dispatched.effort,
+                  { channelId, startedAt: execStartedAt },
+                );
+              } else {
+                this.scheduleBackgroundTurn(
+                  dispatched.sessionId,
+                  parsed.dispatch.prompt,
+                  actor,
+                  dispatched.projectId ?? undefined,
+                  true,
+                  dispatched.effort,
+                  { channelId, startedAt: execStartedAt },
+                );
+              }
+            }
+          }
+        };
+
+        if (asBoolean(payload.awaitTurn) === true) {
+          await this.trackInFlight(runMainBotTurn());
+        } else {
+          void this.trackInFlight(runMainBotTurn()).catch(() => {
+            // Errors are surfaced via chat/session events
+          });
+        }
+
+        return {
+          ok: true,
+          data: { sessionId: mainSessionId },
+        };
       }
 
       case 'channel.create': {
@@ -435,7 +1303,9 @@ export class CommandHandler {
         const name = asString(payload.name)?.trim();
         if (!name) return { ok: false, error: '项目名称不能为空' };
         const id = asString(payload.id) ?? slugId('proj');
-        const repo = payload.repo === null ? null : (asString(payload.repo) ?? null);
+        const repo = payload.repo === null ? null : (asString(payload.repo)?.trim() ?? null);
+        const localPath =
+          payload.localPath === null ? null : (asString(payload.localPath)?.trim() ?? null);
         const ds = payload.ds === null ? null : (asString(payload.ds) ?? null);
         const frame = asString(payload.frame) ?? 'web';
 
@@ -445,7 +1315,7 @@ export class CommandHandler {
             actor,
             entityType: 'project',
             entityId: id,
-            payload: { id, name, repo, ds, frame },
+            payload: { id, name, repo, localPath, ds, frame },
           },
           { dispatch: false },
         );
@@ -553,8 +1423,11 @@ export class CommandHandler {
        * ================================================================== */
       case 'thread.followUp': {
         const threadId = asString(payload.threadId) ?? asString(payload.id);
-        const text = asString(payload.text)?.trim();
-        if (!threadId || !text) return { ok: false, error: '缺少线程 ID 或补充内容' };
+        const text = asOptionalString(payload.text)?.trim() ?? '';
+        const attachments = parseAttachments(payload.attachments);
+        if (!threadId || (!text && attachments.length === 0)) {
+          return { ok: false, error: '缺少线程 ID 或补充内容' };
+        }
 
         const snapshot = this.kernel.getSnapshot();
         const thread = snapshot.threads.find((t) => t.id === threadId);
@@ -562,6 +1435,11 @@ export class CommandHandler {
 
         const now = shortNow();
         const latestSessionId = thread.sessions[thread.sessions.length - 1];
+        const summaryLabel =
+          text ||
+          (attachments.some((a) => a.kind === 'image')
+            ? '[图片]'
+            : `[附件] ${attachments[0]?.name ?? ''}`);
 
         await this.kernel.commitEvent(
           {
@@ -575,7 +1453,7 @@ export class CommandHandler {
                 id: slugId('tl'),
                 time: now,
                 icon: 'user',
-                title: `你补充：${text}`,
+                title: `你补充：${summaryLabel}`,
                 ...(latestSessionId ? { session: latestSessionId } : {}),
               },
             },
@@ -597,6 +1475,7 @@ export class CommandHandler {
                   k: 'user',
                   via: true,
                   text,
+                  ...(attachments.length > 0 ? { attachments } : {}),
                 },
               },
             },
@@ -620,11 +1499,33 @@ export class CommandHandler {
         if (latestSessionId) {
           const session = snapshot.sessions.find((s) => s.id === latestSessionId);
           if (session) {
-            await this.runSessionTurn(session.id, text, actor);
+            const startedAt = new Date().toISOString();
+            this.emitTurnStatus({
+              sessionId: session.id,
+              channelId: thread.channel,
+              phase: 'queued',
+              detail: '引擎已收到补充消息，正在准备执行…',
+              model: session.model,
+              effort: session.effort,
+              startedAt,
+            });
+            if (asBoolean(payload.awaitTurn) === true) {
+              await this.runSessionTurn(session.id, text, actor, undefined, true, undefined, {
+                channelId: thread.channel,
+                startedAt,
+                ...(attachments.length > 0 ? { attachments } : {}),
+              });
+            } else {
+              this.scheduleBackgroundTurn(session.id, text, actor, undefined, true, undefined, {
+                channelId: thread.channel,
+                startedAt,
+                ...(attachments.length > 0 ? { attachments } : {}),
+              });
+            }
           }
         }
 
-        return { ok: true };
+        return { ok: true, ...(latestSessionId ? { data: { sessionId: latestSessionId } } : {}) };
       }
 
       case 'approval.approve': {
@@ -857,24 +1758,44 @@ export class CommandHandler {
        * ================================================================== */
       case 'session.create': {
         const snapshot = this.kernel.getSnapshot();
-        const prompt = asString(payload.prompt)?.trim() ?? '';
-        const model = asString(payload.model) ?? snapshot.settings.mainModel;
-        const device = asString(payload.device) ?? snapshot.settings.defaultDevice ?? 'local';
+        const prompt = asOptionalString(payload.prompt)?.trim() ?? '';
+        const attachments = parseAttachments(payload.attachments);
+        const fallbackModel = resolveAuthenticatedVisibleModel(snapshot);
+        const model = asString(payload.model) ?? fallbackModel?.id ?? '';
+        if (!model) {
+          const msg = '尚未登录任何原生 CLI，请先前往「设置 → 账号与原生 CLI」登录';
+          return { ok: false, error: msg, toast: msg };
+        }
+        const device = resolveDefaultDeviceId(snapshot, asString(payload.device));
         const project = asString(payload.project);
         const thread = asString(payload.thread);
+        const cwd = asString(payload.cwd)?.trim();
         const sessionId = `S-${snapshot.counters.nextSession}`;
-        const rawTitle = asString(payload.title) ?? (prompt ? prompt.slice(0, 28) : '新会话');
+        const fallbackTitle = prompt
+          ? prompt.slice(0, 28)
+          : attachments.length > 0
+            ? attachments[0].kind === 'image'
+              ? '图片对话'
+              : attachments[0].name
+            : '新会话';
+        const rawTitle = asString(payload.title) ?? fallbackTitle;
         const title = rawTitle.startsWith(sessionId) ? rawTitle : `${sessionId} ${rawTitle}`;
         const cliProvider =
           (asString(payload.cliProvider) as CliProviderKind | undefined) ??
           resolveProviderForModel(model, snapshot.models);
+        const modelDef = snapshot.models.find((m) => m.id === model);
+        const requestedEffort =
+          parseReasoningEffort(payload.effort) ?? snapshot.settings.mainEffort ?? 'medium';
+        const resolvedEffort = resolveModelEffort(requestedEffort, modelDef?.supportedEfforts);
 
-        const initialTranscript: TranscriptItem[] = prompt
+        const hasInitialInput = prompt.length > 0 || attachments.length > 0;
+        const initialTranscript: TranscriptItem[] = hasInitialInput
           ? [
               {
                 id: slugId('tr-user'),
                 k: 'user',
                 text: prompt,
+                ...(attachments.length > 0 ? { attachments } : {}),
               },
             ]
           : [];
@@ -889,14 +1810,16 @@ export class CommandHandler {
               session: {
                 id: sessionId,
                 ...(thread ? { thread } : {}),
+                ...(cwd ? { cwd } : {}),
                 title,
                 model,
                 device,
                 status: 'run',
                 time: shortNow(),
-                state: prompt ? '执行中' : '就绪',
+                state: hasInitialInput ? '执行中' : '就绪',
                 cliProvider,
                 sandbox: asString(payload.sandbox) ?? 'workspace-write',
+                ...(resolvedEffort ? { effort: resolvedEffort } : {}),
               },
               transcript: initialTranscript,
             },
@@ -905,13 +1828,50 @@ export class CommandHandler {
         );
 
         let turnResult: { ok: boolean; error?: string } | undefined;
-        if (prompt) {
-          turnResult = await this.runSessionTurn(sessionId, prompt, actor, project);
+        if (hasInitialInput) {
+          const startedAt = new Date().toISOString();
+          this.emitTurnStatus({
+            sessionId,
+            phase: 'queued',
+            detail: '引擎已收到消息，正在准备执行…',
+            model,
+            effort: resolvedEffort,
+            startedAt,
+          });
+          const turnCtx = {
+            startedAt,
+            ...(attachments.length > 0 ? { attachments } : {}),
+          };
+          if (asBoolean(payload.awaitTurn) === true) {
+            turnResult = await this.runSessionTurn(
+              sessionId,
+              prompt,
+              actor,
+              project,
+              false,
+              resolvedEffort,
+              turnCtx,
+            );
+          } else {
+            this.scheduleBackgroundTurn(
+              sessionId,
+              prompt,
+              actor,
+              project,
+              false,
+              resolvedEffort,
+              turnCtx,
+            );
+          }
         }
 
         return {
           ok: true,
-          data: { id: sessionId, sessionId, turnResult },
+          data: {
+            id: sessionId,
+            sessionId,
+            ...(turnResult ? { turnResult } : { streaming: hasInitialInput }),
+          },
           ...(turnResult && !turnResult.ok && turnResult.error
             ? { toast: turnResult.error }
             : {}),
@@ -920,8 +1880,11 @@ export class CommandHandler {
 
       case 'session.send': {
         const id = asString(payload.id) ?? asString(payload.sessionId);
-        const text = asString(payload.text)?.trim();
-        if (!id || !text) return { ok: false, error: '缺少会话 ID 或输入内容' };
+        const text = asOptionalString(payload.text)?.trim() ?? '';
+        const attachments = parseAttachments(payload.attachments);
+        if (!id || (!text && attachments.length === 0)) {
+          return { ok: false, error: '缺少会话 ID 或输入内容' };
+        }
 
         const snapshot = this.kernel.getSnapshot();
         const session = snapshot.sessions.find((s) => s.id === id);
@@ -940,19 +1903,72 @@ export class CommandHandler {
                 id: slugId('tr-user'),
                 k: 'user',
                 text,
+                ...(attachments.length > 0 ? { attachments } : {}),
               },
             },
           },
           { dispatch: false },
         );
 
-        const turnResult = await this.runSessionTurn(id, text, actor);
+        const reqEffortRaw = parseReasoningEffort(payload.effort);
+        const sessionModelDef = snapshot.models.find((m) => m.id === session.model);
+        const reqEffort = reqEffortRaw
+          ? resolveModelEffort(reqEffortRaw, sessionModelDef?.supportedEfforts)
+          : undefined;
+        await this.kernel.commitEvent(
+          {
+            type: 'session.updated',
+            actor,
+            entityType: 'session',
+            entityId: id,
+            payload: {
+              status: 'run',
+              state: '执行中',
+              time: shortNow(),
+              ...(reqEffort ? { effort: reqEffort } : {}),
+            },
+          },
+          { dispatch: false },
+        );
+
+        const startedAt = new Date().toISOString();
+        this.emitTurnStatus({
+          sessionId: id,
+          phase: 'queued',
+          detail: '引擎已收到消息，正在准备执行…',
+          model: session.model,
+          effort: reqEffort ?? session.effort,
+          startedAt,
+        });
+
+        const sendTurnCtx = {
+          startedAt,
+          ...(attachments.length > 0 ? { attachments } : {}),
+        };
+
+        if (asBoolean(payload.awaitTurn) === true) {
+          const turnResult = await this.runSessionTurn(
+            id,
+            text,
+            actor,
+            undefined,
+            false,
+            reqEffort,
+            sendTurnCtx,
+          );
+          return {
+            ok: true,
+            data: { id, sessionId: id, ...turnResult },
+            ...(turnResult && !turnResult.ok && turnResult.error
+              ? { toast: turnResult.error }
+              : {}),
+          };
+        }
+
+        this.scheduleBackgroundTurn(id, text, actor, undefined, false, reqEffort, sendTurnCtx);
         return {
           ok: true,
-          data: turnResult,
-          ...(turnResult && !turnResult.ok && turnResult.error
-            ? { toast: turnResult.error }
-            : {}),
+          data: { id, sessionId: id, streaming: true },
         };
       }
 
@@ -976,7 +1992,7 @@ export class CommandHandler {
       case 'session.pause': {
         const id = asString(payload.id);
         if (!id) return { ok: false, error: '缺少会话 ID' };
-        this.workerHub.cancelJob(undefined, id);
+        this.abortActiveSessionTurn(id, 'pause', true);
 
         await this.kernel.commitEvent(
           {
@@ -1011,7 +2027,7 @@ export class CommandHandler {
       case 'session.stop': {
         const id = asString(payload.id);
         if (!id) return { ok: false, error: '缺少会话 ID' };
-        this.workerHub.cancelJob(undefined, id);
+        this.abortActiveSessionTurn(id, 'stop', true);
 
         await this.kernel.commitEvent(
           {
@@ -1027,18 +2043,43 @@ export class CommandHandler {
       }
 
       case 'session.switchModel': {
-        const id = asString(payload.id);
-        const nextModel = asString(payload.model);
+        const id = asString(payload.id) ?? asString(payload.sessionId);
+        const nextModel = asString(payload.model) ?? asString(payload.modelId);
+        const nextEffort = parseReasoningEffort(payload.effort);
         if (!id || !nextModel) return { ok: false, error: '缺少会话 ID 或目标模型' };
 
         const snapshot = this.kernel.getSnapshot();
         const session = snapshot.sessions.find((s) => s.id === id);
         if (!session) return { ok: false, error: `未找到会话 ${id}` };
 
+        const targetModelDef = snapshot.models.find((m) => m.id === nextModel);
+        const clampedEffort = nextEffort
+          ? resolveModelEffort(nextEffort, targetModelDef?.supportedEfforts)
+          : undefined;
+
+        // Effort-only change on the same model: update session.effort without emitting a model handoff divider
+        if (nextModel === session.model && clampedEffort) {
+          await this.kernel.commitEvent(
+            {
+              type: 'session.updated',
+              actor,
+              entityType: 'session',
+              entityId: id,
+              payload: { effort: clampedEffort },
+            },
+            { dispatch: false },
+          );
+          return {
+            ok: true,
+            toast: `思考强度已调整为 ${clampedEffort}`,
+            data: { effort: clampedEffort },
+          };
+        }
+
         const prevModel = session.model;
         const nextProvider = resolveProviderForModel(nextModel, snapshot.models);
         const fromLabel = snapshot.models.find((m) => m.id === prevModel)?.name ?? prevModel;
-        const toLabel = snapshot.models.find((m) => m.id === nextModel)?.name ?? nextModel;
+        const toLabel = targetModelDef?.name ?? nextModel;
 
         let handoffPacket;
         let transcriptItem: Extract<TranscriptItem, { k: 'handoff' }>;
@@ -1095,6 +2136,7 @@ export class CommandHandler {
               previousModel: prevModel,
               model: nextModel,
               cliProvider: nextProvider,
+              ...(clampedEffort ? { effort: clampedEffort } : {}),
               handoff: handoffPacket,
               transcriptItem,
             },
@@ -1130,7 +2172,7 @@ export class CommandHandler {
       case 'session.delete': {
         const id = asString(payload.id);
         if (!id) return { ok: false, error: '缺少会话 ID' };
-        this.workerHub.cancelJob(undefined, id);
+        this.abortActiveSessionTurn(id, 'delete', true);
 
         await this.kernel.commitEvent(
           {
@@ -1216,17 +2258,24 @@ export class CommandHandler {
         const text = asString(payload.text)?.trim();
         if (!id || !text) return { ok: false, error: '缺少任务 ID 或评论内容' };
 
+        const comment = {
+          id: slugId('cmt'),
+          author: actor.name ?? '你',
+          time: shortNow(),
+          text,
+        };
+
         await this.kernel.commitEvent(
           {
             type: 'issue.updated',
             actor,
             entityType: 'issue',
             entityId: id,
-            payload: { comment: text },
+            payload: { comment },
           },
           { dispatch: false },
         );
-        return { ok: true };
+        return { ok: true, data: { comment } };
       }
 
       case 'issue.run': {
@@ -1248,6 +2297,10 @@ export class CommandHandler {
           ruleId: issue.labels.includes('fe') || issue.labels.includes('design') ? 'front' : 'backend',
           manualOverrideModelId: requestedModel,
         });
+        if (!modelPick.modelId) {
+          const msg = '尚未登录任何原生 CLI，请先前往「设置 → 账号与原生 CLI」登录';
+          return { ok: false, error: msg, toast: msg };
+        }
         const devicePick = selectWorkerDevice(snapshot, {
           prompt: `${issue.title}\n${issue.desc ?? ''}`,
           project,
@@ -1306,6 +2359,9 @@ export class CommandHandler {
           { dispatch: false },
         );
 
+        const issueEffort =
+          parseReasoningEffort(payload.effort) ?? modelPick.effort;
+
         await this.kernel.commitEvent(
           {
             type: 'session.created',
@@ -1324,6 +2380,7 @@ export class CommandHandler {
                 state: '开始执行',
                 cliProvider: modelPick.cliProvider,
                 sandbox: 'workspace-write',
+                ...(issueEffort ? { effort: issueEffort } : {}),
               },
               transcript: [
                 { id: slugId('tr-user'), k: 'user', via: true, text: prompt },
@@ -1348,6 +2405,30 @@ export class CommandHandler {
           },
           { dispatch: false },
         );
+
+        if (this.autoDispatchJobs) {
+          const startedAt = new Date().toISOString();
+          this.emitTurnStatus({
+            sessionId,
+            channelId: channel,
+            phase: 'queued',
+            detail: '引擎已收到任务派发，正在准备执行…',
+            model: modelPick.modelId,
+            effort: issueEffort,
+            startedAt,
+          });
+          if (asBoolean(payload.awaitTurn) === true) {
+            await this.runSessionTurn(sessionId, prompt, actor, issue.project, true, issueEffort, {
+              channelId: channel,
+              startedAt,
+            });
+          } else {
+            this.scheduleBackgroundTurn(sessionId, prompt, actor, issue.project, true, issueEffort, {
+              channelId: channel,
+              startedAt,
+            });
+          }
+        }
 
         return {
           ok: true,
@@ -1542,6 +2623,7 @@ export class CommandHandler {
         const prompt = asString(payload.prompt) ?? parsed?.prompt ?? rawText;
         if (!prompt) return { ok: false, error: '定时任务描述不能为空' };
 
+        const schedEffort = parseReasoningEffort(payload.effort);
         const schedule: ScheduleItem = {
           id,
           name: asString(payload.name) ?? parsed?.name ?? prompt.slice(0, 24),
@@ -1556,7 +2638,8 @@ export class CommandHandler {
           time: asString(payload.time) ?? parsed?.time ?? '09:00',
           channel: asString(payload.channel) ?? 'main',
           model: asString(payload.model) ?? snapshot.settings.mainModel,
-          device: asString(payload.device) ?? snapshot.settings.defaultDevice ?? 'local',
+          ...(schedEffort ? { effort: schedEffort } : {}),
+          device: resolveDefaultDeviceId(snapshot, asString(payload.device)),
           notify: (asString(payload.notify) as ScheduleItem['notify'] | undefined) ?? parsed?.notify ?? 'found',
           until: (asString(payload.until) as ScheduleItem['until'] | undefined) ?? parsed?.until ?? 'never',
           on: asBoolean(payload.on) ?? true,
@@ -1600,8 +2683,106 @@ export class CommandHandler {
         const schedule = snapshot.schedules.find((s) => s.id === id);
         if (!schedule) return { ok: false, error: `未找到定时任务 ${id}` };
 
+        const authFallback = resolveAuthenticatedVisibleModel(snapshot);
+        const visibleModels = filterVisibleWorkspaceModels(snapshot);
+        const scheduleModelDef = schedule.model
+          ? visibleModels.find((m) => m.id === schedule.model)
+          : undefined;
+        const chosenModel = scheduleModelDef ?? authFallback;
+        if (!chosenModel) {
+          const msg = '尚未登录任何原生 CLI，无法运行定时任务';
+          return { ok: false, error: msg, toast: msg };
+        }
+
+        const validModel = chosenModel.id;
+        const deviceId = resolveDefaultDeviceId(snapshot, schedule.device);
+        const cliProvider = resolveProviderForModel(validModel, snapshot.models);
+        const threadId = `T-${snapshot.counters.nextThread}`;
+        const sessionId = `S-${snapshot.counters.nextSession}`;
         const now = shortNow();
         const runId = slugId('run');
+
+        await this.kernel.commitEvent(
+          {
+            type: 'thread.created',
+            actor,
+            entityType: 'thread',
+            entityId: threadId,
+            payload: {
+              thread: {
+                id: threadId,
+                title: `${schedule.name}（手动触发）`,
+                channel: schedule.channel || 'main',
+                status: 'run',
+                model: validModel,
+                device: deviceId,
+                progress: 0.1,
+                tokens: '0',
+                cache: '0%',
+                started: now,
+                sessions: [sessionId],
+              },
+              brief: {
+                taskId: threadId,
+                quote: schedule.prompt,
+                reason: `定时任务「${schedule.name}」手动触发执行`,
+                summary: [
+                  `定时任务：${schedule.name}`,
+                  `模型：${validModel}`,
+                  `节点：${deviceId}`,
+                ],
+              },
+              timeline: [
+                {
+                  id: slugId('tl-sch'),
+                  time: now,
+                  icon: 'fork',
+                  title: `触发定时任务「${schedule.name}」，交给 ${deviceId} 上的 ${validModel}`,
+                  session: sessionId,
+                },
+              ],
+            },
+          },
+          { dispatch: false },
+        );
+
+        const schedRunEffort = resolveModelEffort(
+          parseReasoningEffort(payload.effort) ??
+            schedule.effort ??
+            snapshot.settings.mainEffort ??
+            'medium',
+          chosenModel.supportedEfforts,
+        );
+
+        await this.kernel.commitEvent(
+          {
+            type: 'session.created',
+            actor,
+            entityType: 'session',
+            entityId: sessionId,
+            payload: {
+              session: {
+                id: sessionId,
+                thread: threadId,
+                title: `${sessionId} ${schedule.name}`,
+                model: validModel,
+                device: deviceId,
+                status: 'run',
+                time: now,
+                state: '执行中',
+                cliProvider,
+                sandbox: 'workspace-write',
+                ...(schedRunEffort ? { effort: schedRunEffort } : {}),
+              },
+              transcript: [
+                { id: slugId('tr-user'), k: 'user', via: true, text: schedule.prompt },
+                { id: slugId('tr-brief'), k: 'brief', task: threadId },
+              ],
+            },
+          },
+          { dispatch: false },
+        );
+
         await this.kernel.commitEvent(
           {
             type: 'schedule.run.recorded',
@@ -1612,16 +2793,77 @@ export class CommandHandler {
               run: {
                 id: runId,
                 time: now,
-                st: 'ok',
-                sum: `手动触发执行完成：${schedule.name}`,
-                ...(schedule.thread ? { thread: schedule.thread } : {}),
+                st: 'run',
+                sum: `已开线程 ${threadId} 派发执行`,
+                thread: threadId,
               },
             },
           },
           { dispatch: false },
         );
 
-        return { ok: true, toast: `「${schedule.name}」已执行并记录结果`, data: { runId } };
+        if (this.autoDispatchJobs) {
+          const startedAt = new Date().toISOString();
+          this.emitTurnStatus({
+            sessionId,
+            channelId: schedule.channel || 'main',
+            phase: 'queued',
+            detail: '引擎已收到定时任务，正在准备执行…',
+            model: validModel,
+            effort: schedRunEffort,
+            startedAt,
+          });
+          const executeScheduleTurn = async (): Promise<void> => {
+            const turnRes = await this.runSessionTurn(
+              sessionId,
+              schedule.prompt,
+              actor,
+              undefined,
+              true,
+              schedRunEffort,
+              {
+                channelId: schedule.channel || 'main',
+                startedAt,
+              },
+            );
+            const finalSt: 'ok' | 'fail' = turnRes.ok ? 'ok' : 'fail';
+            const finalSum = turnRes.ok
+              ? (turnRes.text?.trim().slice(0, 80) || `线程 ${threadId} 执行完成`)
+              : (turnRes.error || `线程 ${threadId} 执行失败`);
+            await this.kernel.commitEvent(
+              {
+                type: 'schedule.run.recorded',
+                actor: SYSTEM_ACTOR,
+                entityType: 'schedule',
+                entityId: id,
+                payload: {
+                  run: {
+                    id: runId,
+                    time: shortNow(),
+                    st: finalSt,
+                    sum: finalSum,
+                    thread: threadId,
+                  },
+                },
+              },
+              { dispatch: false },
+            );
+          };
+
+          if (asBoolean(payload.awaitTurn) === true) {
+            await this.trackInFlight(executeScheduleTurn());
+          } else {
+            void this.trackInFlight(executeScheduleTurn()).catch(() => {
+              // Errors are surfaced via session/schedule events
+            });
+          }
+        }
+
+        return {
+          ok: true,
+          toast: `「${schedule.name}」已派发执行（线程 ${threadId}）`,
+          data: { runId, threadId, sessionId },
+        };
       }
 
       case 'schedule.duplicate': {
@@ -1806,6 +3048,19 @@ export class CommandHandler {
         const pr = asNumber(payload.pr);
         if (pr === undefined) return { ok: false, error: '缺少 PR 编号' };
 
+        // Query real GitHub CLI (`gh`) checks — never fake a passing CI run!
+        const ghChecks = await this.integrationsGateway.github.getPullRequestChecks(pr);
+        if (!ghChecks.available || !ghChecks.data || ghChecks.data.runs.length === 0) {
+          const msg =
+            '无法获取真实 GitHub CI 状态（请确认当前仓库已关联 GitHub PR 且 gh 已登录）';
+          return {
+            ok: false,
+            error: msg,
+            toast: msg,
+            data: { reason: ghChecks.reason, detail: ghChecks.error },
+          };
+        }
+
         await this.kernel.commitEvent(
           {
             type: 'ci.run.retried',
@@ -1817,28 +3072,24 @@ export class CommandHandler {
           { dispatch: false },
         );
 
-        // If `gh` CLI is available and inside a real GitHub repo, pull live check status
-        const ghChecks = await this.integrationsGateway.github.getPullRequestChecks(pr);
-        if (ghChecks.available && ghChecks.data && ghChecks.data.runs.length > 0) {
-          const latest = ghChecks.data.runs[ghChecks.data.runs.length - 1];
-          await this.kernel.commitEvent(
-            {
-              type: 'ci.run.updated',
-              actor: SYSTEM_ACTOR,
-              entityType: 'ci',
-              entityId: String(pr),
-              payload: {
-                pr,
-                result: latest.result,
-                dur: latest.dur,
-                checks: latest.checks,
-              },
+        const latest = ghChecks.data.runs[ghChecks.data.runs.length - 1];
+        await this.kernel.commitEvent(
+          {
+            type: 'ci.run.updated',
+            actor: SYSTEM_ACTOR,
+            entityType: 'ci',
+            entityId: String(pr),
+            payload: {
+              pr,
+              result: latest.result,
+              dur: latest.dur,
+              checks: latest.checks,
             },
-            { dispatch: true },
-          );
-        }
+          },
+          { dispatch: true },
+        );
 
-        return { ok: true, toast: `PR #${pr} 已触发重新运行 CI` };
+        return { ok: true, toast: `已从 GitHub 刷新 PR #${pr} 的真实 CI 状态` };
       }
 
       /* ====================================================================
@@ -1960,43 +3211,97 @@ export class CommandHandler {
       }
 
       case 'proto.page.generate': {
-        const projectId = asString(payload.project);
-        if (!projectId) return { ok: false, error: '缺少项目 ID' };
+        const projectId = asString(payload.project) ?? asString(payload.projectId);
+        if (!projectId) return { ok: false, error: '请先新建一个项目' };
         const snapshot = this.kernel.getSnapshot();
         const project = snapshot.projects.find((p) => p.id === projectId);
         if (!project) return { ok: false, error: `未找到项目 ${projectId}` };
 
-        let featureId = project.features[0]?.id;
-        if (!featureId) {
-          featureId = 'core';
-          await this.kernel.commitEvent(
-            {
-              type: 'project.updated',
-              actor,
-              entityType: 'project',
-              entityId: projectId,
-              payload: { addFeature: { id: featureId, name: '核心流程' } },
-            },
-            { dispatch: false },
+        const requestedFeature = (
+          asString(payload.feature) ?? asString(payload.featureName)
+        )?.trim();
+        let featureId: string | undefined;
+
+        if (requestedFeature) {
+          const existingFeature = project.features.find(
+            (f) => f.id === requestedFeature || f.name === requestedFeature,
           );
+          if (existingFeature) {
+            featureId = existingFeature.id;
+          } else {
+            featureId = slugId('feat');
+            await this.kernel.commitEvent(
+              {
+                type: 'project.updated',
+                actor,
+                entityType: 'project',
+                entityId: projectId,
+                payload: { addFeature: { id: featureId, name: requestedFeature } },
+              },
+              { dispatch: false },
+            );
+          }
+        } else {
+          featureId = project.features[0]?.id;
+          if (!featureId) {
+            featureId = 'core';
+            await this.kernel.commitEvent(
+              {
+                type: 'project.updated',
+                actor,
+                entityType: 'project',
+                entityId: projectId,
+                payload: { addFeature: { id: featureId, name: '核心流程' } },
+              },
+              { dispatch: false },
+            );
+          }
         }
 
+        const existingCount = snapshot.protoPages.filter((p) => p.project === projectId).length;
+        const pageTitle =
+          (asString(payload.title) ?? asString(payload.name))?.trim() ||
+          (existingCount === 0
+            ? `${project.name} 概览页`
+            : `${project.name} 页面 ${existingCount + 1}`);
+        const promptText = asString(payload.prompt)?.trim();
+
         const pageId = slugId('pg');
+        const blocks: ProtoNode[] = [
+          { type: 'nav', arg: pageTitle },
+          { type: 'h', arg: pageTitle },
+          {
+            type: 'sub',
+            arg: promptText || `按「${project.name}」设计规范生成的交互初稿`,
+          },
+          ...(promptText
+            ? [
+                {
+                  type: 'notice',
+                  arg: `设计要点：${promptText}`,
+                  opts: { t: 'gen-note' },
+                } satisfies ProtoNode,
+              ]
+            : []),
+          { type: 'btn', arg: '主要操作', opts: { style: 'primary' } },
+        ];
+
         const newPage: ProtoPage = {
           id: pageId,
           project: projectId,
           feature: featureId,
-          name: `${project.name} 概览页`,
+          name: pageTitle,
           ver: 'v1',
           state: 'new',
           by: '主 Bot',
-          blocks: [
-            { type: 'nav', arg: project.name },
-            { type: 'h', arg: '核心工作台' },
-            { type: 'sub', arg: '已按项目设计规范自动生成初稿' },
-            { type: 'btn', arg: '开始使用', opts: { style: 'primary' } },
+          blocks,
+          history: [
+            {
+              ver: 'v1',
+              time: shortNow(),
+              note: promptText ? `按描述生成：${promptText}` : '主 Bot 生成原型页',
+            },
           ],
-          history: [{ ver: 'v1', time: shortNow(), note: '主 Bot 生成首批原型页' }],
         };
 
         await this.kernel.commitEvent(
@@ -2010,7 +3315,7 @@ export class CommandHandler {
           { dispatch: false },
         );
 
-        return { ok: true, data: { id: pageId } };
+        return { ok: true, data: { id: pageId, page: newPage } };
       }
 
       case 'proto.handoff.coding': {
@@ -2024,6 +3329,10 @@ export class CommandHandler {
         const pageNames = pages.map((p) => p.name).join('、') || '已确认原型页';
 
         const modelPick = selectModelForTask({ snapshot, ruleId: 'front' });
+        if (!modelPick.modelId) {
+          const msg = '尚未登录任何原生 CLI，请先前往「设置 → 账号与原生 CLI」登录';
+          return { ok: false, error: msg, toast: msg };
+        }
         const devicePick = selectWorkerDevice(snapshot, {
           prompt: `实现前端原型页面：${pageNames}`,
           project,
@@ -2084,6 +3393,15 @@ export class CommandHandler {
           { dispatch: false },
         );
 
+        const protoModelDef = snapshot.models.find((m) => m.id === modelPick.modelId);
+        const protoEffort = resolveModelEffort(
+          parseReasoningEffort(payload.effort) ??
+            modelPick.effort ??
+            snapshot.settings.mainEffort ??
+            'medium',
+          protoModelDef?.supportedEfforts,
+        );
+
         await this.kernel.commitEvent(
           {
             type: 'session.created',
@@ -2102,6 +3420,7 @@ export class CommandHandler {
                 state: '等待编码执行',
                 cliProvider: modelPick.cliProvider,
                 sandbox: 'workspace-write',
+                ...(protoEffort ? { effort: protoEffort } : {}),
               },
               transcript: [
                 {
@@ -2128,6 +3447,15 @@ export class CommandHandler {
             },
             { dispatch: false },
           );
+        }
+
+        if (this.autoDispatchJobs) {
+          const codingPrompt = `请按照已确认的设计规范与原型实现以下页面：${pageNames}`;
+          if (asBoolean(payload.awaitTurn) === true) {
+            await this.runSessionTurn(sessionId, codingPrompt, actor, projectId, true, protoEffort);
+          } else {
+            this.scheduleBackgroundTurn(sessionId, codingPrompt, actor, projectId, true, protoEffort);
+          }
         }
 
         return { ok: true, data: { threadId, sessionId } };
@@ -2248,36 +3576,132 @@ export class CommandHandler {
 
         const nextSettings = this.kernel.getSnapshot().settings;
         this.integrationsGateway.updateSettings(nextSettings);
-        this.gatewayRegistry.setSandboxMode(isSandboxEnabled(nextSettings));
 
         return { ok: true };
       }
 
-      case 'benchmark.refresh': {
-        const snapshot = this.kernel.getSnapshot();
-        const scorePatches =
-          payload.scorePatches && typeof payload.scorePatches === 'object'
-            ? (payload.scorePatches as Record<string, Record<string, number>>)
-            : {};
+      case 'agent.update': {
+        const provider = parseCodingAgentProvider(payload.provider);
+        if (!provider) {
+          return {
+            ok: false,
+            error: '不支持的 Coding Agent（仅支持 claude / antigravity / codex）',
+          };
+        }
 
-        const refreshed = refreshBenchmarks({
-          previousBenchmarks: snapshot.benchmarks,
-          scorePatches,
-          models: snapshot.models,
-          prices: snapshot.modelPrices,
-          routingRules: snapshot.routingRules,
-          updatedAt: shortNow(),
-        });
+        const updateRes = await this.updateAgentCliFn(provider);
+        if (this.syncLiveCatalogFn) {
+          try {
+            await this.syncLiveCatalogFn(true);
+          } catch {
+            // Keep update result even if live OpenRouter refresh is offline
+          }
+        }
+
+        const versionSummary =
+          updateRes.previousVersion &&
+          updateRes.newVersion &&
+          updateRes.previousVersion !== updateRes.newVersion
+            ? `${updateRes.previousVersion} → ${updateRes.newVersion}`
+            : updateRes.newVersion
+              ? `v${updateRes.newVersion}`
+              : '';
+        const toast = updateRes.ok
+          ? `${provider} 更新完成${versionSummary ? `（${versionSummary}）` : ''}`
+          : updateRes.error ?? `${provider} 更新失败`;
+
+        return {
+          ok: updateRes.ok,
+          toast,
+          message: toast,
+          data: updateRes,
+          ...(updateRes.ok ? {} : { error: updateRes.error ?? toast }),
+        };
+      }
+
+      case 'agent.visibility': {
+        const provider = asString(payload.provider);
+        const hidden = asBoolean(payload.hidden);
+        if (!provider || hidden === undefined) {
+          return { ok: false, error: '缺少 provider 或 hidden 参数' };
+        }
+        const snapshot = this.kernel.getSnapshot();
+        const current = new Set(snapshot.settings.hiddenAgents ?? []);
+        if (hidden) current.add(provider);
+        else current.delete(provider);
+        const hiddenAgents = Array.from(current);
 
         await this.kernel.commitEvent(
           {
-            type: 'benchmark.refreshed',
+            type: 'setting.updated',
+            actor,
+            entityType: 'setting',
+            entityId: 'settings',
+            payload: { patch: { hiddenAgents } },
+          },
+          { dispatch: false },
+        );
+        return { ok: true, data: { hiddenAgents } };
+      }
+
+      case 'model.visibility': {
+        const modelId = asString(payload.modelId);
+        const hidden = asBoolean(payload.hidden);
+        if (!modelId || hidden === undefined) {
+          return { ok: false, error: '缺少 modelId 或 hidden 参数' };
+        }
+        const snapshot = this.kernel.getSnapshot();
+        const current = new Set(snapshot.settings.hiddenModels ?? []);
+        if (hidden) current.add(modelId);
+        else current.delete(modelId);
+        const hiddenModels = Array.from(current);
+
+        await this.kernel.commitEvent(
+          {
+            type: 'setting.updated',
+            actor,
+            entityType: 'setting',
+            entityId: 'settings',
+            payload: { patch: { hiddenModels } },
+          },
+          { dispatch: false },
+        );
+        return { ok: true, data: { hiddenModels } };
+      }
+
+      case 'benchmark.score.set': {
+        const modelId = asString(payload.modelId);
+        const benchmarkId = asString(payload.benchmarkId) ?? asString(payload.domain);
+        const domain = asString(payload.domain) ?? benchmarkId;
+        if (!modelId || !benchmarkId) {
+          return { ok: false, error: '缺少 modelId 或 domain/benchmarkId 参数' };
+        }
+
+        let score: number | null;
+        if (payload.score === null) {
+          score = null;
+        } else {
+          const num = asNumber(payload.score);
+          if (num === undefined || num < 0 || num > 100) {
+            return { ok: false, error: '分数必须是 0 到 100 之间的数字，或为 null 以清除' };
+          }
+          score = Math.round(num * 100) / 100;
+        }
+
+        const fetchedAt = new Date().toISOString();
+        await this.kernel.commitEvent(
+          {
+            type: 'benchmark.score.set',
             actor,
             entityType: 'benchmark',
-            entityId: 'benchmarks',
+            entityId: benchmarkId,
             payload: {
-              benchmarks: refreshed.updatedBenchmarks,
-              updatedAt: refreshed.updatedAt,
+              modelId,
+              benchmarkId,
+              domain,
+              score,
+              fetchedAt,
+              source: '手动录入',
             },
           },
           { dispatch: false },
@@ -2285,13 +3709,439 @@ export class CommandHandler {
 
         return {
           ok: true,
-          toast: refreshed.summary,
-          message: refreshed.summary,
+          toast: score === null ? '已清除该项评分' : `已保存手动评分 ${score}`,
+          data: { modelId, benchmarkId, domain, score, fetchedAt },
+        };
+      }
+
+      case 'catalog.sync': {
+        if (!this.syncLiveCatalogFn) {
+          return { ok: false, error: 'Live catalog sync is not configured' };
+        }
+        const summary = await this.syncLiveCatalogFn(true);
+        const toast =
+          summary.modelsCount > 0
+            ? `已同步 ${summary.authenticatedProviders.join(' / ')} 账号，加载 ${summary.modelsCount} 个真实模型`
+            : '已重新检测 Coding Agent，当前尚无已登录的 Coding Agent 账号';
+        return { ok: true, toast, message: toast, data: summary };
+      }
+
+      case 'benchmark.refresh': {
+        const snapshot = this.kernel.getSnapshot();
+        const visibleModels = filterVisibleWorkspaceModels(snapshot);
+        if (visibleModels.length === 0) {
+          const msg =
+            '尚未登录任何 Coding Agent（或全部模型已隐藏），无法拉取对应模型评测。请先在「设置 → Coding Agent」完成登录。';
+          return { ok: false, error: msg, toast: msg };
+        }
+
+        const useMainBot = asBoolean(payload.useMainBot) === true;
+
+        // Step 1: Fast direct public multi-source fetch (SWE-bench + LiveBench + OpenRouter)
+        // NEVER block HTTP on slow LLM research!
+        const fetched = await fetchLiveBenchmarks(visibleModels, {
+          fetchImpl: this.fetchImpl,
+          existingBenchmarks: snapshot.benchmarks,
+        });
+
+        if (fetched.sourcesSucceeded.length > 0) {
+          if (Object.keys(fetched.modelPrices).length > 0) {
+            this.gatewayRegistry.updatePrices(fetched.modelPrices);
+          }
+          await this.kernel.commitEvent(
+            {
+              type: 'benchmark.updated',
+              actor,
+              entityType: 'benchmark',
+              entityId: 'benchmarks',
+              payload: {
+                replace: true,
+                benchmarks: fetched.benchmarks,
+                ...(Object.keys(fetched.modelPrices).length > 0
+                  ? { modelPrices: fetched.modelPrices }
+                  : {}),
+                updatedAt: fetched.fetchedAt,
+              },
+            },
+            { dispatch: false },
+          );
+        }
+
+        if (!useMainBot) {
+          if (fetched.sourcesSucceeded.length === 0) {
+            const detail = fetched.errors.join('；') || '无法访问外部评测数据源';
+            const msg = `拉取真实评测失败：${detail}`;
+            return {
+              ok: false,
+              error: msg,
+              toast: msg,
+              data: { errors: fetched.errors },
+            };
+          }
+
+          const benchCount = Object.keys(fetched.benchmarks).length;
+          const matchedScores = Object.values(fetched.benchmarks).reduce(
+            (sum, b) => sum + Object.keys(b.scores).length,
+            0,
+          );
+          const baseMsg = `已从 ${fetched.sourcesSucceeded.join(' 与 ')} 拉取真实数据，匹配 ${benchCount} 项评测（${matchedScores} 条已验证分数）；未收录项留空`;
+          const summary =
+            fetched.errors.length > 0
+              ? `${baseMsg}（部分来源失败：${fetched.errors.join('；')}）`
+              : baseMsg;
+
+          return {
+            ok: true,
+            toast: summary,
+            message: summary,
+            data: {
+              summary,
+              benchmarks: fetched.benchmarks,
+              sourcesSucceeded: fetched.sourcesSucceeded,
+              errors: fetched.errors,
+              updatedAt: fetched.fetchedAt,
+            },
+          };
+        }
+
+        // Step 2: Visible async Main Bot benchmark research (max 6 missing models, workspace-write, 240s idle timeout)
+        const latestSnap = this.kernel.getSnapshot();
+        const chosenModel = resolveAuthenticatedVisibleModel(latestSnap);
+        if (!chosenModel) {
+          const msg =
+            '尚未登录任何 Coding Agent，无法启动主 Bot 联网查证。请先前往「设置 → Coding Agent」完成登录。';
+          return { ok: false, error: msg, toast: msg };
+        }
+
+        const targetModel = chosenModel.id;
+        const targetProvider = resolveProviderForModel(targetModel, latestSnap.models);
+        const targetDevice = resolveDefaultDeviceId(latestSnap);
+        const researchEffort = resolveModelEffort('medium', chosenModel.supportedEfforts);
+        const { prompt: researchPrompt } = buildMainBotBenchmarkPrompt(
+          visibleModels,
+          latestSnap.benchmarks,
+          6,
+        );
+        const sid = `S-${latestSnap.counters.nextSession}`;
+        const startedAt = new Date().toISOString();
+
+        await this.kernel.commitEvent(
+          {
+            type: 'session.created',
+            actor,
+            entityType: 'session',
+            entityId: sid,
+            payload: {
+              session: {
+                id: sid,
+                title: '主 Bot 联网补全模型评测',
+                model: targetModel,
+                device: targetDevice,
+                status: 'run',
+                time: shortNow(),
+                state: '主 Bot 联网查证中',
+                cliProvider: targetProvider,
+                sandbox: 'workspace-write',
+                ...(researchEffort ? { effort: researchEffort } : {}),
+              },
+              transcript: [
+                {
+                  id: slugId('tr-user'),
+                  k: 'user',
+                  text: researchPrompt,
+                },
+              ],
+            },
+          },
+          { dispatch: false },
+        );
+
+        const turnState = this.registerActiveTurn({
+          sessionId: sid,
+          model: targetModel,
+          effort: researchEffort,
+          startedAt,
+          initialPhase: 'queued',
+          initialDetail: '主 Bot 已接收评测查证任务，正在准备启动…',
+        });
+
+        this.emitTurnStatus(
+          {
+            sessionId: sid,
+            phase: 'queued',
+            detail: '主 Bot 已接收评测查证任务，正在准备启动…',
+            model: targetModel,
+            effort: researchEffort,
+            startedAt,
+          },
+          turnState,
+        );
+
+        const allowedIds = new Set(visibleModels.map((m) => m.id));
+        const runResearch = async (): Promise<{
+          ok: boolean;
+          addedCount: number;
+          error?: string;
+        }> => {
+          const providerLabel = PROVIDER_DISPLAY_LABEL[targetProvider] ?? targetProvider;
+          this.emitTurnStatus(
+            {
+              sessionId: sid,
+              phase: 'connecting',
+              detail: `正在启动 ${providerLabel} 进程…`,
+              model: targetModel,
+              effort: researchEffort,
+              startedAt,
+            },
+            turnState,
+          );
+          this.emitTurnStatus(
+            {
+              sessionId: sid,
+              phase: 'waiting_model',
+              detail: '已送达模型，等待首字响应…',
+              model: targetModel,
+              effort: researchEffort,
+              startedAt,
+            },
+            turnState,
+          );
+
+          const researchJob: WorkerJob = {
+            id: slugId(`job-${sid}`),
+            kind: 'cli.turn',
+            sessionId: sid,
+            sandbox: 'workspace-write',
+            timeoutMs: 240_000,
+            payload: {
+              model: targetModel,
+              provider: targetProvider,
+              ...(researchEffort ? { effort: researchEffort } : {}),
+              prompt: researchPrompt,
+            },
+          };
+
+          try {
+            const res = await this.workerHub.dispatchJob(targetDevice || 'auto', researchJob, {
+              signal: turnState.controller.signal,
+              onChunk: (chunk) => {
+                this.mapChunkToTurnStatus(chunk, turnState);
+              },
+            });
+
+            const abortReason = turnState.abortReason;
+            if (abortReason === 'delete' || abortReason === 'superseded') {
+              return { ok: false, addedCount: 0, error: '已取消' };
+            }
+
+            const wasAborted = turnState.controller.signal.aborted;
+            const dataRec = asRecord(res.data);
+            const rawChunks = extractChunksFromWorkerData(res.data);
+            const chunks = rawChunks.filter((ch) => {
+              if (ch.kind === 'status') return false;
+              if (ch.kind !== 'thinking') return true;
+              return (
+                ch.text.trim().length > 0 || (ch as { redacted?: boolean }).redacted === true
+              );
+            });
+            if (!res.ok && !wasAborted && res.error && chunks.length === 0) {
+              chunks.push({ kind: 'error', message: res.error });
+            }
+
+            const now = shortNow();
+            if (chunks.length > 0) {
+              const projected = projectWorkerStream(chunks, {
+                threadId: sid,
+                sessionId: sid,
+                time: now,
+              });
+              for (const item of projected.transcriptItems) {
+                if (item.k === 'think' && item.text.trim().length === 0 && item.redacted !== true) {
+                  continue;
+                }
+                await this.kernel.commitEvent(
+                  {
+                    type: 'transcript.entry.appended',
+                    actor: { kind: 'bot', id: targetModel, name: targetModel },
+                    entityType: 'transcript',
+                    entityId: sid,
+                    payload: { sessionId: sid, item },
+                  },
+                  { dispatch: false },
+                );
+              }
+            }
+
+            if (wasAborted) {
+              if (abortReason === 'shutdown') {
+                await this.kernel.commitEvent(
+                  {
+                    type: 'session.updated',
+                    actor: SYSTEM_ACTOR,
+                    entityType: 'session',
+                    entityId: sid,
+                    payload: { status: 'fail', state: '服务重启中断', time: now },
+                  },
+                  { dispatch: false },
+                );
+              } else if (abortReason !== 'pause' && abortReason !== 'stop') {
+                await this.kernel.commitEvent(
+                  {
+                    type: 'session.updated',
+                    actor,
+                    entityType: 'session',
+                    entityId: sid,
+                    payload: { status: 'done', state: '已停止', time: now },
+                  },
+                  { dispatch: false },
+                );
+              }
+              if (this.activeTurns.get(sid)?.turnId === turnState.turnId) {
+                this.activeTurns.delete(sid);
+                this.emitTurnStatus({
+                  sessionId: sid,
+                  phase: 'aborted',
+                  detail: '已停止执行',
+                  model: targetModel,
+                  effort: researchEffort,
+                  startedAt,
+                });
+              }
+              return { ok: false, addedCount: 0, error: '已停止执行' };
+            }
+
+            if (!res.ok) {
+              const errMsg = res.error ?? '主 Bot 联网查证失败';
+              await this.kernel.commitEvent(
+                {
+                  type: 'session.updated',
+                  actor,
+                  entityType: 'session',
+                  entityId: sid,
+                  payload: { status: 'fail', state: errMsg, time: now, unread: true },
+                },
+                { dispatch: false },
+              );
+              if (this.activeTurns.get(sid)?.turnId === turnState.turnId) {
+                this.activeTurns.delete(sid);
+                this.emitTurnStatus({
+                  sessionId: sid,
+                  phase: 'failed',
+                  detail: errMsg,
+                  error: errMsg,
+                  model: targetModel,
+                  effort: researchEffort,
+                  startedAt,
+                });
+              }
+              return { ok: false, addedCount: 0, error: errMsg };
+            }
+
+            const textFromChunks = chunks
+              .filter((c): c is Extract<CliStreamChunk, { kind: 'text' }> => c.kind === 'text')
+              .map((c) => c.text)
+              .join('');
+            const resultText =
+              typeof dataRec.text === 'string' && dataRec.text.trim()
+                ? dataRec.text
+                : textFromChunks;
+
+            const verified = parseMainBotResearchResponse(resultText, allowedIds);
+            const curBenchmarks = this.kernel.getSnapshot().benchmarks;
+            const mergedAt = new Date().toISOString();
+            const merged = mergeMainBotScoresIntoBenchmarks(curBenchmarks, verified, mergedAt);
+
+            if (merged.addedCount > 0) {
+              await this.kernel.commitEvent(
+                {
+                  type: 'benchmark.updated',
+                  actor,
+                  entityType: 'benchmark',
+                  entityId: 'benchmarks',
+                  payload: {
+                    replace: true,
+                    benchmarks: merged.benchmarks,
+                    updatedAt: mergedAt,
+                  },
+                },
+                { dispatch: false },
+              );
+            }
+
+            const finalStateText =
+              merged.addedCount > 0
+                ? `查证完成（补全 ${merged.addedCount} 条实测分数）`
+                : '查证完成（无新增可核验官方分数）';
+
+            await this.kernel.commitEvent(
+              {
+                type: 'session.updated',
+                actor,
+                entityType: 'session',
+                entityId: sid,
+                payload: { status: 'done', state: finalStateText, time: now, unread: true },
+              },
+              { dispatch: false },
+            );
+
+            if (this.activeTurns.get(sid)?.turnId === turnState.turnId) {
+              this.activeTurns.delete(sid);
+              this.emitTurnStatus({
+                sessionId: sid,
+                phase: 'completed',
+                detail: finalStateText,
+                model: targetModel,
+                effort: researchEffort,
+                startedAt,
+              });
+            }
+
+            return { ok: true, addedCount: merged.addedCount };
+          } finally {
+            if (this.activeTurns.get(sid)?.turnId === turnState.turnId) {
+              this.activeTurns.delete(sid);
+            }
+          }
+        };
+
+        if (asBoolean(payload.awaitTurn) === true) {
+          const researchOut = await this.trackInFlight(runResearch());
+          const latestBenches = this.kernel.getSnapshot().benchmarks;
+          const summary = researchOut.ok
+            ? `主 Bot 联网查证完成（补全 ${researchOut.addedCount} 条实测分数）`
+            : `主 Bot 联网查证失败：${researchOut.error ?? '未知错误'}`;
+          return {
+            ok: researchOut.ok || fetched.sourcesSucceeded.length > 0,
+            toast: summary,
+            message: summary,
+            data: {
+              summary,
+              sessionId: sid,
+              startedMainBot: true,
+              addedCount: researchOut.addedCount,
+              benchmarks: latestBenches,
+              sourcesSucceeded: fetched.sourcesSucceeded,
+              errors: fetched.errors,
+            },
+          };
+        }
+
+        void this.trackInFlight(runResearch()).catch(() => {
+          // Errors surfaced via session/turn.status events
+        });
+
+        const startToast = `已启动主 Bot 联网补全会话 ${sid}`;
+        return {
+          ok: true,
+          toast: startToast,
+          message: startToast,
           data: {
-            summary: refreshed.summary,
-            changes: refreshed.changes,
-            changedCount: refreshed.changedCount,
-            updatedAt: refreshed.updatedAt,
+            summary: startToast,
+            sessionId: sid,
+            startedMainBot: true,
+            sourcesSucceeded: fetched.sourcesSucceeded,
+            errors: fetched.errors,
+            updatedAt: fetched.fetchedAt,
           },
         };
       }
@@ -2373,39 +4223,30 @@ export class CommandHandler {
       case 'device.wake': {
         const id = asString(payload.id);
         if (!id) return { ok: false, error: '缺少设备 ID' };
-
-        await this.kernel.commitEvent(
-          {
-            type: 'device.status.updated',
-            actor,
-            entityType: 'device',
-            entityId: id,
-            payload: { status: 'online', latency: '18ms' },
-          },
-          { dispatch: false },
-        );
-        return { ok: true };
+        if (!this.workerHub.isWorkerConnected(id)) {
+          const msg = `设备 ${id} 当前未连接到 Hub，无法远程唤醒（请在该设备上启动 Worker）`;
+          return { ok: false, error: msg, toast: msg };
+        }
+        return { ok: true, toast: `设备 ${id} 已在线连接` };
       }
 
       case 'device.connect': {
         const id = asString(payload.id);
         if (!id) return { ok: false, error: '缺少设备 ID' };
-
-        await this.kernel.commitEvent(
-          {
-            type: 'device.status.updated',
-            actor,
-            entityType: 'device',
-            entityId: id,
-            payload: { status: 'online', latency: '12ms' },
-          },
-          { dispatch: false },
-        );
-        return { ok: true };
+        if (!this.workerHub.isWorkerConnected(id)) {
+          const msg = `设备 ${id} 未在线，请在目标机器运行 Worker 接入 Hub`;
+          return { ok: false, error: msg, toast: msg };
+        }
+        return { ok: true, toast: `设备 ${id} 已在线连接` };
       }
 
       case 'device.rescan': {
-        const id = asString(payload.id);
+        const snapshot = this.kernel.getSnapshot();
+        const requestedId = asString(payload.id);
+        const id =
+          requestedId && requestedId !== 'local'
+            ? requestedId
+            : resolveDefaultDeviceId(snapshot);
         if (!id) return { ok: false, error: '缺少设备 ID' };
 
         const detectedMap = await detectAllClis();
@@ -2418,7 +4259,14 @@ export class CommandHandler {
               .filter((k): k is CliProviderKind => Boolean(k)),
           ),
         );
-        const tools = installedClis.map((c) => c.name);
+        const existingDevice = snapshot.devices.find((d) => d.id === id);
+        const knownCliNames = new Set(detected.map((c) => c.name.toLowerCase()));
+        const preservedTools = (existingDevice?.tools ?? []).filter(
+          (t) => !knownCliNames.has(t.toLowerCase()),
+        );
+        const tools = Array.from(
+          new Set([...preservedTools, ...installedClis.map((c) => c.name)]),
+        );
 
         await this.kernel.commitEvent(
           {
@@ -2434,33 +4282,37 @@ export class CommandHandler {
           { dispatch: false },
         );
 
+        const catalogSummary = this.syncLiveCatalogFn
+          ? await this.syncLiveCatalogFn(true)
+          : undefined;
+
         const summary =
           installedClis.length > 0
-            ? `已重新扫描，检测到 ${installedClis.map((c) => c.name).join('、')}`
+            ? `已重新扫描，检测到 ${installedClis.map((c) => c.name).join('、')}${
+                catalogSummary
+                  ? `（已登录 ${catalogSummary.authenticatedProviders.length} 个 AI CLI，加载 ${catalogSummary.modelsCount} 个模型）`
+                  : ''
+              }`
             : '已重新扫描，当前宿主机未检测到已安装的原生 CLI';
 
         return {
           ok: true,
           toast: summary,
-          data: { detectedClis: detected },
+          data: {
+            detectedClis: detected,
+            ...(catalogSummary ? { catalog: catalogSummary } : {}),
+          },
         };
       }
 
       case 'device.restart': {
         const id = asString(payload.id);
         if (!id) return { ok: false, error: '缺少设备 ID' };
-
-        await this.kernel.commitEvent(
-          {
-            type: 'device.status.updated',
-            actor,
-            entityType: 'device',
-            entityId: id,
-            payload: { status: 'online', uptime: '0m' },
-          },
-          { dispatch: false },
-        );
-        return { ok: true };
+        if (!this.workerHub.isWorkerConnected(id)) {
+          const msg = `设备 ${id} 当前离线，无法执行重启`;
+          return { ok: false, error: msg, toast: msg };
+        }
+        return { ok: true, toast: `设备 ${id} 在线运行正常` };
       }
 
       case 'device.remove': {
@@ -2541,9 +4393,11 @@ export class CommandHandler {
         const name = asString(payload.name)?.trim();
         if (!name) return { ok: false, error: '集成名称不能为空' };
         const id = asString(payload.id) ?? slugId('int');
+        const desc = asString(payload.desc);
         const integration = {
           id,
           name,
+          ...(desc ? { desc } : {}),
           cat: (asString(payload.cat) as 'cli' | 'mcp' | 'hook' | 'ci' | undefined) ?? 'mcp',
           icon: asString(payload.icon) ?? 'plug',
           where: asStringArray(payload.where) ?? [],
@@ -2564,85 +4418,33 @@ export class CommandHandler {
         return { ok: true, data: { id } };
       }
 
-      case 'release.check': {
-        const snapshot = this.kernel.getSnapshot();
-        const check = await this.integrationsGateway.releaseManager.checkForUpdates(
-          snapshot.settings,
+      case 'integration.remove': {
+        const id = asString(payload.id);
+        if (!id) return { ok: false, error: '缺少集成 ID' };
+
+        await this.kernel.commitEvent(
           {
-            repo: asString(payload.repo),
-            token: asString(payload.token),
+            type: 'integration.toggled',
+            actor,
+            entityType: 'integration',
+            entityId: id,
+            payload: { deleted: true },
           },
+          { dispatch: false },
         );
-
-        if (check.updateAvailable && check.availableVersion) {
-          await this.kernel.commitEvent(
-            {
-              type: 'release.updated',
-              actor,
-              entityType: 'release',
-              entityId: 'release',
-              payload: {
-                availableVersion: check.availableVersion,
-                ...(check.latestEntry ? { addRelease: check.latestEntry } : {}),
-              },
-            },
-            { dispatch: false },
-          );
-          return {
-            ok: true,
-            toast: `发现新版本 v${check.availableVersion}`,
-            data: check,
-          };
-        }
-
-        const existingAvail = snapshot.release.availableVersion;
-        return {
-          ok: true,
-          toast: existingAvail
-            ? `发现新版本 v${existingAvail}`
-            : `当前已是最新版本 v${snapshot.release.currentVersion}`,
-          data: check,
-        };
+        return { ok: true };
       }
 
-      case 'release.update': {
+      case 'release.check': {
         const snapshot = this.kernel.getSnapshot();
-        const force = asBoolean(payload.force) === true;
-        const targetVersion =
-          asString(payload.targetVersion) ?? snapshot.release.availableVersion;
-        if (!targetVersion) {
-          return { ok: false, error: '当前没有可更新的新版本', toast: '当前已是最新版本' };
-        }
+        const repo =
+          asString(payload.repo) ??
+          snapshot.release.repo ??
+          process.env.DYNAMIC_RELEASE_REPO ??
+          DEFAULT_RELEASE_REPO;
+        const currentBuildTag =
+          asString(payload.buildTag) ?? process.env.DYNAMIC_BUILD_TAG ?? undefined;
 
-        const runningSessions = snapshot.sessions.filter(
-          (s) => !s.archived && s.status === 'run',
-        ).length;
-        const gate = this.integrationsGateway.releaseManager.canUpdateNow(
-          runningSessions,
-          snapshot.settings,
-          { force },
-        );
-
-        if (!gate.allowed) {
-          await this.kernel.commitEvent(
-            {
-              type: 'release.updated',
-              actor,
-              entityType: 'release',
-              entityId: 'release',
-              payload: { phase: 'waiting_idle' },
-            },
-            { dispatch: false },
-          );
-          return {
-            ok: false,
-            error: gate.reason,
-            toast: gate.reason,
-            data: { waiting: true, runningSessions },
-          };
-        }
-
-        this.integrationsGateway.releaseManager.applyUpdate(targetVersion);
         await this.kernel.commitEvent(
           {
             type: 'release.updated',
@@ -2650,18 +4452,541 @@ export class CommandHandler {
             entityType: 'release',
             entityId: 'release',
             payload: {
-              action: 'update',
-              targetVersion,
+              repo,
+              phase: 'checking',
+              error: null,
             },
           },
           { dispatch: false },
         );
 
+        const check = await this.integrationsGateway.releaseManager.checkForUpdates(
+          snapshot.settings,
+          {
+            repo,
+            token: asString(payload.token),
+            currentBuildTag,
+          },
+        );
+
+        await this.kernel.commitEvent(
+          {
+            type: 'release.updated',
+            actor,
+            entityType: 'release',
+            entityId: 'release',
+            payload: {
+              repo: check.repo,
+              lastCheckedAt: check.lastCheckedAt,
+              availableVersion: check.updateAvailable ? check.availableVersion : null,
+              availableTag: check.updateAvailable ? (check.availableTag ?? null) : null,
+              availableUrl: check.updateAvailable ? (check.availableUrl ?? null) : null,
+              availableAssetName: check.updateAvailable
+                ? (check.availableAssetName ?? null)
+                : null,
+              availableAssetSize: check.updateAvailable
+                ? (check.availableAssetSize ?? null)
+                : null,
+              availableDownloadUrl: check.updateAvailable
+                ? (check.availableDownloadUrl ?? null)
+                : null,
+              availableSha256: check.updateAvailable ? (check.availableSha256 ?? null) : null,
+              availableHotAssetName: check.updateAvailable
+                ? (check.availableHotAssetName ?? null)
+                : null,
+              availableHotAssetSize: check.updateAvailable
+                ? (check.availableHotAssetSize ?? null)
+                : null,
+              availableHotDownloadUrl: check.updateAvailable
+                ? (check.availableHotDownloadUrl ?? null)
+                : null,
+              availableHotSha256: check.updateAvailable
+                ? (check.availableHotSha256 ?? null)
+                : null,
+              ...(check.releases.length > 0 ? { releases: check.releases } : {}),
+              phase: check.online ? null : 'error',
+              error: check.error ?? null,
+            },
+          },
+          { dispatch: false },
+        );
+
+        if (!check.online) {
+          const msg = check.error ?? '检查更新失败，请检查网络连接';
+          return { ok: false, error: msg, toast: msg, data: check };
+        }
+
+        const toast =
+          check.updateAvailable && check.availableVersion
+            ? `发现新版本 ${check.availableTag ?? `v${check.availableVersion}`}`
+            : `当前已是最新版本 v${snapshot.release.currentVersion}`;
         return {
           ok: true,
-          toast: `已更新到 v${targetVersion}`,
-          data: { version: targetVersion },
+          toast,
+          message: toast,
+          data: check,
         };
+      }
+
+      case 'release.update': {
+        let snapshot = this.kernel.getSnapshot();
+        const force = asBoolean(payload.force) === true;
+        const mode: 'auto' | 'hot' | 'full' =
+          asString(payload.mode) === 'full'
+            ? 'full'
+            : asString(payload.mode) === 'hot'
+              ? 'hot'
+              : 'auto';
+
+        const runningSessions = snapshot.sessions.filter(
+          (s) => !s.archived && s.status === 'run',
+        ).length;
+        const gate = this.integrationsGateway.releaseManager.canUpdateNow(
+          runningSessions,
+          {
+            ...snapshot.settings,
+            release: { ...snapshot.settings.release, auto: true },
+          },
+          { force },
+        );
+
+        if (!gate.allowed) {
+          const msg = '当前有会话正在运行，将在空闲后自动更新（或点「强制现在更新」）';
+          return {
+            ok: false,
+            error: msg,
+            toast: msg,
+            data: { waiting: true, runningSessions },
+          };
+        }
+
+        // Ensure we have live download URL & asset metadata; check GitHub Releases if missing
+        if (
+          !snapshot.release.availableDownloadUrl &&
+          !snapshot.release.availableHotDownloadUrl
+        ) {
+          const repo =
+            asString(payload.repo) ??
+            snapshot.release.repo ??
+            this.env.DYNAMIC_RELEASE_REPO ??
+            DEFAULT_RELEASE_REPO;
+          const check = await this.integrationsGateway.releaseManager.checkForUpdates(
+            snapshot.settings,
+            {
+              repo,
+              token: asString(payload.token),
+              currentBuildTag: asString(payload.buildTag) ?? this.env.DYNAMIC_BUILD_TAG,
+            },
+          );
+          await this.kernel.commitEvent(
+            {
+              type: 'release.updated',
+              actor,
+              entityType: 'release',
+              entityId: 'release',
+              payload: {
+                repo: check.repo,
+                lastCheckedAt: check.lastCheckedAt,
+                availableVersion: check.updateAvailable ? check.availableVersion : null,
+                availableTag: check.updateAvailable ? (check.availableTag ?? null) : null,
+                availableUrl: check.updateAvailable ? (check.availableUrl ?? null) : null,
+                availableAssetName: check.updateAvailable
+                  ? (check.availableAssetName ?? null)
+                  : null,
+                availableAssetSize: check.updateAvailable
+                  ? (check.availableAssetSize ?? null)
+                  : null,
+                availableDownloadUrl: check.updateAvailable
+                  ? (check.availableDownloadUrl ?? null)
+                  : null,
+                availableSha256: check.updateAvailable ? (check.availableSha256 ?? null) : null,
+                availableHotAssetName: check.updateAvailable
+                  ? (check.availableHotAssetName ?? null)
+                  : null,
+                availableHotAssetSize: check.updateAvailable
+                  ? (check.availableHotAssetSize ?? null)
+                  : null,
+                availableHotDownloadUrl: check.updateAvailable
+                  ? (check.availableHotDownloadUrl ?? null)
+                  : null,
+                availableHotSha256: check.updateAvailable
+                  ? (check.availableHotSha256 ?? null)
+                  : null,
+                ...(check.releases.length > 0 ? { releases: check.releases } : {}),
+                phase: check.online ? null : 'error',
+                error: check.error ?? null,
+              },
+            },
+            { dispatch: false },
+          );
+          if (!check.online) {
+            const msg = check.error ?? '检查更新失败，无法下载安装包';
+            return { ok: false, error: msg, toast: msg };
+          }
+          snapshot = this.kernel.getSnapshot();
+        }
+
+        const tag =
+          snapshot.release.availableTag ??
+          asString(payload.targetVersion) ??
+          snapshot.release.availableVersion ??
+          undefined;
+        const downloadMirror =
+          asString(payload.downloadMirror) ?? snapshot.settings.release.downloadMirror;
+        const token = asString(payload.token);
+        const updatesDir = path.join(this.kernel.config.homeDir, 'updates');
+        const shellVersion = (
+          this.env.DYNAMIC_SHELL_VERSION ??
+          process.env.DYNAMIC_SHELL_VERSION ??
+          ''
+        ).trim();
+
+        const canApplyHotUpdate =
+          mode !== 'full' &&
+          Boolean(snapshot.release.availableHotDownloadUrl) &&
+          Boolean(shellVersion) &&
+          compareSemverCore(shellVersion, '0.1.9') >= 0;
+
+        const createThrottledProgress = (kind: 'hot' | 'full') => {
+          let lastProgressValue = -1;
+          let lastProgressAt = 0;
+          return (
+            progress: number,
+            receivedBytes: number,
+            totalBytes: number | null,
+            meta?: { speedBytesPerSec: number; sourceLabel: string },
+          ) => {
+            const nowMs = Date.now();
+            if (
+              lastProgressValue < 0 ||
+              progress - lastProgressValue >= 0.08 ||
+              nowMs - lastProgressAt >= 350 ||
+              progress >= 1
+            ) {
+              lastProgressValue = progress;
+              lastProgressAt = nowMs;
+              void this.kernel
+                .commitEvent(
+                  {
+                    type: 'release.updated',
+                    actor: SYSTEM_ACTOR,
+                    entityType: 'release',
+                    entityId: 'release',
+                    payload: {
+                      phase: 'downloading',
+                      updateKind: kind,
+                      downloadProgress: Math.max(0, Math.min(1, progress)),
+                      downloadSpeedBps: meta?.speedBytesPerSec ?? null,
+                      downloadedBytes: Math.max(0, Math.floor(receivedBytes)),
+                      downloadTotalBytes:
+                        totalBytes !== null && Number.isFinite(totalBytes)
+                          ? Math.max(0, Math.floor(totalBytes))
+                          : null,
+                      activeDownloadSource: meta?.sourceLabel ?? null,
+                    },
+                  },
+                  { dispatch: false },
+                )
+                .catch(() => {
+                  // Ignore transient progress commit errors during shutdown
+                });
+            }
+          };
+        };
+
+        // ---- 1. Incremental Hot-Update Path (~0.4-1.5 MB .tar.gz) ----
+        if (canApplyHotUpdate && snapshot.release.availableHotDownloadUrl) {
+          const hotUrl = snapshot.release.availableHotDownloadUrl;
+          const hotAssetName =
+            snapshot.release.availableHotAssetName ??
+            `dynamicode-${tag ?? 'latest'}-hot.tar.gz`;
+          const sanitizedTag = (tag ?? 'latest').replace(/[^a-zA-Z0-9._-]/g, '_');
+          const hotRoot = path.join(this.kernel.config.homeDir, 'hot-updates');
+          const tmpExtractDir = path.join(hotRoot, `${sanitizedTag}.tmp-${Date.now()}`);
+
+          await this.kernel.commitEvent(
+            {
+              type: 'release.updated',
+              actor,
+              entityType: 'release',
+              entityId: 'release',
+              payload: {
+                phase: 'downloading',
+                updateKind: 'hot',
+                downloadProgress: 0,
+                downloadedPath: null,
+                downloadSpeedBps: null,
+                downloadedBytes: 0,
+                downloadTotalBytes: snapshot.release.availableHotAssetSize ?? null,
+                activeDownloadSource: null,
+                error: null,
+              },
+            },
+            { dispatch: false },
+          );
+
+          let shouldFallbackToFull = false;
+          try {
+            const dl = await this.integrationsGateway.releaseManager.downloadUpdate({
+              downloadUrl: hotUrl,
+              assetName: hotAssetName,
+              tag,
+              updatesDir,
+              expectedSha256: snapshot.release.availableHotSha256,
+              expectedSize: snapshot.release.availableHotAssetSize,
+              token,
+              downloadMirror,
+              onProgress: createThrottledProgress('hot'),
+            });
+
+            await fs.promises.mkdir(tmpExtractDir, { recursive: true });
+            await extractTarGz(dl.downloadedPath, tmpExtractDir);
+
+            const manifestPath = path.join(tmpExtractDir, 'manifest.json');
+            const manifestRaw = await fs.promises.readFile(manifestPath, 'utf8');
+            const manifest = JSON.parse(manifestRaw) as {
+              version?: string;
+              minShellVersion?: string;
+              runtimeEntry?: string;
+              webDir?: string;
+            };
+            const manifestVersion =
+              typeof manifest.version === 'string' && manifest.version.trim()
+                ? manifest.version.trim()
+                : '';
+            const minShellVersion =
+              typeof manifest.minShellVersion === 'string' && manifest.minShellVersion.trim()
+                ? manifest.minShellVersion.trim()
+                : '0.1.9';
+            const runtimeEntry =
+              typeof manifest.runtimeEntry === 'string' && manifest.runtimeEntry.trim()
+                ? manifest.runtimeEntry.trim()
+                : 'hot-runtime.mjs';
+            const webDir =
+              typeof manifest.webDir === 'string' && manifest.webDir.trim()
+                ? manifest.webDir.trim()
+                : 'web-dist';
+
+            if (!manifestVersion) {
+              throw new Error('热更新包缺少有效的 manifest.version');
+            }
+
+            const resolvedTmpRoot = path.resolve(tmpExtractDir);
+            const runtimeFile = path.resolve(resolvedTmpRoot, runtimeEntry);
+            const webIndexFile = path.resolve(resolvedTmpRoot, webDir, 'index.html');
+            if (
+              !runtimeFile.startsWith(resolvedTmpRoot + path.sep) ||
+              !webIndexFile.startsWith(resolvedTmpRoot + path.sep) ||
+              !fs.existsSync(runtimeFile) ||
+              !fs.existsSync(webIndexFile)
+            ) {
+              throw new Error('热更新包缺少必要文件（hot-runtime.mjs 或 web-dist/index.html）');
+            }
+
+            // If this hot bundle requires a newer native Tauri shell, fall back cleanly to full installer!
+            if (compareSemverCore(shellVersion, minShellVersion) < 0) {
+              await fs.promises.rm(tmpExtractDir, { recursive: true, force: true }).catch(() => {});
+              shouldFallbackToFull = true;
+            } else {
+              const targetDir = path.join(hotRoot, sanitizedTag);
+              const backupDir = `${targetDir}.old-${Date.now()}`;
+              let swappedOld = false;
+              if (fs.existsSync(targetDir)) {
+                await fs.promises.rename(targetDir, backupDir);
+                swappedOld = true;
+              }
+              try {
+                await fs.promises.rename(tmpExtractDir, targetDir);
+              } catch (swapErr) {
+                if (swappedOld && fs.existsSync(backupDir) && !fs.existsSync(targetDir)) {
+                  await fs.promises.rename(backupDir, targetDir).catch(() => {});
+                }
+                throw swapErr;
+              }
+              if (swappedOld) {
+                await fs.promises.rm(backupDir, { recursive: true, force: true }).catch(() => {});
+              }
+
+              const activePayload = {
+                version: manifestVersion,
+                dir: targetDir,
+                minShellVersion,
+                runtimeEntry,
+                webDir,
+                activatedAt: new Date().toISOString(),
+              };
+              const activePath = path.join(hotRoot, 'active.json');
+              const activeTmp = `${activePath}.tmp-${process.pid}-${Date.now()}`;
+              await fs.promises.writeFile(
+                activeTmp,
+                JSON.stringify(activePayload, null, 2),
+                'utf8',
+              );
+              await fs.promises.rename(activeTmp, activePath);
+
+              await this.kernel.commitEvent(
+                {
+                  type: 'release.updated',
+                  actor,
+                  entityType: 'release',
+                  entityId: 'release',
+                  payload: {
+                    phase: 'ready',
+                    updateKind: 'hot',
+                    downloadProgress: 1,
+                    downloadedPath: targetDir,
+                    downloadSpeedBps: null,
+                    downloadedBytes: dl.bytes,
+                    downloadTotalBytes: dl.bytes,
+                    activeDownloadSource: null,
+                    error: null,
+                  },
+                },
+                { dispatch: false },
+              );
+
+              const toast = '增量热更新已就绪，正在重启生效';
+              return {
+                ok: true,
+                toast,
+                message: toast,
+                data: {
+                  ...dl,
+                  updateKind: 'hot' as const,
+                  version: manifestVersion,
+                  hotDir: targetDir,
+                },
+              };
+            }
+          } catch (err) {
+            await fs.promises.rm(tmpExtractDir, { recursive: true, force: true }).catch(() => {});
+            if (mode === 'hot' || !snapshot.release.availableDownloadUrl) {
+              const msg = err instanceof Error ? err.message : String(err);
+              await this.kernel.commitEvent(
+                {
+                  type: 'release.updated',
+                  actor,
+                  entityType: 'release',
+                  entityId: 'release',
+                  payload: {
+                    phase: 'error',
+                    updateKind: null,
+                    downloadProgress: 0,
+                    downloadedPath: null,
+                    downloadSpeedBps: null,
+                    activeDownloadSource: null,
+                    error: msg,
+                  },
+                },
+                { dispatch: false },
+              );
+              return { ok: false, error: msg, toast: msg };
+            }
+            shouldFallbackToFull = true;
+          }
+
+          if (!shouldFallbackToFull) {
+            // Unreachable safeguard; handled above
+            return { ok: false, error: '热更新未完成' };
+          }
+        }
+
+        // ---- 2. Full Installer Path (6-way parallel HTTP Range + multi-mirror racing) ----
+        const downloadUrl = snapshot.release.availableDownloadUrl;
+        const assetName = snapshot.release.availableAssetName;
+
+        if (!downloadUrl || !assetName) {
+          const msg = '当前平台暂无可下载的安装包资源，请前往 GitHub Releases 查看';
+          return { ok: false, error: msg, toast: msg };
+        }
+
+        await this.kernel.commitEvent(
+          {
+            type: 'release.updated',
+            actor,
+            entityType: 'release',
+            entityId: 'release',
+            payload: {
+              phase: 'downloading',
+              updateKind: 'full',
+              downloadProgress: 0,
+              downloadedPath: null,
+              downloadSpeedBps: null,
+              downloadedBytes: 0,
+              downloadTotalBytes: snapshot.release.availableAssetSize ?? null,
+              activeDownloadSource: null,
+              error: null,
+            },
+          },
+          { dispatch: false },
+        );
+
+        try {
+          const dl = await this.integrationsGateway.releaseManager.downloadUpdate({
+            downloadUrl,
+            assetName,
+            tag,
+            updatesDir,
+            expectedSha256: snapshot.release.availableSha256,
+            expectedSize: snapshot.release.availableAssetSize,
+            token,
+            downloadMirror,
+            onProgress: createThrottledProgress('full'),
+          });
+
+          await this.kernel.commitEvent(
+            {
+              type: 'release.updated',
+              actor,
+              entityType: 'release',
+              entityId: 'release',
+              payload: {
+                phase: 'ready',
+                updateKind: 'full',
+                downloadProgress: 1,
+                downloadedPath: dl.downloadedPath,
+                downloadSpeedBps: null,
+                downloadedBytes: dl.bytes,
+                downloadTotalBytes: dl.bytes,
+                activeDownloadSource: null,
+                error: null,
+              },
+            },
+            { dispatch: false },
+          );
+
+          const toast = '安装包下载并校验完成，正在准备更新';
+          return {
+            ok: true,
+            toast,
+            message: toast,
+            data: {
+              ...dl,
+              updateKind: 'full' as const,
+            },
+          };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          await this.kernel.commitEvent(
+            {
+              type: 'release.updated',
+              actor,
+              entityType: 'release',
+              entityId: 'release',
+              payload: {
+                phase: 'error',
+                updateKind: null,
+                downloadProgress: 0,
+                downloadedPath: null,
+                downloadSpeedBps: null,
+                activeDownloadSource: null,
+                error: msg,
+              },
+            },
+            { dispatch: false },
+          );
+          return { ok: false, error: msg, toast: msg };
+        }
       }
 
       case 'release.rollback': {
@@ -2677,9 +5002,12 @@ export class CommandHandler {
           snapshot.settings,
           { automatic: false },
         );
-        if (rb.ok) {
-          this.integrationsGateway.updateSettings(rb.settings);
+        if (!rb.ok) {
+          const msg = rb.error ?? `无法回滚到 v${targetVersion}`;
+          return { ok: false, error: msg, toast: msg };
         }
+
+        this.integrationsGateway.updateSettings(rb.settings);
 
         await this.kernel.commitEvent(
           {
@@ -2717,7 +5045,44 @@ export class CommandHandler {
     prompt: string,
     actor: EventActor,
     projectOverride?: string,
-  ): Promise<{ ok: boolean; text?: string; error?: string }> {
+    includeChatSummary = false,
+    effortOverride?: ReasoningEffort,
+    turnContext?: {
+      channelId?: string;
+      startedAt?: string;
+      systemPromptOverride?: string;
+      sandboxOverride?: SandboxMode;
+      attachments?: MessageAttachment[];
+    },
+  ): Promise<{ ok: boolean; text?: string; error?: string; aborted?: boolean }> {
+    return this.trackInFlight(
+      this.executeSessionTurn(
+        sessionId,
+        prompt,
+        actor,
+        projectOverride,
+        includeChatSummary,
+        effortOverride,
+        turnContext,
+      ),
+    );
+  }
+
+  private async executeSessionTurn(
+    sessionId: string,
+    prompt: string,
+    actor: EventActor,
+    projectOverride?: string,
+    includeChatSummary = false,
+    effortOverride?: ReasoningEffort,
+    turnContext?: {
+      channelId?: string;
+      startedAt?: string;
+      systemPromptOverride?: string;
+      sandboxOverride?: SandboxMode;
+      attachments?: MessageAttachment[];
+    },
+  ): Promise<{ ok: boolean; text?: string; error?: string; aborted?: boolean }> {
     const snapshot = this.kernel.getSnapshot();
     const session = snapshot.sessions.find((s) => s.id === sessionId);
     if (!session) {
@@ -2727,36 +5092,151 @@ export class CommandHandler {
     const thread = session.thread
       ? snapshot.threads.find((t) => t.id === session.thread)
       : undefined;
+    const channelId = turnContext?.channelId ?? thread?.channel;
+    const startedAt = turnContext?.startedAt ?? new Date().toISOString();
+
     const channelContext = resolveChannelContext({
       snapshot,
-      channelId: thread?.channel ?? 'main',
+      channelId: channelId ?? 'main',
       overrideProjectId: projectOverride ?? thread?.project,
       activeThreadId: thread?.id,
     });
+
+    const modelDef = snapshot.models.find((m) => m.id === session.model);
+    const desiredEffort = effortOverride ?? session.effort ?? snapshot.settings.mainEffort;
+    const resolvedEffort = desiredEffort
+      ? resolveModelEffort(desiredEffort, modelDef?.supportedEfforts)
+      : undefined;
+    const cliProvider = session.cliProvider ?? resolveProviderForModel(session.model, snapshot.models);
+    const providerLabel = PROVIDER_DISPLAY_LABEL[cliProvider] ?? cliProvider;
+
+    const turnState = this.registerActiveTurn({
+      sessionId,
+      channelId,
+      model: session.model,
+      effort: resolvedEffort,
+      startedAt,
+      initialPhase: 'connecting',
+      initialDetail: `正在启动 ${providerLabel} 进程…`,
+    });
+
+    this.emitTurnStatus(
+      {
+        sessionId,
+        channelId,
+        phase: 'connecting',
+        detail: `正在启动 ${providerLabel} 进程…`,
+        model: session.model,
+        effort: resolvedEffort,
+        startedAt,
+      },
+      turnState,
+    );
+
+    // ALWAYS pass effective systemPrompt so resumed or fallback `session/new` turns never lose identity/context!
+    const isMainBotSession = sessionId === 'main' || sessionId.startsWith('main-');
+    const providerMatches = !session.cliProvider || session.cliProvider === cliProvider;
+    const canResumeProviderSession =
+      Boolean(session.providerSessionId?.trim()) &&
+      providerMatches &&
+      (!isMainBotSession || this.mainBotPromptAppliedSessions.has(sessionId));
+    const resumeSessionId = canResumeProviderSession ? session.providerSessionId : undefined;
+    const effectiveSystemPrompt = turnContext?.systemPromptOverride ?? channelContext.systemPrompt;
+    // CRITICAL: NEVER pass a GitHub `owner/repo` slug as a local filesystem `repoPath`!
+    const resolvedLocalDir = session.cwd || channelContext.localPath || undefined;
+
+    if (isMainBotSession) {
+      this.mainBotPromptAppliedSessions.add(sessionId);
+    }
 
     const job: WorkerJob = {
       id: slugId(`job-${sessionId}`),
       kind: 'cli.turn',
       sessionId,
       ...(thread ? { threadId: thread.id } : {}),
-      ...(channelContext.repo ? { repoPath: channelContext.repo } : {}),
-      sandbox: session.sandbox ?? 'workspace-write',
+      ...(resolvedLocalDir ? { repoPath: resolvedLocalDir } : {}),
+      sandbox: turnContext?.sandboxOverride ?? session.sandbox ?? 'workspace-write',
       payload: {
         model: session.model,
-        provider: session.cliProvider ?? resolveProviderForModel(session.model, snapshot.models),
+        provider: cliProvider,
+        ...(resolvedEffort ? { effort: resolvedEffort } : {}),
         prompt,
-        systemPrompt: channelContext.systemPrompt,
-        ...(isSandboxEnabled(snapshot.settings) ? { sandboxMode: true } : {}),
+        ...(turnContext?.attachments && turnContext.attachments.length > 0
+          ? { attachments: turnContext.attachments }
+          : {}),
+        ...(effectiveSystemPrompt ? { systemPrompt: effectiveSystemPrompt } : {}),
+        ...(resumeSessionId ? { resumeSessionId } : {}),
       },
     };
 
-    const result = await this.workerHub.dispatchJob(session.device || 'auto', job);
-    const chunks = extractChunksFromWorkerData(result.data);
-    if (!result.ok && result.error && chunks.length === 0) {
+    this.emitTurnStatus(
+      {
+        sessionId,
+        channelId,
+        phase: 'waiting_model',
+        detail: '已送达模型，等待首字响应…',
+        model: session.model,
+        effort: resolvedEffort,
+        startedAt,
+      },
+      turnState,
+    );
+
+    let result;
+    try {
+      result = await this.workerHub.dispatchJob(session.device || 'auto', job, {
+        signal: turnState.controller.signal,
+        onChunk: (chunk) => {
+          this.mapChunkToTurnStatus(chunk, turnState);
+        },
+      });
+    } catch (err) {
+      if (this.activeTurns.get(sessionId)?.turnId === turnState.turnId) {
+        this.activeTurns.delete(sessionId);
+      }
+      throw err;
+    }
+
+    const abortReason = turnState.abortReason;
+    const wasAborted = turnState.controller.signal.aborted;
+
+    // Deleted or superseded turns MUST NOT resurrect transcripts or overwrite newer turn state!
+    if (abortReason === 'delete' || abortReason === 'superseded') {
+      if (this.activeTurns.get(sessionId)?.turnId === turnState.turnId) {
+        this.activeTurns.delete(sessionId);
+      }
+      return { ok: false, aborted: true, error: result.error };
+    }
+
+    // Also guard if the session was removed concurrently while the turn was running
+    if (!this.kernel.getSnapshot().sessions.some((s) => s.id === sessionId)) {
+      if (this.activeTurns.get(sessionId)?.turnId === turnState.turnId) {
+        this.activeTurns.delete(sessionId);
+      }
+      return { ok: false, aborted: true, error: result.error };
+    }
+
+    const dataRec = asRecord(result.data);
+    const returnedProviderSid = asString(dataRec.providerSessionId);
+    const rawChunks = extractChunksFromWorkerData(result.data);
+    // Suppress empty/whitespace-only thinking chunks unless explicitly marked `redacted: true`
+    const chunks = rawChunks.filter((ch) => {
+      if (ch.kind === 'status') return false;
+      if (ch.kind !== 'thinking') return true;
+      return ch.text.trim().length > 0 || (ch as { redacted?: boolean }).redacted === true;
+    });
+    if (!result.ok && !wasAborted && result.error && chunks.length === 0) {
       chunks.push({ kind: 'error', message: result.error });
     }
 
     const now = shortNow();
+    let loggedUsage = false;
+    let totalTokens = 0;
+    let totalCache = 0;
+    let totalInput = 0;
+    // Outcomes the main Bot tells the user in a channel already count as unread there
+    let reportedInChat = sessionId === 'main' || sessionId === `main-${channelId}`;
+
     if (chunks.length > 0) {
       const projected = projectWorkerStream(chunks, {
         threadId: thread?.id ?? sessionId,
@@ -2765,6 +5245,9 @@ export class CommandHandler {
       });
 
       for (const item of projected.transcriptItems) {
+        if (item.k === 'think' && item.text.trim().length === 0 && item.redacted !== true) {
+          continue;
+        }
         await this.kernel.commitEvent(
           {
             type: 'transcript.entry.appended',
@@ -2790,11 +5273,31 @@ export class CommandHandler {
             { dispatch: false },
           );
         }
+
+        if (includeChatSummary && !wasAborted) {
+          for (const msg of projected.chatMessages) {
+            reportedInChat = true;
+            await this.kernel.commitEvent(
+              {
+                type: 'chat.message.created',
+                actor: { kind: 'bot', id: 'router-bot-v1', name: '主 Bot' },
+                entityType: 'chat',
+                entityId: thread.channel,
+                payload: { channelId: thread.channel, message: msg },
+              },
+              { dispatch: false },
+            );
+          }
+        }
       }
 
       // Log token usage telemetry if a usage chunk was emitted
       for (const ch of chunks) {
         if (ch.kind === 'usage') {
+          loggedUsage = true;
+          totalInput += ch.input;
+          totalCache += ch.cache;
+          totalTokens += ch.input + ch.output;
           await this.kernel.commitEvent(
             {
               type: 'usage.logged',
@@ -2820,26 +5323,196 @@ export class CommandHandler {
       }
     }
 
-    await this.kernel.commitEvent(
-      {
-        type: 'session.updated',
-        actor,
-        entityType: 'session',
-        entityId: sessionId,
-        payload: {
-          status: result.ok ? 'done' : 'fail',
-          state: result.ok ? '已完成' : (result.error ?? '执行失败'),
-          time: now,
-        },
-      },
-      { dispatch: false },
-    );
+    // Also log structured `result.data.usage` if worker bundled usage without emitting a usage chunk
+    if (!loggedUsage && dataRec.usage && typeof dataRec.usage === 'object') {
+      const u = asRecord(dataRec.usage);
+      const input = asNumber(u.input) ?? 0;
+      const cache = asNumber(u.cache) ?? 0;
+      const output = asNumber(u.output) ?? 0;
+      if (input > 0 || output > 0 || cache > 0) {
+        totalInput += input;
+        totalCache += cache;
+        totalTokens += input + output;
+        await this.kernel.commitEvent(
+          {
+            type: 'usage.logged',
+            actor: SYSTEM_ACTOR,
+            entityType: 'usage',
+            entityId: slugId('req'),
+            payload: {
+              session: sessionId,
+              model: session.model,
+              input,
+              cache,
+              output,
+              ok: result.ok,
+              ttft: asNumber(u.ttft) ?? 0,
+              tps: asNumber(u.tps) ?? 0,
+              dur:
+                asNumber(u.dur) ??
+                (result.durationMs ? Math.round((result.durationMs / 1000) * 10) / 10 : 0),
+              ...(asNumber(u.cost) !== undefined ? { cost: asNumber(u.cost) } : {}),
+            },
+          },
+          { dispatch: false },
+        );
+      }
+    }
 
-    const dataRec = asRecord(result.data);
+    // Respect abortReason so `session.pause` NEVER gets overwritten to `'done'` and
+    // `session.stop` doesn't clobber its own `session.stopped` state!
+    if (abortReason === 'pause') {
+      if (returnedProviderSid) {
+        await this.kernel.commitEvent(
+          {
+            type: 'session.updated',
+            actor,
+            entityType: 'session',
+            entityId: sessionId,
+            payload: { providerSessionId: returnedProviderSid, time: now },
+          },
+          { dispatch: false },
+        );
+      }
+    } else if (abortReason === 'stop') {
+      if (returnedProviderSid) {
+        await this.kernel.commitEvent(
+          {
+            type: 'session.updated',
+            actor,
+            entityType: 'session',
+            entityId: sessionId,
+            payload: { providerSessionId: returnedProviderSid, time: now },
+          },
+          { dispatch: false },
+        );
+      }
+    } else if (abortReason === 'shutdown') {
+      await this.kernel.commitEvent(
+        {
+          type: 'session.updated',
+          actor: SYSTEM_ACTOR,
+          entityType: 'session',
+          entityId: sessionId,
+          payload: {
+            status: 'fail',
+            state: '服务重启中断',
+            time: now,
+            ...(returnedProviderSid ? { providerSessionId: returnedProviderSid } : {}),
+          },
+        },
+        { dispatch: false },
+      );
+    } else {
+      await this.kernel.commitEvent(
+        {
+          type: 'session.updated',
+          actor,
+          entityType: 'session',
+          entityId: sessionId,
+          payload: {
+            status: wasAborted ? 'done' : result.ok ? 'done' : 'fail',
+            state: wasAborted ? '已停止' : result.ok ? '已完成' : (result.error ?? '执行失败'),
+            time: now,
+            ...(wasAborted || reportedInChat ? {} : { unread: true }),
+            ...(returnedProviderSid ? { providerSessionId: returnedProviderSid } : {}),
+          },
+        },
+        { dispatch: false },
+      );
+    }
+
+    if (thread && abortReason !== 'pause' && abortReason !== 'stop') {
+      const latestThread = this.kernel
+        .getSnapshot()
+        .threads.find((t) => t.id === thread.id);
+      if (latestThread && latestThread.status !== 'wait') {
+        const tokensLabel =
+          totalTokens >= 1000
+            ? `${(totalTokens / 1000).toFixed(1)}K`
+            : totalTokens > 0
+              ? String(totalTokens)
+              : undefined;
+        const cacheLabel =
+          totalInput + totalCache > 0
+            ? `${Math.round((totalCache / (totalInput + totalCache)) * 100)}%`
+            : undefined;
+
+        await this.kernel.commitEvent(
+          {
+            type: 'thread.updated',
+            actor,
+            entityType: 'thread',
+            entityId: thread.id,
+            payload: {
+              status:
+                abortReason === 'shutdown'
+                  ? 'fail'
+                  : wasAborted
+                    ? 'done'
+                    : result.ok
+                      ? 'done'
+                      : 'fail',
+              progress: result.ok && !wasAborted ? 1 : latestThread.progress,
+              ...(tokensLabel ? { tokens: tokensLabel } : {}),
+              ...(cacheLabel ? { cache: cacheLabel } : {}),
+            },
+          },
+          { dispatch: false },
+        );
+      }
+    }
+
+    const stillTracked = this.activeTurns.get(sessionId)?.turnId === turnState.turnId;
+    if (stillTracked) {
+      this.activeTurns.delete(sessionId);
+      if (wasAborted) {
+        this.emitTurnStatus({
+          sessionId,
+          channelId,
+          phase: 'aborted',
+          detail: '已停止执行',
+          model: session.model,
+          effort: resolvedEffort,
+          startedAt,
+        });
+      } else if (result.ok) {
+        this.emitTurnStatus({
+          sessionId,
+          channelId,
+          phase: 'completed',
+          detail: '回复完成',
+          model: session.model,
+          effort: resolvedEffort,
+          startedAt,
+        });
+      } else {
+        const errMsg = result.error ?? '执行失败';
+        this.emitTurnStatus({
+          sessionId,
+          channelId,
+          phase: 'failed',
+          detail: errMsg,
+          error: errMsg,
+          model: session.model,
+          effort: resolvedEffort,
+          startedAt,
+        });
+      }
+    }
+
+    const textFromChunks = chunks
+      .filter((c): c is Extract<CliStreamChunk, { kind: 'text' }> => c.kind === 'text')
+      .map((c) => c.text)
+      .join('');
     return {
       ok: result.ok,
-      text: typeof dataRec.text === 'string' ? dataRec.text : undefined,
+      text:
+        typeof dataRec.text === 'string' && dataRec.text.trim()
+          ? dataRec.text
+          : textFromChunks || undefined,
       error: result.error,
+      aborted: wasAborted,
     };
   }
 }

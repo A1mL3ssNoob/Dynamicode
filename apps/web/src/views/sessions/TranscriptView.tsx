@@ -7,11 +7,17 @@ import type {
   WorkspaceSnapshot,
 } from '@dynamic/protocol';
 import { Icon } from '../../components/Icons';
+import { MarkdownText } from '../../components/MarkdownText';
+import { isTurnActive, TurnStatusPill, WaitingDots } from '../../components/TurnStatusPill';
 import { useApp } from '../../store/AppContext';
+import type { ClientTurnState } from '../../types/view-context';
 import { AskCardView } from '../chat/AskCardView';
 import { getAskById, useChatUiState } from '../chat/chatHelpers';
+import { LiveThinkingBlock, LiveToolsList } from '../chat/LiveStreamBlocks';
+import { MessageAttachments } from '../chat/MessageAttachments';
+import { formatToolDisplay } from '../../utils/toolFormat';
 import {
-  groupTranscriptIntoRounds,
+  groupTranscriptIntoBlocks,
   summarizeWorkSteps,
   useSessionUiState,
 } from './sessionHelpers';
@@ -24,21 +30,25 @@ const DiffBlock: React.FC<{
   <div className="diff">
     <div className="diff-head">
       <Icon name="fileCode" size="xs" />
-      <span className="grow ellipsis">{title}</span>
+      <span className="grow ellipsis" title={title}>
+        {title}
+      </span>
       {meta && <span className="muted">{meta}</span>}
     </div>
-    {lines.map((line, i) => (
-      <div
-        key={i}
-        className={`diff-line ${line.kind === 'add' ? 'add' : line.kind === 'del' ? 'del' : ''}`}
-      >
-        <span className="ln">{line.line}</span>
-        <span className="sg">
-          {line.kind === 'add' ? '+' : line.kind === 'del' ? '−' : ' '}
-        </span>
-        <span>{line.code}</span>
-      </div>
-    ))}
+    <div className="diff-body">
+      {lines.map((line, i) => (
+        <div
+          key={i}
+          className={`diff-line ${line.kind === 'add' ? 'add' : line.kind === 'del' ? 'del' : ''}`}
+        >
+          <span className="ln">{line.line}</span>
+          <span className="sg">
+            {line.kind === 'add' ? '+' : line.kind === 'del' ? '−' : ' '}
+          </span>
+          <span>{line.code}</span>
+        </div>
+      ))}
+    </div>
   </div>
 );
 
@@ -66,7 +76,11 @@ const TranscriptItemNode: React.FC<TranscriptItemNodeProps> = ({
 
   switch (item.k) {
     case 'assistant':
-      return <div className="tr-text">{item.text}</div>;
+      return (
+        <div className="tr-text">
+          <MarkdownText text={item.text} />
+        </div>
+      );
 
     case 'ask': {
       const ask = getAskById(item.askId, snapshot);
@@ -99,8 +113,22 @@ const TranscriptItemNode: React.FC<TranscriptItemNodeProps> = ({
       );
 
     case 'think': {
-      const defaultOpen = mode === 'full';
+      const trimmed = item.text?.trim() ?? '';
+      if (!trimmed && !item.redacted) {
+        return null;
+      }
+      if (item.redacted && !trimmed) {
+        const secs = Math.max(1, Math.round(item.secs || 1));
+        return (
+          <div className="tr-think-redacted">
+            <Icon name="sparkles" size="xs" />
+            <span>已思考 {secs}s（该模型未开放思考原文）</span>
+          </div>
+        );
+      }
+      const defaultOpen = false;
       const isOpen = openKeys[key] ?? defaultOpen;
+      const secs = Math.max(1, Math.round(item.secs || 1));
       return (
         <div className={`tr-think ${isOpen ? 'open' : ''}`}>
           <button
@@ -109,10 +137,10 @@ const TranscriptItemNode: React.FC<TranscriptItemNodeProps> = ({
             onClick={() => toggleOpenKey(key, defaultOpen)}
           >
             <Icon name="sparkles" size="xs" />
-            <span>思考了 {item.secs} 秒</span>
+            <span>思考了 {secs} 秒</span>
             <Icon name={isOpen ? 'up' : 'down'} size="xs" />
           </button>
-          <div className="tr-think-body">{item.text}</div>
+          {isOpen && <div className="tr-think-body">{trimmed}</div>}
         </div>
       );
     }
@@ -142,49 +170,79 @@ const TranscriptItemNode: React.FC<TranscriptItemNodeProps> = ({
       );
 
     case 'tool': {
+      const formatted = formatToolDisplay(item.verb, item.arg);
       const hasBody = Boolean(item.out || (item.diff && item.diff.length > 0));
+      const hasLongArg =
+        formatted.fullArg.includes('\n') || formatted.fullArg.length > 120;
+      const canExpand = hasBody || hasLongArg;
       const defaultOpen =
         mode === 'full' ? hasBody : Boolean(item.diff && item.diff.length > 0);
-      const isOpen = openKeys[key] ?? defaultOpen;
+      const isOpen = canExpand && (openKeys[key] ?? defaultOpen);
       const isRunning = Boolean(item.running && !paused);
+      const isFailed = !item.running && item.ok === false;
 
-      return (
-        <div className="tr-tool">
-          <button
-            type="button"
-            className="tr-tool-head"
-            onClick={() => {
-              if (hasBody) toggleOpenKey(key, defaultOpen);
-            }}
-          >
-            <span
-              className={`bullet ${isRunning ? 'run' : ''}`}
-              style={
-                item.running && paused ? { background: 'var(--text-400)' } : undefined
-              }
-            />
-            <span className="verb">{item.verb}</span>
-            <span className="grow ellipsis">{item.arg}</span>
+      const headInner = (
+        <>
+          <span
+            className={`bullet ${isRunning ? 'run' : ''}`}
+            style={
+              isFailed
+                ? { background: 'var(--danger)' }
+                : item.running && paused
+                  ? { background: 'var(--text-400)' }
+                  : undefined
+            }
+          />
+          <span className="verb">{formatted.verb}</span>
+          <span className="grow ellipsis" title={formatted.fullArg || formatted.arg}>
+            {formatted.arg}
+          </span>
+          <span className="tr-tool-status">
             {isRunning ? (
               <>
                 <span className="spinner" />
                 <span className="muted">运行中</span>
               </>
+            ) : isFailed ? (
+              <>
+                <span style={{ color: 'var(--danger)' }}>失败</span>
+                {item.meta ? <span className="muted">{item.meta}</span> : null}
+              </>
             ) : item.meta ? (
               <span className="muted">{item.meta}</span>
             ) : null}
-            {hasBody && <Icon name={isOpen ? 'up' : 'down'} size="xs" />}
-          </button>
+            {canExpand && <Icon name={isOpen ? 'up' : 'down'} size="xs" />}
+          </span>
+        </>
+      );
+
+      return (
+        <div className="tr-tool">
+          {canExpand ? (
+            <button
+              type="button"
+              className="tr-tool-head"
+              onClick={() => toggleOpenKey(key, defaultOpen)}
+            >
+              {headInner}
+            </button>
+          ) : (
+            <div className="tr-tool-head static">{headInner}</div>
+          )}
 
           {isOpen && item.diff && item.diff.length > 0 && (
             <div className="tr-tool-out">
-              <DiffBlock title={item.arg} meta={item.meta} lines={item.diff} />
+              <DiffBlock title={formatted.arg || item.arg} meta={item.meta} lines={item.diff} />
             </div>
           )}
 
-          {isOpen && (!item.diff || item.diff.length === 0) && item.out && (
+          {isOpen && (!item.diff || item.diff.length === 0) && (
             <div className="tr-tool-out">
-              <div className="code">{item.out}</div>
+              {item.out ? (
+                <div className="code">{item.out}</div>
+              ) : hasLongArg ? (
+                <div className="code">{formatted.fullArg}</div>
+              ) : null}
             </div>
           )}
         </div>
@@ -195,10 +253,15 @@ const TranscriptItemNode: React.FC<TranscriptItemNodeProps> = ({
       return <DiffBlock title={item.file} meta={item.meta} lines={item.lines} />;
 
     case 'cmd': {
+      const formatted = formatToolDisplay('Run', item.command);
       const hasOut = Boolean(item.out);
+      const hasLongCmd =
+        formatted.fullArg.includes('\n') || formatted.fullArg.length > 120;
+      const canExpand = hasOut || hasLongCmd;
       const defaultOpen = mode === 'full' && hasOut;
-      const isOpen = openKeys[key] ?? defaultOpen;
+      const isOpen = canExpand && (openKeys[key] ?? defaultOpen);
       const isRunning = Boolean(item.running && !paused);
+      const isFailed = typeof item.exitCode === 'number' && item.exitCode !== 0;
       const exitMeta =
         typeof item.exitCode === 'number'
           ? item.exitCode === 0
@@ -206,40 +269,61 @@ const TranscriptItemNode: React.FC<TranscriptItemNodeProps> = ({
             : `exit ${item.exitCode}`
           : undefined;
 
-      return (
-        <div className="tr-tool">
-          <button
-            type="button"
-            className="tr-tool-head"
-            onClick={() => {
-              if (hasOut) toggleOpenKey(key, defaultOpen);
-            }}
-          >
-            <span
-              className={`bullet ${isRunning ? 'run' : ''}`}
-              style={
-                typeof item.exitCode === 'number' && item.exitCode !== 0
-                  ? { background: 'var(--danger)' }
-                  : item.running && paused
-                    ? { background: 'var(--text-400)' }
-                    : undefined
-              }
-            />
-            <span className="verb">Cmd</span>
-            <span className="grow ellipsis">{item.command}</span>
+      const headInner = (
+        <>
+          <span
+            className={`bullet ${isRunning ? 'run' : ''}`}
+            style={
+              isFailed
+                ? { background: 'var(--danger)' }
+                : item.running && paused
+                  ? { background: 'var(--text-400)' }
+                  : undefined
+            }
+          />
+          <span className="verb">Cmd</span>
+          <span className="grow ellipsis" title={formatted.fullArg || item.command}>
+            {formatted.arg || item.command}
+          </span>
+          <span className="tr-tool-status">
             {isRunning ? (
               <>
                 <span className="spinner" />
                 <span className="muted">运行中</span>
               </>
             ) : exitMeta ? (
-              <span className="muted">{exitMeta}</span>
+              <span
+                className={isFailed ? undefined : 'muted'}
+                style={isFailed ? { color: 'var(--danger)' } : undefined}
+              >
+                {exitMeta}
+              </span>
             ) : null}
-            {hasOut && <Icon name={isOpen ? 'up' : 'down'} size="xs" />}
-          </button>
-          {isOpen && item.out && (
+            {canExpand && <Icon name={isOpen ? 'up' : 'down'} size="xs" />}
+          </span>
+        </>
+      );
+
+      return (
+        <div className="tr-tool">
+          {canExpand ? (
+            <button
+              type="button"
+              className="tr-tool-head"
+              onClick={() => toggleOpenKey(key, defaultOpen)}
+            >
+              {headInner}
+            </button>
+          ) : (
+            <div className="tr-tool-head static">{headInner}</div>
+          )}
+          {isOpen && (
             <div className="tr-tool-out">
-              <div className="code">{item.out}</div>
+              {item.out ? (
+                <div className="code">{item.out}</div>
+              ) : hasLongCmd ? (
+                <div className="code">{formatted.fullArg}</div>
+              ) : null}
             </div>
           )}
         </div>
@@ -258,6 +342,9 @@ export interface TranscriptViewProps {
   paused: boolean;
   typing: boolean;
   snapshot: WorkspaceSnapshot;
+  turnState?: ClientTurnState;
+  onRetryTurn?: (prompt: string) => void;
+  onDismissTurn?: () => void;
 }
 
 /**
@@ -271,21 +358,56 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
   paused,
   typing,
   snapshot,
+  turnState,
+  onRetryTurn,
+  onDismissTurn,
 }) => {
-  const { openKeys, toggleOpenKey } = useApp();
+  const { openKeys, toggleOpenKey, streamingChunks } = useApp();
   const chatUi = useChatUiState();
   const sessUi = useSessionUiState();
-  const rounds = groupTranscriptIntoRounds(items, session);
+  const blocks = groupTranscriptIntoBlocks(items, session);
+
+  const liveStream = streamingChunks?.[session.id];
+  const liveTools = liveStream?.tools ?? [];
+  const hasLiveStream = Boolean(
+    liveStream &&
+      ((liveStream.thinking && liveStream.thinking.trim().length > 0) ||
+        liveTools.length > 0 ||
+        (liveStream.text && liveStream.text.trim().length > 0)),
+  );
+
+  // Show immediate 0ms optimistic user bubble if the newly sent prompt hasn't landed at tail yet
+  const lastItem = items[items.length - 1];
+  const showOptimisticUser = Boolean(
+    turnState?.optimisticPrompt &&
+      isTurnActive(turnState.phase) &&
+      !(lastItem && lastItem.k === 'user' && lastItem.text.trim() === turnState.optimisticPrompt.trim()),
+  );
 
   return (
     <div className="transcript">
-      {items.length === 0 && !typing && (
+      {items.length === 0 && !typing && !hasLiveStream && !turnState && (
         <div className="empty" style={{ padding: '56px 20px' }}>
           <div className="serif">{session.title}</div>
           <p>当前会话还没有对话记录。在下方输入指令即可直接开始。</p>
         </div>
       )}
-      {rounds.map((round) => {
+      {blocks.map((block) => {
+        if (block.kind === 'handoff') {
+          return (
+            <TranscriptItemNode
+              key={block.entry.item.id}
+              item={block.entry.item}
+              index={block.entry.index}
+              sessionId={session.id}
+              mode={mode}
+              paused={paused}
+              snapshot={snapshot}
+            />
+          );
+        }
+
+        const { round } = block;
         const briefKey = `brief-${session.id}-${mode}-${sessUi.viewEpoch}-${round.roundIndex}`;
         const briefDefaultOpen = mode === 'full';
         const briefOpen = openKeys[briefKey] ?? briefDefaultOpen;
@@ -300,7 +422,7 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
         const summary = summarizeWorkSteps(round.workSteps, round.isLiveRunning);
 
         return (
-          <React.Fragment key={round.roundIndex}>
+          <React.Fragment key={`round-${round.roundIndex}`}>
             {/* User input */}
             {round.userEntry && round.userEntry.item.k === 'user' && (
               <>
@@ -315,6 +437,7 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
                   data-u={round.userOrdinal ?? 0}
                   id={`u-${session.id}-${round.userOrdinal ?? 0}`}
                 >
+                  <MessageAttachments attachments={round.userEntry.item.attachments} />
                   {round.userEntry.item.text}
                 </div>
               </>
@@ -416,13 +539,43 @@ export const TranscriptView: React.FC<TranscriptViewProps> = ({
         );
       })}
 
-      {typing && (
-        <div className="tr-think">
-          <div className="tr-think-head live">
-            <span className="spinner" />
-            <span>正在思考</span>
-          </div>
+      {/* Immediate 0ms optimistic user prompt before Hub snapshot commits */}
+      {showOptimisticUser && turnState?.optimisticPrompt && (
+        <div className="tr-user" style={{ opacity: 0.78 }}>
+          {turnState.optimisticPrompt}
         </div>
+      )}
+
+      {/* Live incremental streaming output from active CLI turn */}
+      {hasLiveStream && liveStream && (
+        <>
+          {liveStream.thinking && (
+            <LiveThinkingBlock
+              text={liveStream.thinking}
+              hasTextStarted={Boolean(liveStream.text.trim())}
+            />
+          )}
+          {liveTools.length > 0 && <LiveToolsList tools={liveTools} />}
+          {liveStream.text && (
+            <div className="tr-text">
+              <MarkdownText text={liveStream.text} streaming />
+            </div>
+          )}
+        </>
+      )}
+
+      {/* Waiting dots, or the failed/stopped line */}
+      {turnState && (
+        <TurnStatusPill
+          turn={turnState}
+          live={liveStream}
+          onRetry={onRetryTurn}
+          onDismiss={onDismissTurn}
+        />
+      )}
+
+      {typing && !hasLiveStream && !turnState && (
+        <WaitingDots />
       )}
     </div>
   );

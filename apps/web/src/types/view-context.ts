@@ -1,6 +1,7 @@
 import type React from 'react';
 import type {
   ModelDefinition,
+  ReasoningEffort,
   SessionViewMode,
   Vendor,
   WorkspaceSnapshot,
@@ -8,6 +9,7 @@ import type {
 
 export type {
   ModelDefinition,
+  ReasoningEffort,
   SessionViewMode,
   Vendor,
   WorkspaceSnapshot,
@@ -16,7 +18,69 @@ export type {
 export type ThemeMode = 'light' | 'dark' | 'system';
 export type BoardViewMode = 'list' | 'board';
 export type ConnectionStatus = 'connecting' | 'connected' | 'reconnecting' | 'offline';
+export type WsSocketState = 'connecting' | 'open' | 'reconnecting' | 'closed';
 export type RailSection = 'chat' | 'tasks' | 'sessions' | 'review' | 'proto' | 'settings';
+export type DesktopMode = 'standalone' | 'remote';
+
+export type ClientTurnPhase =
+  | 'sending'
+  | 'queued'
+  | 'connecting'
+  | 'waiting_model'
+  | 'thinking'
+  | 'tool_calling'
+  | 'streaming'
+  | 'completed'
+  | 'failed'
+  | 'aborted';
+
+export interface ClientTurnState {
+  sessionId: string;
+  channelId?: string;
+  phase: ClientTurnPhase;
+  detail?: string;
+  model?: string;
+  effort?: ReasoningEffort;
+  toolName?: string;
+  startedAt: number; // ms epoch
+  updatedAt: number; // ms epoch
+  error?: string;
+  optimisticPrompt?: string;
+}
+
+export interface OptimisticTurnInput {
+  sessionId: string;
+  channelId?: string;
+  prompt: string;
+  model?: string;
+  effort?: ReasoningEffort;
+}
+
+export interface DesktopRuntimeConfig {
+  hubUrl: string;
+  port: number;
+  homeDir: string;
+  channel: string;
+  version: string;
+  buildTag?: string | null;
+  mode: DesktopMode;
+  allowRemote: boolean;
+  remoteHubUrl: string;
+  workerToken: string;
+  connectWorkerInRemote: boolean;
+  daemonManaged: boolean;
+  daemonRunning: boolean;
+  daemonError?: string | null;
+}
+
+export interface DesktopModePatch {
+  mode?: DesktopMode;
+  port?: number;
+  allowRemote?: boolean;
+  remoteHubUrl?: string;
+  workerToken?: string;
+  connectWorkerInRemote?: boolean;
+}
 
 export type StatusKind =
   | 'run'
@@ -114,6 +178,22 @@ export interface ToastState {
   fresh?: boolean;
 }
 
+export interface LiveToolStep {
+  callId: string;
+  verb: string;
+  arg: string;
+  out?: string;
+  ok?: boolean;
+  running: boolean;
+}
+
+export interface StreamingChunkState {
+  thinking: string;
+  text: string;
+  activeTool?: string;
+  tools: LiveToolStep[];
+}
+
 export interface CommandResult<T = unknown> {
   ok: boolean;
   snapshot?: WorkspaceSnapshot;
@@ -149,12 +229,12 @@ export interface AppContextValue {
   loading: boolean;
   error: string | null;
   connectionStatus: ConnectionStatus;
+  wsState: WsSocketState;
   refreshSnapshot: () => Promise<void>;
   dispatchAction: <T = unknown>(
     type: string,
     payload?: Record<string, unknown>,
   ) => Promise<CommandResult<T>>;
-  seedWorkspace: () => Promise<void>;
   resetWorkspace: () => Promise<void>;
 
   // Navigation & history stack
@@ -209,6 +289,21 @@ export interface AppContextValue {
   // Mobile PWA drawer
   mobileListOpen: boolean;
   setMobileListOpen: (open: boolean) => void;
+
+  // Live incremental CLI stream state per session (updated from ws:session.chunk)
+  streamingChunks: Record<string, StreamingChunkState>;
+
+  // Live turn state machine per sessionId (and `channel:${channelId}`)
+  turnStates: Record<string, ClientTurnState>;
+  startOptimisticTurn: (key: string, info: OptimisticTurnInput) => void;
+  failOptimisticTurn: (key: string, error: string) => void;
+  clearTurnState: (key: string) => void;
+
+  // Desktop runtime mode & daemon management (Tauri v2)
+  desktopConfig: DesktopRuntimeConfig | null;
+  refreshDesktopConfig: () => Promise<DesktopRuntimeConfig | null>;
+  updateDesktopMode: (patch: DesktopModePatch) => Promise<DesktopRuntimeConfig | null>;
+  restartDesktopDaemon: () => Promise<DesktopRuntimeConfig | null>;
 
   // Model/vendor helpers
   vendors: VendorDescriptor[];

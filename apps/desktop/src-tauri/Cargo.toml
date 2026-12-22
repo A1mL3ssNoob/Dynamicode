@@ -1,6 +1,6 @@
 [package]
 name = "dynamic-ade"
-version = "0.1.0"
+version = "0.1.11"
 description = "Ultra-thin Tauri v2 desktop shell for Dynamicode"
 authors = ["Dynamicode"]
 license = "MIT"
@@ -27,7 +27,7 @@ tauri-plugin-updater = "2"
 
 [profile.release]
 panic = "abort"
-codegen-units = 1
-lto = true
+codegen-units = 16
+lto = "thin"
 opt-level = "s"
 strip = true

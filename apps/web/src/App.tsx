@@ -19,6 +19,7 @@ const ActiveWorkspace: React.FC = () => {
     snapshot,
     loading,
     error,
+    wsState,
     route,
     canBack,
     goBack,
@@ -30,6 +31,29 @@ const ActiveWorkspace: React.FC = () => {
 
   const activeRail = ROUTE_RAIL_MAP[route.a] ?? 'chat';
   const viewTitle = ROUTE_TITLES[route.a] ?? 'Dynamicode';
+  const showOfflineBanner = !loading && (wsState === 'reconnecting' || wsState === 'closed');
+
+  const wrapWithBanner = (shell: React.ReactNode) => (
+    <div className="app-root">
+      {showOfflineBanner && (
+        <div className="ws-offline-banner" role="alert">
+          <span className="turn-pill-dot err" />
+          <span className="ellipsis">
+            与本地引擎连接已断开，正在自动重连…（当前操作可能无法送达）
+          </span>
+          <button
+            type="button"
+            className="text-btn"
+            style={{ fontSize: 12.5, marginLeft: 4 }}
+            onClick={() => openModal('hubConfig')}
+          >
+            检查连接
+          </button>
+        </div>
+      )}
+      {shell}
+    </div>
+  );
 
   if (loading && !snapshot) {
     return (
@@ -53,7 +77,7 @@ const ActiveWorkspace: React.FC = () => {
   }
 
   if (!snapshot) {
-    return (
+    return wrapWithBanner(
       <AppShell
         activeRail={activeRail}
         main={
@@ -75,25 +99,25 @@ const ActiveWorkspace: React.FC = () => {
             </div>
           </>
         }
-      />
+      />,
     );
   }
 
   const registered = getRegisteredView(route.a);
   if (registered) {
     const slots = registered.render({ route, snapshot });
-    return (
+    return wrapWithBanner(
       <AppShell
         activeRail={slots.rail}
         list={slots.list}
         main={slots.main}
         right={slots.right}
-      />
+      />,
     );
   }
 
   // Fallback placeholder when a feature view has not been mounted yet
-  return (
+  return wrapWithBanner(
     <AppShell
       activeRail={activeRail}
       main={
@@ -133,7 +157,7 @@ const ActiveWorkspace: React.FC = () => {
           </div>
         </>
       }
-    />
+    />,
   );
 };
 

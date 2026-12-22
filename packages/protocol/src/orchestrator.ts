@@ -4,9 +4,12 @@ import {
   DeviceCliProviderSchema,
   DeviceNodeSchema,
   DiffLineSchema,
+  DiskVolumeSchema,
   HandoffPacketSchema,
   IntegrationItemSchema,
+  MessageAttachmentSchema,
   PlanStepSchema,
+  ReasoningEffortSchema,
   type ApprovalLevel,
   type HandoffPacket,
   type IntegrationItem,
@@ -41,12 +44,19 @@ export const CliProviderCapabilitiesSchema = z.object({
 });
 export type CliProviderCapabilities = z.infer<typeof CliProviderCapabilitiesSchema>;
 
+export const CliTurnAttachmentSchema = MessageAttachmentSchema.extend({
+  dataBase64: z.string().optional(),
+});
+export type CliTurnAttachment = z.infer<typeof CliTurnAttachmentSchema>;
+
 export const CliTurnRequestSchema = z.object({
   sessionId: z.string().min(1),
   threadId: z.string().optional(),
   provider: CliProviderKindSchema,
   model: z.string().min(1),
+  effort: ReasoningEffortSchema.optional(),
   prompt: z.string(),
+  attachments: z.array(CliTurnAttachmentSchema).optional(),
   cwd: z.string().min(1),
   sandbox: SandboxModeSchema,
   systemPrompt: z.string().optional(),
@@ -58,10 +68,16 @@ export const CliTurnRequestSchema = z.object({
 export type CliTurnRequest = z.infer<typeof CliTurnRequestSchema>;
 
 export const CliStreamChunkSchema = z.discriminatedUnion('kind', [
+  /** Live-only progress before the first token; never persisted to transcripts. */
+  z.object({
+    kind: z.literal('status'),
+    phase: z.enum(['connecting', 'waiting_model']),
+  }),
   z.object({
     kind: z.literal('thinking'),
     text: z.string(),
     secs: z.number().nonnegative().optional(),
+    redacted: z.boolean().optional(),
   }),
   z.object({
     kind: z.literal('text'),
@@ -203,6 +219,7 @@ export const WorkerRpcMessageSchema = z.discriminatedUnion('kind', [
     cpu: z.number().min(0).max(100),
     mem: z.tuple([z.number().nonnegative(), z.number().positive()]),
     disk: z.tuple([z.number().nonnegative(), z.number().positive()]),
+    diskVolumes: z.array(DiskVolumeSchema).optional(),
     latency: z.string().optional(),
   }),
   z.object({

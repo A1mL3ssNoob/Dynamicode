@@ -10,11 +10,18 @@ export const VendorSchema = z.object({
 });
 export type Vendor = z.infer<typeof VendorSchema>;
 
+export const ReasoningEffortSchema = z.enum(['none', 'low', 'medium', 'high', 'xhigh', 'max']);
+export type ReasoningEffort = z.infer<typeof ReasoningEffortSchema>;
+
 export const ModelDefinitionSchema = z.object({
   id: z.string().min(1),
   vendor: z.string().min(1),
   name: z.string().min(1),
   note: z.string(),
+  cliModelId: z.string().optional(),
+  contextWindow: z.number().int().positive().optional(),
+  source: z.string().optional(),
+  supportedEfforts: z.array(ReasoningEffortSchema).optional(),
 });
 export type ModelDefinition = z.infer<typeof ModelDefinitionSchema>;
 
@@ -64,6 +71,7 @@ export const ProjectSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
   repo: z.string().nullable(),
+  localPath: z.string().nullable().optional(),
   ds: z.string().nullable(),
   frame: ProjectFrameSchema,
   features: z.array(ProjectFeatureSchema),
@@ -116,7 +124,7 @@ export type BotPreset = z.infer<typeof BotPresetSchema>;
 export const BotWorkStyleSchema = z.object({
   report: BotReportStyleSchema,
   tone: BotToneSchema,
-  model: z.string().min(1),
+  model: z.string(),
 });
 export type BotWorkStyle = z.infer<typeof BotWorkStyleSchema>;
 
@@ -141,8 +149,19 @@ export const BotConfigSchema = z.object({
 export type BotConfig = z.infer<typeof BotConfigSchema>;
 
 /* ==========================================================================
- * 3. Chat Messages
+ * 3. Chat Messages & Attachments
  * ========================================================================== */
+
+export const MessageAttachmentSchema = z.object({
+  id: z.string().min(1),
+  kind: z.enum(['image', 'file']),
+  name: z.string().min(1),
+  mimeType: z.string().min(1),
+  size: z.number().int().nonnegative(),
+  url: z.string().min(1),
+  path: z.string().optional(),
+});
+export type MessageAttachment = z.infer<typeof MessageAttachmentSchema>;
 
 export const ChatTaskStepStatusSchema = z.enum(['done', 'run', 'wait', 'todo']);
 export type ChatTaskStepStatus = z.infer<typeof ChatTaskStepStatusSchema>;
@@ -164,6 +183,7 @@ export const ChatMessageSchema = z.discriminatedUnion('k', [
     k: z.literal('user'),
     time: z.string(),
     text: z.string(),
+    attachments: z.array(MessageAttachmentSchema).optional(),
   }),
   z.object({
     id: z.string().min(1),
@@ -278,7 +298,7 @@ export type SessionStatus = z.infer<typeof SessionStatusSchema>;
 export const SessionViewModeSchema = z.enum(['auto', 'io', 'full']);
 export type SessionViewMode = z.infer<typeof SessionViewModeSchema>;
 
-export const DeviceCliProviderSchema = z.enum(['claude', 'codex', 'gemini', 'acp']);
+export const DeviceCliProviderSchema = z.enum(['claude', 'codex', 'antigravity', 'acp']);
 export type DeviceCliProvider = z.infer<typeof DeviceCliProviderSchema>;
 
 export const SessionSchema = z.object({
@@ -296,6 +316,9 @@ export const SessionSchema = z.object({
   cliProvider: DeviceCliProviderSchema.optional(),
   sandbox: z.enum(['none', 'workspace-write', 'read-only', 'danger-full-access']).optional(),
   viewMode: SessionViewModeSchema.optional(),
+  effort: ReasoningEffortSchema.optional(),
+  providerSessionId: z.string().optional(),
+  cwd: z.string().optional(),
 });
 export type Session = z.infer<typeof SessionSchema>;
 
@@ -324,6 +347,7 @@ export const TranscriptItemSchema = z.discriminatedUnion('k', [
     k: z.literal('user'),
     text: z.string(),
     via: z.boolean().optional(),
+    attachments: z.array(MessageAttachmentSchema).optional(),
     ts: z.string().optional(),
   }),
   z.object({
@@ -337,6 +361,7 @@ export const TranscriptItemSchema = z.discriminatedUnion('k', [
     k: z.literal('think'),
     secs: z.number().nonnegative(),
     text: z.string(),
+    redacted: z.boolean().optional(),
     ts: z.string().optional(),
   }),
   z.object({
@@ -354,6 +379,7 @@ export const TranscriptItemSchema = z.discriminatedUnion('k', [
     out: z.string().optional(),
     diff: z.array(DiffLineSchema).optional(),
     running: z.boolean().optional(),
+    ok: z.boolean().optional(),
     ts: z.string().optional(),
   }),
   z.object({
@@ -494,6 +520,14 @@ export const IssueSubtaskSchema = z.object({
 });
 export type IssueSubtask = z.infer<typeof IssueSubtaskSchema>;
 
+export const IssueCommentSchema = z.object({
+  id: z.string(),
+  author: z.string(),
+  time: z.string(),
+  text: z.string(),
+});
+export type IssueComment = z.infer<typeof IssueCommentSchema>;
+
 export const IssueSchema = z.object({
   id: z.string().min(1),
   title: z.string().min(1),
@@ -510,6 +544,7 @@ export const IssueSchema = z.object({
   proto: z.string().optional(),
   desc: z.string().optional(),
   subs: z.array(IssueSubtaskSchema).optional(),
+  comments: z.array(IssueCommentSchema).optional(),
 });
 export type Issue = z.infer<typeof IssueSchema>;
 
@@ -563,6 +598,7 @@ export const ScheduleItemSchema = z.object({
   time: z.string(),
   channel: z.string(),
   model: z.string(),
+  effort: ReasoningEffortSchema.optional(),
   device: z.string(),
   notify: ScheduleNotifySchema,
   until: ScheduleUntilSchema,
@@ -823,6 +859,37 @@ export type DeviceRole = z.infer<typeof DeviceRoleSchema>;
 export const DeviceIconSchema = z.enum(['server', 'monitor', 'laptop']);
 export type DeviceIcon = z.infer<typeof DeviceIconSchema>;
 
+export const CliAccountProviderSchema = z.enum([
+  'claude',
+  'codex',
+  'antigravity',
+  'github',
+  'acp',
+]);
+export type CliAccountProvider = z.infer<typeof CliAccountProviderSchema>;
+
+export const CliAccountStatusSchema = z.object({
+  provider: CliAccountProviderSchema,
+  cliName: z.string().min(1),
+  installed: z.boolean(),
+  authenticated: z.boolean(),
+  accountLabel: z.string().optional(),
+  planTier: z.string().optional(),
+  version: z.string().optional(),
+  binaryPath: z.string().optional(),
+  checkedAt: z.string(),
+  error: z.string().optional(),
+});
+export type CliAccountStatus = z.infer<typeof CliAccountStatusSchema>;
+
+export const DiskVolumeSchema = z.object({
+  mount: z.string(),
+  label: z.string().optional(),
+  usedGb: z.number(),
+  totalGb: z.number(),
+});
+export type DiskVolume = z.infer<typeof DiskVolumeSchema>;
+
 export const DeviceNodeSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
@@ -837,21 +904,24 @@ export const DeviceNodeSchema = z.object({
   cpu: z.number().min(0).max(100),
   mem: z.tuple([z.number().nonnegative(), z.number().positive()]),
   disk: z.tuple([z.number().nonnegative(), z.number().positive()]),
+  diskVolumes: z.array(DiskVolumeSchema).optional(),
   capabilities: z.array(z.string()),
   tools: z.array(z.string()),
   cliProviders: z.array(DeviceCliProviderSchema),
+  cliAccounts: z.array(CliAccountStatusSchema).optional(),
   repos: z.array(z.string()),
   uptime: z.string(),
 });
 export type DeviceNode = z.infer<typeof DeviceNodeSchema>;
 
-export const IntegrationCategorySchema = z.enum(['cli', 'mcp', 'hook', 'ci']);
+export const IntegrationCategorySchema = z.enum(['code', 'ci', 'mcp', 'hook', 'cli']);
 export type IntegrationCategory = z.infer<typeof IntegrationCategorySchema>;
 
 export const IntegrationItemSchema = z.object({
   id: z.string().min(1),
   cat: IntegrationCategorySchema,
   name: z.string().min(1),
+  desc: z.string().optional(),
   icon: z.string(),
   where: z.array(z.string()),
   on: z.boolean(),
@@ -892,6 +962,10 @@ export const ModelBenchmarkSchema = z.object({
   src: z.string(),
   unit: BenchmarkUnitSchema,
   scores: z.record(z.string(), z.number()),
+  sourceUrl: z.string().optional(),
+  fetchedAt: z.string().optional(),
+  verified: z.boolean().optional(),
+  cohort: z.string().optional(),
 });
 export type ModelBenchmark = z.infer<typeof ModelBenchmarkSchema>;
 
@@ -918,6 +992,7 @@ export const RoutingRuleSchema = z.object({
   strategy: RoutingStrategySchema,
   tolerancePct: z.number().min(0).max(100),
   manualModel: z.string().min(1),
+  effort: ReasoningEffortSchema.optional(),
   weights: z.record(z.string(), z.number().nonnegative()),
   typicalTokensK: z.tuple([z.number().positive(), z.number().positive()]),
 });
@@ -1002,7 +1077,9 @@ export const DevBuildInfoSchema = z.object({
 });
 export type DevBuildInfo = z.infer<typeof DevBuildInfoSchema>;
 
-export const ReleasePhaseSchema = z.enum(['downloading', 'installing']).nullable();
+export const ReleasePhaseSchema = z
+  .enum(['checking', 'downloading', 'installing', 'ready', 'error'])
+  .nullable();
 export type ReleasePhase = z.infer<typeof ReleasePhaseSchema>;
 
 export const ReleaseStateSchema = z.object({
@@ -1012,6 +1089,26 @@ export const ReleaseStateSchema = z.object({
   keptVersions: z.array(z.string()),
   releases: z.array(ReleaseEntrySchema),
   devBuild: DevBuildInfoSchema,
+  repo: z.string().optional(),
+  lastCheckedAt: z.string().optional(),
+  availableTag: z.string().optional(),
+  availableUrl: z.string().optional(),
+  availableAssetName: z.string().optional(),
+  availableAssetSize: z.number().optional(),
+  availableDownloadUrl: z.string().optional(),
+  availableSha256: z.string().optional(),
+  availableHotAssetName: z.string().optional(),
+  availableHotAssetSize: z.number().optional(),
+  availableHotDownloadUrl: z.string().optional(),
+  availableHotSha256: z.string().optional(),
+  updateKind: z.enum(['hot', 'full']).nullable().optional(),
+  downloadedPath: z.string().optional(),
+  downloadProgress: z.number().min(0).max(1).optional(),
+  downloadSpeedBps: z.number().nonnegative().nullable().optional(),
+  downloadedBytes: z.number().int().nonnegative().nullable().optional(),
+  downloadTotalBytes: z.number().int().nonnegative().nullable().optional(),
+  activeDownloadSource: z.string().nullable().optional(),
+  error: z.string().nullable().optional(),
 });
 export type ReleaseState = z.infer<typeof ReleaseStateSchema>;
 
@@ -1020,7 +1117,17 @@ export const AppSettingsSchema = z.object({
   font: z.enum(['sans', 'serif']),
   sessView: SessionViewModeSchema,
   lang: z.enum(['简体中文', 'English']),
-  mainModel: z.string().min(1),
+  mainModel: z.string(),
+  mainEffort: ReasoningEffortSchema.optional(),
+  /**
+   * Models the user explicitly picked. `mainModel` / `review.model` are what is usable right now
+   * and may temporarily fall back; these keep the choice so it is restored once available again.
+   */
+  preferredModels: z
+    .object({ main: z.string().optional(), review: z.string().optional() })
+    .optional(),
+  /** Keep a local usage trace the user can export and send. On unless turned off. */
+  trace: z.boolean().optional(),
   handoffMode: z.enum(['packet', 'anchor', 'replay']),
   packetLimit: z.enum(['2K', '3.5K', '5K']),
   autoSwitch: z.boolean(),
@@ -1072,6 +1179,7 @@ export const AppSettingsSchema = z.object({
     channel: z.enum(['stable', 'beta']),
     autoRelease: z.boolean(),
     ask: z.boolean(),
+    downloadMirror: z.string().optional(),
   }),
   network: z.object({
     tailscaleDomain: z.string(),
@@ -1086,15 +1194,12 @@ export const AppSettingsSchema = z.object({
   }),
   accounts: z.object({
     claude: z.boolean(),
-    chatgpt: z.boolean(),
-    gemini: z.boolean(),
+    codex: z.boolean(),
+    antigravity: z.boolean(),
     github: z.boolean(),
   }),
-  sandbox: z
-    .object({
-      enabled: z.boolean(),
-    })
-    .optional(),
+  hiddenAgents: z.array(z.string()).optional(),
+  hiddenModels: z.array(z.string()).optional(),
   showDevMetrics: z.boolean(),
 });
 export type AppSettings = z.infer<typeof AppSettingsSchema>;
@@ -1106,9 +1211,12 @@ export const WorkspaceCountersSchema = z.object({
 });
 export type WorkspaceCounters = z.infer<typeof WorkspaceCountersSchema>;
 
+export const WorkspaceModeSchema = z.enum(['empty', 'live']);
+export type WorkspaceMode = z.infer<typeof WorkspaceModeSchema>;
+
 export const WorkspaceSnapshotSchema = z.object({
   schemaVersion: z.number().int().positive(),
-  mode: z.enum(['prototype', 'empty']),
+  mode: WorkspaceModeSchema,
   lastEventSeq: z.number().int().nonnegative(),
   vendors: z.array(VendorSchema),
   models: z.array(ModelDefinitionSchema),
@@ -1136,6 +1244,7 @@ export const WorkspaceSnapshotSchema = z.object({
   designSystems: z.array(DesignSystemSchema),
   protoPages: z.array(ProtoPageSchema),
   devices: z.array(DeviceNodeSchema),
+  cliAccounts: z.array(CliAccountStatusSchema).optional(),
   integrations: z.array(IntegrationItemSchema),
   quotas: z.array(QuotaSubscriptionSchema),
   hourlyTokensK: z.array(z.number().nonnegative()),

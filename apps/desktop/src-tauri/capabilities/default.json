@@ -8,6 +8,16 @@
     "core:window:allow-show",
     "core:window:allow-set-focus",
     "shell:allow-open",
+    {
+      "identifier": "shell:allow-execute",
+      "allow": [
+        {
+          "name": "binaries/dynamicode-daemon",
+          "sidecar": true,
+          "args": true
+        }
+      ]
+    },
     "notification:default",
     "updater:default"
   ]

@@ -7,14 +7,18 @@ import {
   BotToneSchema,
   DesignTokensSchema,
   DeviceNodeSchema,
+  DiskVolumeSchema,
   IssuePrioritySchema,
   IssueStatusSchema,
+  MessageAttachmentSchema,
   ProtoNodeSchema,
+  ReasoningEffortSchema,
   RoutingStrategySchema,
   ScheduleFreqSchema,
   ScheduleNotifySchema,
   ScheduleUntilSchema,
   SessionViewModeSchema,
+  WorkspaceModeSchema,
   WorkspaceSnapshotSchema,
 } from './domain.js';
 import { CanonicalEventSchema } from './events.js';
@@ -33,7 +37,7 @@ import {
 export const HealthResponseSchema = z.object({
   ok: z.boolean(),
   version: z.string(),
-  mode: z.enum(['prototype', 'empty']),
+  mode: WorkspaceModeSchema,
   port: z.number().int().positive(),
   dataDir: z.string(),
   uptimeSec: z.number().nonnegative(),
@@ -49,16 +53,8 @@ export const ApiErrorResponseSchema = z.object({
 export type ApiErrorResponse = z.infer<typeof ApiErrorResponseSchema>;
 
 export const SendChatMessageRequestSchema = z.object({
-  text: z.string().min(1),
-  attachments: z
-    .array(
-      z.object({
-        kind: z.enum(['file', 'image', 'device', 'task']),
-        label: z.string(),
-        ref: z.string(),
-      }),
-    )
-    .optional(),
+  text: z.string(),
+  attachments: z.array(MessageAttachmentSchema).optional(),
 });
 export type SendChatMessageRequest = z.infer<typeof SendChatMessageRequestSchema>;
 
@@ -80,6 +76,7 @@ export type UpdateChannelRequest = z.infer<typeof UpdateChannelRequestSchema>;
 export const CreateProjectRequestSchema = z.object({
   name: z.string().min(1),
   repo: z.string().nullable().optional(),
+  localPath: z.string().nullable().optional(),
   ds: z.string().nullable().optional(),
   frame: z.enum(['phone', 'web', 'desktop']).optional(),
 });
@@ -88,6 +85,7 @@ export type CreateProjectRequest = z.infer<typeof CreateProjectRequestSchema>;
 export const UpdateProjectRequestSchema = z.object({
   name: z.string().min(1).optional(),
   repo: z.string().nullable().optional(),
+  localPath: z.string().nullable().optional(),
   ds: z.string().nullable().optional(),
   frame: z.enum(['phone', 'web', 'desktop']).optional(),
 });
@@ -113,13 +111,16 @@ export type AddBotMemoryRequest = z.infer<typeof AddBotMemoryRequestSchema>;
 
 export const CreateSessionRequestSchema = z.object({
   title: z.string().min(1).optional(),
-  prompt: z.string().min(1),
+  prompt: z.string(),
+  attachments: z.array(MessageAttachmentSchema).optional(),
   model: z.string().min(1),
   device: z.string().min(1),
   project: z.string().optional(),
   thread: z.string().optional(),
+  cwd: z.string().optional(),
   cliProvider: CliProviderKindSchema.optional(),
   sandbox: SandboxModeSchema.optional(),
+  effort: ReasoningEffortSchema.optional(),
 });
 export type CreateSessionRequest = z.infer<typeof CreateSessionRequestSchema>;
 
@@ -133,7 +134,8 @@ export const UpdateSessionRequestSchema = z.object({
 export type UpdateSessionRequest = z.infer<typeof UpdateSessionRequestSchema>;
 
 export const SendSessionInputRequestSchema = z.object({
-  text: z.string().min(1),
+  text: z.string(),
+  attachments: z.array(MessageAttachmentSchema).optional(),
 });
 export type SendSessionInputRequest = z.infer<typeof SendSessionInputRequestSchema>;
 
@@ -201,6 +203,7 @@ export const CreateScheduleRequestSchema = z.object({
   time: z.string().optional(),
   channel: z.string().optional(),
   model: z.string().optional(),
+  effort: ReasoningEffortSchema.optional(),
   device: z.string().optional(),
   notify: ScheduleNotifySchema.optional(),
   until: ScheduleUntilSchema.optional(),
@@ -216,6 +219,7 @@ export const UpdateScheduleRequestSchema = z.object({
   time: z.string().optional(),
   channel: z.string().optional(),
   model: z.string().optional(),
+  effort: ReasoningEffortSchema.optional(),
   device: z.string().optional(),
   notify: ScheduleNotifySchema.optional(),
   until: ScheduleUntilSchema.optional(),
@@ -250,6 +254,7 @@ export const UpdateRoutingRuleRequestSchema = z.object({
   strategy: RoutingStrategySchema.optional(),
   tolerancePct: z.number().min(0).max(100).optional(),
   manualModel: z.string().min(1).optional(),
+  effort: ReasoningEffortSchema.optional(),
   weights: z.record(z.string(), z.number().nonnegative()).optional(),
   typicalTokensK: z.tuple([z.number().positive(), z.number().positive()]).optional(),
 });
@@ -268,13 +273,14 @@ export const TriggerReleaseActionRequestSchema = z.object({
 export type TriggerReleaseActionRequest = z.infer<typeof TriggerReleaseActionRequestSchema>;
 
 export const ResetWorkspaceRequestSchema = z.object({
-  mode: z.enum(['prototype', 'empty']),
+  mode: WorkspaceModeSchema.default('empty'),
 });
 export type ResetWorkspaceRequest = z.infer<typeof ResetWorkspaceRequestSchema>;
 
 export const AddIntegrationRequestSchema = z.object({
   name: z.string().min(1),
-  cat: z.enum(['cli', 'mcp', 'hook', 'ci']).optional(),
+  cat: z.enum(['code', 'ci', 'mcp', 'hook', 'cli']).optional(),
+  desc: z.string().optional(),
   where: z.array(z.string()).optional(),
 });
 export type AddIntegrationRequest = z.infer<typeof AddIntegrationRequestSchema>;
@@ -282,6 +288,19 @@ export type AddIntegrationRequest = z.infer<typeof AddIntegrationRequestSchema>;
 /* ==========================================================================
  * 2. WebSocket Envelopes (Server <-> Web Client & Worker)
  * ========================================================================== */
+
+export const TurnPhaseSchema = z.enum([
+  'queued',
+  'connecting',
+  'waiting_model',
+  'thinking',
+  'tool_calling',
+  'streaming',
+  'completed',
+  'failed',
+  'aborted',
+]);
+export type TurnPhase = z.infer<typeof TurnPhaseSchema>;
 
 export const WsServerMessageSchema = z.discriminatedUnion('type', [
   z.object({
@@ -296,6 +315,19 @@ export const WsServerMessageSchema = z.discriminatedUnion('type', [
     type: z.literal('ws:session.chunk'),
     sessionId: z.string().min(1),
     chunk: CliStreamChunkSchema,
+  }),
+  z.object({
+    type: z.literal('ws:turn.status'),
+    sessionId: z.string().min(1),
+    channelId: z.string().optional(),
+    phase: TurnPhaseSchema,
+    detail: z.string().optional(),
+    model: z.string().optional(),
+    effort: ReasoningEffortSchema.optional(),
+    toolName: z.string().optional(),
+    startedAt: z.string(),
+    updatedAt: z.string(),
+    error: z.string().optional(),
   }),
   z.object({
     type: z.literal('ws:worker.job'),
@@ -316,6 +348,16 @@ export const WsServerMessageSchema = z.discriminatedUnion('type', [
     ptyId: z.string().min(1),
     deviceId: z.string().min(1),
     exitCode: z.number().int(),
+  }),
+  z.object({
+    type: z.literal('ws:device.telemetry'),
+    deviceId: z.string().min(1),
+    cpu: z.number().min(0).max(100),
+    mem: z.tuple([z.number().nonnegative(), z.number().positive()]),
+    disk: z.tuple([z.number().nonnegative(), z.number().positive()]),
+    diskVolumes: z.array(DiskVolumeSchema).optional(),
+    latency: z.number().nonnegative().optional(),
+    ts: z.string(),
   }),
   z.object({
     type: z.literal('ws:pong'),
@@ -349,6 +391,7 @@ export const WsClientMessageSchema = z.discriminatedUnion('type', [
     cpu: z.number().min(0).max(100),
     mem: z.tuple([z.number().nonnegative(), z.number().positive()]),
     disk: z.tuple([z.number().nonnegative(), z.number().positive()]),
+    diskVolumes: z.array(DiskVolumeSchema).optional(),
     latency: z.string().optional(),
   }),
   z.object({
@@ -373,6 +416,12 @@ export const WsClientMessageSchema = z.discriminatedUnion('type', [
     deviceId: z.string().min(1),
     cols: z.number().int().positive(),
     rows: z.number().int().positive(),
+  }),
+  z.object({
+    type: z.literal('ws:terminal.exit'),
+    ptyId: z.string().min(1),
+    deviceId: z.string().min(1),
+    exitCode: z.number().int(),
   }),
 ]);
 export type WsClientMessage = z.infer<typeof WsClientMessageSchema>;

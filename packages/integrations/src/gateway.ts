@@ -21,6 +21,7 @@ import {
 } from './github-cli.js';
 import { McpClientHost, type McpClientHostOptions } from './mcp-host.js';
 import {
+  DEFAULT_RELEASE_REPO,
   ReleaseManager,
   type ReleaseManagerOptions,
 } from './release-manager.js';
@@ -40,6 +41,7 @@ const DEFAULT_RELEASE_STATE: ReleaseState = {
   phase: null,
   keptVersions: [],
   releases: [],
+  repo: DEFAULT_RELEASE_REPO,
   devBuild: {
     ver: '0.1.0-dev',
     branch: 'main',
@@ -77,6 +79,7 @@ function resolveApprovalActionForInvocation(req: IntegrationInvocation): string 
     switch (action) {
       case 'check':
       case 'can_update':
+      case 'download':
       case 'status':
         return 'read';
       case 'apply':
@@ -351,6 +354,32 @@ export class DefaultIntegrationsGateway implements IntegrationsGateway {
           ok: true,
           data: this.releaseManager.canUpdateNow(activeSessions, settings, { force }),
         };
+      }
+      case 'download': {
+        if (typeof args.updatesDir !== 'string' || !args.updatesDir.trim()) {
+          return { ok: false, error: 'download 需要 updatesDir' };
+        }
+        try {
+          const res = await this.releaseManager.downloadUpdate({
+            updatesDir: args.updatesDir,
+            downloadUrl: typeof args.downloadUrl === 'string' ? args.downloadUrl : undefined,
+            tag: typeof args.tag === 'string' ? args.tag : undefined,
+            assetName: typeof args.assetName === 'string' ? args.assetName : undefined,
+            expectedSha256:
+              typeof args.expectedSha256 === 'string' ? args.expectedSha256 : undefined,
+            downloadMirror:
+              typeof args.downloadMirror === 'string'
+                ? args.downloadMirror
+                : settings.release.downloadMirror,
+            token: typeof args.token === 'string' ? args.token : undefined,
+          });
+          return { ok: true, data: res };
+        } catch (err) {
+          return {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
       }
       case 'apply': {
         const targetVersion =

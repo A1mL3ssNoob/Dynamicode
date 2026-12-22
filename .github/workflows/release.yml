@@ -15,7 +15,7 @@ on:
           - stable
           - beta
       tag:
-        description: Version tag (e.g. v0.1.0)
+        description: Version tag (e.g. v0.1.9)
         required: false
         type: string
 
@@ -68,6 +68,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
+      - name: Setup Bun (for incremental hot-update bundle)
+        if: matrix.target == 'linux-x64'
+        uses: oven-sh/setup-bun@v2
       - uses: actions/cache@v4
         with:
           path: .pnpm-store
@@ -104,6 +107,11 @@ jobs:
             tar -czf "release-artifacts/$ARCHIVE_NAME" -C release-staging "dynamicode-${{ matrix.target }}"
           fi
           (cd release-artifacts && sha256sum "$ARCHIVE_NAME" > "${ARCHIVE_NAME}.sha256")
+          if [ "${{ matrix.target }}" = "linux-x64" ]; then
+            VERSION="$(jq -r .version package.json)"
+            node apps/desktop/scripts/build-hot-bundle.mjs --out-dir release-artifacts --version "$VERSION"
+            (cd release-artifacts && sha256sum "dynamicode-v${VERSION}-hot.tar.gz" > "dynamicode-v${VERSION}-hot.tar.gz.sha256")
+          fi
 
       - name: Upload service artifacts
         uses: actions/upload-artifact@v4
@@ -115,6 +123,9 @@ jobs:
     name: Package Tauri v2 Desktop (${{ matrix.target }})
     needs: verify
     runs-on: ${{ matrix.os }}
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_NET_RETRY: "5"
     strategy:
       fail-fast: false
       matrix:
@@ -146,7 +157,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
+          sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev \
             build-essential \
             curl \
@@ -160,14 +171,19 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - name: Setup Bun (for bundled sidecar binary)
+        uses: oven-sh/setup-bun@v2
+
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/desktop/src-tauri -> target
+          cache-on-failure: true
 
-      - name: Install workspace & desktop CLI dependencies
+      - name: Install workspace, build packages, and compile bundled sidecar
         run: |
           pnpm install --frozen-lockfile
-          pnpm --filter @dynamic/web... build
+          pnpm build
+          node apps/desktop/scripts/build-sidecar.mjs
           pnpm --dir apps/desktop install --frozen-lockfile
 
       - name: Generate platform icons from icon.svg
@@ -178,6 +194,7 @@ jobs:
         env:
           CI: "true"
           NO_STRIP: "true"
+          DYNAMIC_BUILD_TAG: ${{ inputs.tag || github.ref_name }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}

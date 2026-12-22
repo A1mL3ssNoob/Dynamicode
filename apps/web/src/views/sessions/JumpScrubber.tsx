@@ -25,10 +25,12 @@ export const JumpScrubber: React.FC<JumpScrubberProps> = ({
     if (!sc || userInputs.length < 2) return;
 
     const updateActive = () => {
+      const scRect = sc.getBoundingClientRect();
       const msgs = Array.from(sc.querySelectorAll<HTMLElement>('.tr-user[data-u]'));
       let cur = 0;
       msgs.forEach((m, i) => {
-        if (m.offsetTop <= sc.scrollTop + 80) cur = i;
+        const relTop = sc.scrollTop + (m.getBoundingClientRect().top - scRect.top);
+        if (relTop <= sc.scrollTop + 80) cur = i;
       });
       setActiveIdx(cur);
     };
@@ -45,7 +47,9 @@ export const JumpScrubber: React.FC<JumpScrubberProps> = ({
     if (!sc) return;
     const target = sc.querySelector<HTMLElement>(`.tr-user[data-u="${index}"]`);
     if (!target) return;
-    sc.scrollTo({ top: Math.max(0, target.offsetTop - 16), behavior: 'smooth' });
+    const scRect = sc.getBoundingClientRect();
+    const targetTop = sc.scrollTop + (target.getBoundingClientRect().top - scRect.top) - 16;
+    sc.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
     target.classList.remove('flash');
     void target.offsetWidth;
     target.classList.add('flash');

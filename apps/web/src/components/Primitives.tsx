@@ -1,6 +1,8 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import type { ReasoningEffort } from '@dynamic/protocol';
 import { Icon, type IconName } from './Icons';
+import { useApp } from '../store/AppContext';
 import type {
   ModelDescriptor,
   PopoverAnchor,
@@ -349,7 +351,100 @@ export const MainHeader: React.FC<MainHeaderProps> = ({
   </div>
 );
 
+/* --------------------------------------------------- reasoning effort picker */
+export const EFFORT_LABELS: Record<ReasoningEffort, string> = {
+  none: '关闭',
+  low: '低',
+  medium: '中',
+  high: '高',
+  xhigh: '超高',
+  max: '最大',
+};
+
+const DEFAULT_SUPPORTED_EFFORTS: ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh'];
+
+export interface EffortPickerProps {
+  value?: ReasoningEffort;
+  supported?: ReasoningEffort[];
+  onChange: (effort: ReasoningEffort) => void;
+  compact?: boolean;
+  disabled?: boolean;
+  className?: string;
+}
+
+/**
+ * Compact Apple-style reasoning effort selector showing only supported levels
+ * for the selected model.
+ */
+export const EffortPicker: React.FC<EffortPickerProps> = ({
+  value,
+  supported,
+  onChange,
+  compact = false,
+  disabled = false,
+  className = '',
+}) => {
+  const levels = supported && supported.length > 0 ? supported : DEFAULT_SUPPORTED_EFFORTS;
+  const active = value && levels.includes(value) ? value : levels[Math.min(2, levels.length - 1)];
+
+  return (
+    <div
+      className={`effort-picker ${compact ? 'compact' : ''} ${disabled ? 'disabled' : ''} ${className}`.trim()}
+      role="radiogroup"
+      aria-label="思考深度"
+    >
+      {levels.map((level) => (
+        <button
+          key={level}
+          type="button"
+          role="radio"
+          aria-checked={active === level}
+          disabled={disabled}
+          className={active === level ? 'on' : ''}
+          onClick={() => onChange(level)}
+        >
+          {EFFORT_LABELS[level] ?? level}
+        </button>
+      ))}
+    </div>
+  );
+};
+
 /* -------------------------------------------------- vendor model picker */
+const VENDOR_TO_AGENT: Record<string, string> = {
+  anthropic: 'claude',
+  openai: 'codex',
+  google: 'antigravity',
+  antigravity: 'antigravity',
+};
+
+function resolveModelAgent(model: ModelDescriptor): string {
+  const explicit = (model as ModelDescriptor & { cliProvider?: string }).cliProvider;
+  if (explicit) return explicit;
+  return VENDOR_TO_AGENT[model.vendor] ?? model.vendor;
+}
+
+function useHiddenSettings(
+  propHiddenAgents?: string[],
+  propHiddenModels?: string[],
+): { hiddenAgents: Set<string>; hiddenModels: Set<string>; snapshotModels: ModelDescriptor[] } {
+  let ctxSnapshot: { settings?: { hiddenAgents?: string[]; hiddenModels?: string[] }; models?: ModelDescriptor[] } | null = null;
+  try {
+    const app = useApp();
+    ctxSnapshot = app.snapshot;
+  } catch {
+    ctxSnapshot = null;
+  }
+
+  const agents = propHiddenAgents ?? ctxSnapshot?.settings?.hiddenAgents ?? [];
+  const models = propHiddenModels ?? ctxSnapshot?.settings?.hiddenModels ?? [];
+  return {
+    hiddenAgents: new Set(agents),
+    hiddenModels: new Set(models),
+    snapshotModels: ctxSnapshot?.models ?? [],
+  };
+}
+
 export interface VendorModelPickerProps {
   value: string;
   onSelect: (modelId: string) => void;
@@ -358,12 +453,17 @@ export interface VendorModelPickerProps {
   headerLabel?: string;
   showAllOption?: boolean;
   allOptionLabel?: string;
+  includeHidden?: boolean;
+  hiddenAgents?: string[];
+  hiddenModels?: string[];
 }
 
 /**
  * 2-column vendor-left / models-right hover menu (blue dot on active vendor),
  * matching docs/00 §3.6 and Prototype/app/core.js `modelPicker()`.
  */
+const EMPTY_CLI_MODELS_HINT = '尚未登录任何 Coding Agent，请先前往「设置 → Coding Agent」登录';
+
 export const VendorModelPicker: React.FC<VendorModelPickerProps> = ({
   value,
   onSelect,
@@ -372,12 +472,36 @@ export const VendorModelPicker: React.FC<VendorModelPickerProps> = ({
   headerLabel,
   showAllOption = false,
   allOptionLabel = '全部模型',
+  includeHidden = false,
+  hiddenAgents: propHiddenAgents,
+  hiddenModels: propHiddenModels,
 }) => {
-  const activeModel = models.find((m) => m.id === value);
+  const { hiddenAgents, hiddenModels } = useHiddenSettings(propHiddenAgents, propHiddenModels);
+
+  const visibleModels = includeHidden
+    ? models
+    : models.filter((m) => {
+        if (m.id === value) return true; // Keep currently-selected model readable
+        const agent = resolveModelAgent(m);
+        if (hiddenAgents.has(agent) || hiddenAgents.has(m.vendor)) return false;
+        if (hiddenModels.has(m.id)) return false;
+        return true;
+      });
+
+  const visibleVendorIds = new Set(visibleModels.map((m) => m.vendor));
+  const visibleVendors = vendors.filter((v) => visibleVendorIds.has(v.id));
+
+  const activeModel = visibleModels.find((m) => m.id === value);
   const activeVendorId = activeModel?.vendor;
   const [hoveredVendor, setHoveredVendor] = useState<string>(
-    activeVendorId ?? vendors[0]?.id ?? '',
+    activeVendorId ?? visibleVendors[0]?.id ?? '',
   );
+
+  const effectiveHovered = visibleVendors.some((v) => v.id === hoveredVendor)
+    ? hoveredVendor
+    : (activeVendorId ?? visibleVendors[0]?.id ?? '');
+
+  const hasModels = visibleVendors.length > 0 && visibleModels.length > 0;
 
   return (
     <>
@@ -399,53 +523,66 @@ export const VendorModelPicker: React.FC<VendorModelPickerProps> = ({
           <div className="menu-sep" />
         </>
       )}
-      <div className="mp">
-        <div className="mp-v">
-          {vendors.map((v) => (
-            <button
-              key={v.id}
-              type="button"
-              className={`mp-vend ${hoveredVendor === v.id ? 'on' : ''}`}
-              onMouseEnter={() => setHoveredVendor(v.id)}
-              onClick={() => setHoveredVendor(v.id)}
-            >
-              <span className="grow ellipsis">{v.name}</span>
-              {activeVendorId === v.id && <span className="mp-dot" />}
-              <span className="muted" style={{ display: 'grid' }}>
-                <Icon name="right" size="xs" />
-              </span>
-            </button>
-          ))}
+      {!hasModels ? (
+        <div
+          className="muted"
+          style={{ padding: '12px 10px', fontSize: 13, lineHeight: 1.55, maxWidth: 260 }}
+        >
+          {EMPTY_CLI_MODELS_HINT}
         </div>
-        <div className="mp-m">
-          {vendors.map((v) => {
-            const vendorModels = models.filter((m) => m.vendor === v.id);
-            return (
-              <div
+      ) : (
+        <div className="mp">
+          <div className="mp-v">
+            {visibleVendors.map((v) => (
+              <button
                 key={v.id}
-                className={`mp-pane ${hoveredVendor === v.id ? 'on' : ''}`}
+                type="button"
+                className={`mp-vend ${effectiveHovered === v.id ? 'on' : ''}`}
+                onMouseEnter={() => setHoveredVendor(v.id)}
+                onClick={() => setHoveredVendor(v.id)}
               >
-                {vendorModels.map((m) => (
-                  <button
-                    key={m.id}
-                    type="button"
-                    className="menu-item"
-                    onClick={() => onSelect(m.id)}
-                  >
-                    <span className="grow ellipsis">{m.name}</span>
-                    {m.note && <span className="sub">{m.note}</span>}
-                    {value === m.id && (
-                      <span className="check">
-                        <Icon name="check" size="sm" />
-                      </span>
-                    )}
-                  </button>
-                ))}
-              </div>
-            );
-          })}
+                <span className="grow ellipsis">{v.name}</span>
+                {activeVendorId === v.id && <span className="mp-dot" />}
+                <span className="muted" style={{ display: 'grid' }}>
+                  <Icon name="right" size="xs" />
+                </span>
+              </button>
+            ))}
+          </div>
+          <div className="mp-m">
+            {visibleVendors.map((v) => {
+              const vendorModels = visibleModels.filter((m) => m.vendor === v.id);
+              return (
+                <div
+                  key={v.id}
+                  className={`mp-pane ${effectiveHovered === v.id ? 'on' : ''}`}
+                >
+                  {vendorModels.map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      className="menu-item"
+                      onClick={() => onSelect(m.id)}
+                    >
+                      <span className="mp-name ellipsis" title={m.name}>{m.name}</span>
+                      {m.note && (
+                        <span className="sub mp-note" title={m.note}>
+                          {m.note}
+                        </span>
+                      )}
+                      {value === m.id && (
+                        <span className="check">
+                          <Icon name="check" size="sm" />
+                        </span>
+                      )}
+                    </button>
+                  ))}
+                </div>
+              );
+            })}
+          </div>
         </div>
-      </div>
+      )}
     </>
   );
 };
@@ -456,6 +593,9 @@ export interface RankModelPickerProps {
   goal: 'strongest' | 'balanced' | 'best' | 'value';
   rankData: RankModelData;
   onSelect: (modelIdOrAuto: string) => void;
+  includeHidden?: boolean;
+  hiddenAgents?: string[];
+  hiddenModels?: string[];
 }
 
 function fmtCost(c: number): string {
@@ -471,16 +611,54 @@ export const RankModelPicker: React.FC<RankModelPickerProps> = ({
   goal,
   rankData,
   onSelect,
+  includeHidden = false,
+  hiddenAgents: propHiddenAgents,
+  hiddenModels: propHiddenModels,
 }) => {
+  const { hiddenAgents, hiddenModels, snapshotModels } = useHiddenSettings(
+    propHiddenAgents,
+    propHiddenModels,
+  );
+  const modelById = new Map(snapshotModels.map((m) => [m.id, m]));
+
+  const isVisibleRankEntry = (modelId: string): boolean => {
+    if (includeHidden || modelId === value) return true;
+    if (hiddenModels.has(modelId)) return false;
+    const def = modelById.get(modelId);
+    if (def) {
+      const agent = resolveModelAgent(def);
+      if (hiddenAgents.has(agent) || hiddenAgents.has(def.vendor)) return false;
+    }
+    return true;
+  };
+
+  const visibleCap = rankData.cap.filter((r) => isVisibleRankEntry(r.modelId));
+  const visiblePar = rankData.par.filter((r) => isVisibleRankEntry(r.modelId));
   const isStrongest = goal === 'strongest' || goal === 'best';
   const [tab, setTab] = useState<'cap' | 'par'>(isStrongest ? 'cap' : 'par');
-  const frontier = rankData.par.filter((r) => r.layer === 1);
-  const rest = rankData.par.filter((r) => r.layer > 1);
+  const frontier = visiblePar.filter((r) => r.layer === 1);
+  const rest = visiblePar.filter((r) => r.layer > 1);
+  const autoPick = isVisibleRankEntry(rankData.pick?.modelId ?? '')
+    ? rankData.pick
+    : (isStrongest ? visibleCap[0] : frontier[0] ?? visiblePar[0]);
+
+  if (visibleCap.length === 0 && visiblePar.length === 0) {
+    return (
+      <div
+        className="muted"
+        style={{ padding: '12px 10px', fontSize: 13, lineHeight: 1.55, maxWidth: 280 }}
+      >
+        {EMPTY_CLI_MODELS_HINT}
+      </div>
+    );
+  }
 
   return (
     <>
       <button type="button" className="menu-item" onClick={() => onSelect('auto')}>
-        <span className="grow ellipsis">自动 · {rankData.pick.modelName}</span>
+        <span className="grow ellipsis">
+          自动{autoPick?.modelName ? ` · ${autoPick.modelName}` : ''}
+        </span>
         <span className="sub">{isStrongest ? '能力第 1' : '前沿里最划算'}</span>
         {value === 'auto' && (
           <span className="check">
@@ -515,7 +693,7 @@ export const RankModelPicker: React.FC<RankModelPickerProps> = ({
       </div>
 
       <div className={`rp-pane ${tab === 'cap' ? 'on' : ''}`}>
-        {rankData.cap.map((r, i) => (
+        {visibleCap.map((r, i) => (
           <button
             key={r.modelId}
             type="button"

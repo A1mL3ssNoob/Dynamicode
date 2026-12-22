@@ -137,6 +137,9 @@
     border-left: 0;
     border-top: 0.5px solid var(--border);
   }
+  .menu:has(.mp) {
+    width: min(360px, calc(100vw - 16px));
+  }
   .mp {
     flex-direction: column;
   }
@@ -151,6 +154,8 @@
   }
   .mp-m {
     width: 100%;
+    min-width: 0;
+    max-width: none;
   }
 }
 

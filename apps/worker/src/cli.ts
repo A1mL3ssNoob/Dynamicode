@@ -90,8 +90,11 @@ async function main(): Promise<void> {
   console.log(
     `[worker] Started "${discovered.device.name}" (id=${discovered.device.id}, os=${discovered.device.os}/${discovered.device.arch}, tailscale=${discovered.tailscaleIp ?? 'none'})`,
   );
+  const authedAccounts = discovered.cliAccounts
+    .filter((a) => a.authenticated)
+    .map((a) => `${a.provider}${a.accountLabel ? `(${a.accountLabel})` : ''}${a.planTier ? `[${a.planTier}]` : ''}`);
   console.log(
-    `[worker] Hub=${daemon.hubUrl} | CLIs=[${discovered.device.cliProviders.join(', ') || 'none'}] | Tools=[${discovered.device.tools.join(', ')}]`,
+    `[worker] Hub=${daemon.hubUrl} | AuthenticatedCLIs=[${authedAccounts.join(', ') || 'none'}] | Tools=[${discovered.device.tools.join(', ')}]`,
   );
 
   let shuttingDown = false;

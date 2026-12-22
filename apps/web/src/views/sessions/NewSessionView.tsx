@@ -1,18 +1,23 @@
 import React, { useState } from 'react';
-import type { WorkspaceSnapshot } from '@dynamic/protocol';
+import type { MessageAttachment, ReasoningEffort, WorkspaceSnapshot } from '@dynamic/protocol';
 import { DynamicLogo, Icon } from '../../components/Icons';
 import {
+  EffortPicker,
   MainHeader,
   ModalShell,
   PopoverMenuItem,
   SelectButton,
   VendorModelPicker,
 } from '../../components/Primitives';
+import { formatElapsed, useElapsedMs, WaitingDots } from '../../components/TurnStatusPill';
 import { useApp } from '../../store/AppContext';
 import type { AppContextValue, ModalState } from '../../types/view-context';
 import { ChatComposer } from '../chat/ChatComposer';
 import { getProjectById } from '../chat/chatHelpers';
+import { basenameOfPath, pickLocalDirectory } from '../chat/MessageAttachments';
 import {
+  clampEffort,
+  getVisibleModels,
   NEW_SESSION_QUICK_PROMPTS,
   patchSessionUiState,
   useSessionUiState,
@@ -52,33 +57,108 @@ export const NewSessionView: React.FC<NewSessionViewProps> = ({ snapshot }) => {
   } = useApp();
   const ui = useSessionUiState();
   const [submitting, setSubmitting] = useState(false);
+  const [submitStartedAt, setSubmitStartedAt] = useState<number | undefined>(undefined);
+  const [createError, setCreateError] = useState<string | null>(null);
+  const [lastPrompt, setLastPrompt] = useState<string>('');
+  const [lastAttachments, setLastAttachments] = useState<MessageAttachment[] | undefined>(
+    undefined,
+  );
 
   const selectedProj = ui.newSessionProject
     ? getProjectById(ui.newSessionProject, snapshot)
     : snapshot.projects[0];
+  const effectiveCwd = ui.newSessionCwd || selectedProj?.localPath || '';
   const onlineDevices = snapshot.devices.filter((d) => d.status !== 'offline');
   const selectedDev =
     onlineDevices.find((d) => d.id === ui.newSessionDevice) ??
     onlineDevices[0] ??
     snapshot.devices[0];
-  const selectedModelId = ui.newSessionModel || models[0]?.id || 'sonnet';
+  const availableModels = getVisibleModels(snapshot);
+  const hasModels = availableModels.length > 0;
+  const fallbackModelId =
+    (snapshot.settings.mainModel &&
+      availableModels.some((m) => m.id === snapshot.settings.mainModel)
+      ? snapshot.settings.mainModel
+      : availableModels[0]?.id) || '';
+  const selectedModelId =
+    ui.newSessionModel && availableModels.some((m) => m.id === ui.newSessionModel)
+      ? ui.newSessionModel
+      : fallbackModelId;
+  const selectedModel = availableModels.find((m) => m.id === selectedModelId);
+  const activeEffort = clampEffort(
+    ui.newSessionEffort ?? snapshot.settings.mainEffort ?? 'medium',
+    selectedModel?.supportedEfforts,
+  );
 
-  const handleLaunch = async (prompt: string) => {
-    if (submitting) return;
+  const handleLaunch = async (prompt: string, attachments?: MessageAttachment[]) => {
+    if (submitting || !hasModels || !selectedModelId) return;
+    setCreateError(null);
+    setLastPrompt(prompt);
+    setLastAttachments(attachments);
+    setSubmitStartedAt(Date.now());
     setSubmitting(true);
-    const res = await dispatchAction<{ id?: string; sessionId?: string }>('session.create', {
-      prompt,
-      model: selectedModelId,
-      device: selectedDev?.id ?? 'local',
-      project: selectedProj?.id,
-    });
-    setSubmitting(false);
-    if (res.ok) {
-      const sid = res.data?.id ?? res.data?.sessionId;
-      if (sid) navigate(`#/sessions/${sid}`);
-      else navigate('#/sessions');
-      if (!res.toast) showToast('已启动新会话');
+    try {
+      const res = await dispatchAction<{ id?: string; sessionId?: string }>('session.create', {
+        prompt,
+        model: selectedModelId,
+        effort: activeEffort,
+        device: selectedDev?.id ?? 'local',
+        project: selectedProj?.id,
+        ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
+        ...(attachments && attachments.length > 0 ? { attachments } : {}),
+      });
+      if (res.ok) {
+        const sid = res.data?.id ?? res.data?.sessionId;
+        if (sid) navigate(`#/sessions/${sid}`);
+        else navigate('#/sessions');
+        if (!res.toast) showToast('已启动新会话');
+      } else {
+        setCreateError(res.error || '创建会话失败，请检查引擎连接或 Coding Agent 状态');
+      }
+    } finally {
+      setSubmitting(false);
     }
+  };
+
+  const openCwdPicker = (el: HTMLElement) => {
+    openMenu('nsCwd', el, undefined, (close) => (
+      <>
+        {effectiveCwd && (
+          <>
+            <div className="menu-label mono ellipsis" title={effectiveCwd}>
+              {effectiveCwd}
+            </div>
+            <div className="menu-sep" />
+          </>
+        )}
+        <PopoverMenuItem
+          icon="folder"
+          label="选择本地文件夹…"
+          onClick={async () => {
+            close();
+            try {
+              const res = await pickLocalDirectory(effectiveCwd || undefined);
+              if (res.ok && res.path) {
+                patchSessionUiState({ newSessionCwd: res.path });
+              } else if (!res.cancelled && res.error) {
+                showToast(res.error);
+              }
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : '打开文件夹选择器失败');
+            }
+          }}
+        />
+        <PopoverMenuItem
+          icon="minus"
+          label="使用默认目录"
+          checked={!ui.newSessionCwd}
+          onClick={() => {
+            patchSessionUiState({ newSessionCwd: '' });
+            close();
+          }}
+        />
+      </>
+    ));
   };
 
   const openProjectPicker = (el: HTMLElement) => {
@@ -148,17 +228,36 @@ export const NewSessionView: React.FC<NewSessionViewProps> = ({ snapshot }) => {
   };
 
   const openModelPicker = (el: HTMLElement) => {
-    openMenu('nsModel', el, undefined, (close) => (
-      <VendorModelPicker
-        value={selectedModelId}
-        vendors={vendors}
-        models={models}
-        onSelect={(modelId) => {
-          patchSessionUiState({ newSessionModel: modelId });
-          close();
-        }}
-      />
-    ));
+    openMenu('nsModel', el, undefined, (close) =>
+      hasModels ? (
+        <VendorModelPicker
+          value={selectedModelId}
+          vendors={vendors}
+          models={availableModels}
+          onSelect={(modelId) => {
+            const nextModel = availableModels.find((m) => m.id === modelId);
+            const nextEffort = clampEffort(activeEffort, nextModel?.supportedEfforts);
+            patchSessionUiState({
+              newSessionModel: modelId,
+              newSessionEffort: nextEffort,
+            });
+            close();
+          }}
+        />
+      ) : (
+        <>
+          <div className="menu-label">暂无可用模型</div>
+          <PopoverMenuItem
+            icon="user"
+            label="请先登录至少一个 Coding Agent"
+            onClick={() => {
+              close();
+              navigate('#/settings/account');
+            }}
+          />
+        </>
+      ),
+    );
   };
 
   return (
@@ -180,21 +279,97 @@ export const NewSessionView: React.FC<NewSessionViewProps> = ({ snapshot }) => {
           {timeGreeting()}，今天想做什么？
         </h1>
 
+        {!hasModels && (
+          <div
+            className="card row"
+            style={{
+              maxWidth: 760,
+              width: '100%',
+              padding: '10px 14px',
+              gap: 10,
+            }}
+          >
+            <span style={{ color: 'var(--warn)', display: 'grid' }}>
+              <Icon name="alert" size="sm" />
+            </span>
+            <span className="grow" style={{ fontSize: 14 }}>
+              尚未检测到已登录的 Coding Agent，请先前往「设置 → Coding Agent」登录。
+            </span>
+            <button
+              type="button"
+              className="btn primary"
+              onClick={() => navigate('#/settings/account')}
+            >
+              前往设置
+            </button>
+          </div>
+        )}
+
+        {submitting && (
+          <div style={{ maxWidth: 760, width: '100%' }}>
+            <WaitingDots text="正在创建会话" />
+          </div>
+        )}
+
+        {createError && !submitting && (
+          <div
+            className="turn-pill"
+            style={{ maxWidth: 760, width: '100%' }}
+            role="alert"
+          >
+            <div className="turn-pill-row">
+              <span className="turn-pill-dot err" />
+              <span className="turn-pill-stage">启动会话失败</span>
+              <div className="grow" />
+              {(lastPrompt || (lastAttachments && lastAttachments.length > 0)) && (
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ height: 26, padding: '0 10px', fontSize: 12.5 }}
+                  onClick={() => void handleLaunch(lastPrompt, lastAttachments)}
+                >
+                  <Icon name="refresh" size="xs" />
+                  重试
+                </button>
+              )}
+              <button
+                type="button"
+                className="icon-btn"
+                style={{ width: 26, height: 26 }}
+                aria-label="关闭"
+                onClick={() => setCreateError(null)}
+              >
+                <Icon name="x" size="xs" />
+              </button>
+            </div>
+            <div className="turn-pill-sub err">{createError}</div>
+          </div>
+        )}
+
         <ChatComposer
           draftKey="newsess"
           inputId="cmp-newsess"
           rows={2}
-          disabled={submitting}
-          placeholder="描述要做的事，会直接开一个会话"
+          disabled={submitting || !hasModels || !selectedModelId}
+          placeholder={
+            hasModels
+              ? '描述要做的事，会直接开一个会话'
+              : '请先前往「设置 → Coding Agent」登录'
+          }
           onSend={handleLaunch}
-          barLeft={
+          renderBarLeft={({ openImagePicker, openFilePicker }) => (
             <>
               <button
                 type="button"
                 className="tool"
-                data-tip="添加"
+                data-tip="添加图片或文件"
                 aria-label="添加附件"
-                onClick={(e) => openMenu('attach', e.currentTarget)}
+                onClick={(e) =>
+                  openMenu('attach', e.currentTarget, {
+                    onPickImages: openImagePicker,
+                    onPickFiles: openFilePicker,
+                  })
+                }
               >
                 <Icon name="plus" size="sm" />
               </button>
@@ -202,8 +377,14 @@ export const NewSessionView: React.FC<NewSessionViewProps> = ({ snapshot }) => {
                 label={selectedProj?.name ?? '不绑定项目'}
                 onClick={(e) => openProjectPicker(e.currentTarget)}
               />
+              <SelectButton
+                leadingIcon="folder"
+                label={effectiveCwd ? basenameOfPath(effectiveCwd) : '默认目录'}
+                data-tip={effectiveCwd ? `工作目录：${effectiveCwd}` : '工作目录：默认目录'}
+                onClick={(e) => openCwdPicker(e.currentTarget)}
+              />
             </>
-          }
+          )}
           barRight={
             <>
               <SelectButton
@@ -211,9 +392,22 @@ export const NewSessionView: React.FC<NewSessionViewProps> = ({ snapshot }) => {
                 onClick={(e) => openDevicePicker(e.currentTarget)}
               />
               <SelectButton
-                label={getModelName(selectedModelId)}
+                label={
+                  selectedModelId
+                    ? getModelName(selectedModelId)
+                    : '未检测到可用模型'
+                }
                 onClick={(e) => openModelPicker(e.currentTarget)}
               />
+              {hasModels && (
+                <EffortPicker
+                  value={activeEffort}
+                  supported={selectedModel?.supportedEfforts}
+                  onChange={(next) => patchSessionUiState({ newSessionEffort: next })}
+                  compact
+                  disabled={!hasModels}
+                />
+              )}
             </>
           }
         />
@@ -262,12 +456,37 @@ export const NewSessionModal: React.FC<{ modal: ModalState; ctx: AppContextValue
   const [deviceId, setDeviceId] = useState(
     String(modal.data?.device ?? (ui.newSessionDevice || snapshot?.devices[0]?.id || 'local')),
   );
-  const [modelId, setModelId] = useState(
-    String(modal.data?.model ?? ui.newSessionModel ?? 'sonnet'),
+  const availableModels = snapshot ? getVisibleModels(snapshot) : [];
+  const hasModels = availableModels.length > 0;
+  const fallbackModalModel =
+    (snapshot?.settings.mainModel &&
+      availableModels.some((m) => m.id === snapshot.settings.mainModel)
+      ? snapshot.settings.mainModel
+      : availableModels[0]?.id) || '';
+  const initialModalModel = String(
+    modal.data?.model ??
+      (ui.newSessionModel && availableModels.some((m) => m.id === ui.newSessionModel)
+        ? ui.newSessionModel
+        : fallbackModalModel),
+  );
+  const [modelId, setModelId] = useState(initialModalModel);
+  const [effort, setEffort] = useState<ReasoningEffort>(
+    (modal.data?.effort as ReasoningEffort | undefined) ??
+      ui.newSessionEffort ??
+      snapshot?.settings.mainEffort ??
+      'medium',
   );
   const [submitting, setSubmitting] = useState(false);
+  const [submitStartedAt, setSubmitStartedAt] = useState<number | undefined>(undefined);
+  const [modalError, setModalError] = useState<string | null>(null);
+  const modalElapsedMs = useElapsedMs(submitting, submitStartedAt);
 
   if (!snapshot) return null;
+
+  const activeModelId =
+    modelId && availableModels.some((m) => m.id === modelId) ? modelId : fallbackModalModel;
+  const activeModel = availableModels.find((m) => m.id === activeModelId);
+  const activeEffort = clampEffort(effort, activeModel?.supportedEfforts);
 
   const selectedProj = projectId ? getProjectById(projectId, snapshot) : undefined;
   const onlineDevices = snapshot.devices.filter((d) => d.status !== 'offline');
@@ -275,20 +494,28 @@ export const NewSessionModal: React.FC<{ modal: ModalState; ctx: AppContextValue
 
   const handleSubmit = async () => {
     const trimmed = prompt.trim();
-    if (!trimmed || submitting) return;
+    if (!trimmed || submitting || !hasModels || !activeModelId) return;
+    setModalError(null);
+    setSubmitStartedAt(Date.now());
     setSubmitting(true);
-    const res = await dispatchAction<{ id?: string; sessionId?: string }>('session.create', {
-      prompt: trimmed,
-      model: modelId,
-      device: selectedDev?.id ?? deviceId,
-      project: selectedProj?.id,
-    });
-    setSubmitting(false);
-    if (res.ok) {
-      closeModal();
-      const sid = res.data?.id ?? res.data?.sessionId;
-      navigate(sid ? `#/sessions/${sid}` : '#/sessions');
-      if (!res.toast) showToast('已启动新会话');
+    try {
+      const res = await dispatchAction<{ id?: string; sessionId?: string }>('session.create', {
+        prompt: trimmed,
+        model: activeModelId,
+        effort: activeEffort,
+        device: selectedDev?.id ?? deviceId,
+        project: selectedProj?.id,
+      });
+      if (res.ok) {
+        closeModal();
+        const sid = res.data?.id ?? res.data?.sessionId;
+        navigate(sid ? `#/sessions/${sid}` : '#/sessions');
+        if (!res.toast) showToast('已启动新会话');
+      } else {
+        setModalError(res.error || '创建会话失败，请检查引擎连接或 Coding Agent 状态');
+      }
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -299,22 +526,66 @@ export const NewSessionModal: React.FC<{ modal: ModalState; ctx: AppContextValue
       onClose={closeModal}
       footer={
         <>
-          <button type="button" className="btn" onClick={closeModal}>
+          <button type="button" className="btn" disabled={submitting} onClick={closeModal}>
             取消
           </button>
           <button
             type="button"
             className="btn primary"
-            disabled={!prompt.trim() || submitting}
+            disabled={!prompt.trim() || submitting || !hasModels || !activeModelId}
             onClick={() => void handleSubmit()}
           >
-            直接开启会话
+            {submitting
+              ? `正在创建会话… ${formatElapsed(modalElapsedMs)}`
+              : '直接开启会话'}
           </button>
         </>
       }
     >
+      {modalError && !submitting && (
+        <div className="turn-pill" style={{ marginBottom: 12 }} role="alert">
+          <div className="turn-pill-row">
+            <span className="turn-pill-dot err" />
+            <span className="turn-pill-stage">启动会话失败</span>
+            <div className="grow" />
+            <button
+              type="button"
+              className="btn"
+              style={{ height: 26, padding: '0 10px', fontSize: 12.5 }}
+              onClick={() => void handleSubmit()}
+            >
+              <Icon name="refresh" size="xs" />
+              重试
+            </button>
+          </div>
+          <div className="turn-pill-sub err">{modalError}</div>
+        </div>
+      )}
+      {!hasModels && (
+        <div
+          className="card row"
+          style={{ padding: '10px 12px', gap: 8, marginBottom: 12 }}
+        >
+          <span style={{ color: 'var(--warn)', display: 'grid' }}>
+            <Icon name="alert" size="sm" />
+          </span>
+          <span className="grow" style={{ fontSize: 13.5 }}>
+            请先登录至少一个 Coding Agent
+          </span>
+          <button
+            type="button"
+            className="btn primary"
+            onClick={() => {
+              closeModal();
+              navigate('#/settings/account');
+            }}
+          >
+            前往登录
+          </button>
+        </div>
+      )}
       <div className="field">
-        <label htmlFor="ns-modal-prompt">任务描述（绕过主 Bot 直接启动 CLI 会话）</label>
+        <label htmlFor="ns-modal-prompt">任务描述（绕过主 Bot 直接启动会话）</label>
         <textarea
           id="ns-modal-prompt"
           className="input"
@@ -396,21 +667,44 @@ export const NewSessionModal: React.FC<{ modal: ModalState; ctx: AppContextValue
 
         <SelectButton
           boxed
-          label={getModelName(modelId)}
+          label={activeModelId ? getModelName(activeModelId) : '未检测到可用模型'}
           onClick={(e) =>
-            openMenu('nsModalModel', e.currentTarget, undefined, (close) => (
-              <VendorModelPicker
-                value={modelId}
-                vendors={vendors}
-                models={models}
-                onSelect={(nextModel) => {
-                  setModelId(nextModel);
-                  close();
-                }}
-              />
-            ))
+            openMenu('nsModalModel', e.currentTarget, undefined, (close) =>
+              hasModels ? (
+                <VendorModelPicker
+                  value={activeModelId}
+                  vendors={vendors}
+                  models={availableModels}
+                  onSelect={(nextModel) => {
+                    setModelId(nextModel);
+                    const nextModelDef = availableModels.find((m) => m.id === nextModel);
+                    setEffort(clampEffort(activeEffort, nextModelDef?.supportedEfforts));
+                    close();
+                  }}
+                />
+              ) : (
+                <PopoverMenuItem
+                  icon="user"
+                  label="请先登录至少一个 Coding Agent"
+                  onClick={() => {
+                    close();
+                    closeModal();
+                    navigate('#/settings/account');
+                  }}
+                />
+              ),
+            )
           }
         />
+
+        {hasModels && (
+          <EffortPicker
+            value={activeEffort}
+            supported={activeModel?.supportedEfforts}
+            onChange={setEffort}
+            compact
+          />
+        )}
       </div>
     </ModalShell>
   );

@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
 import { DEFAULT_ORCHESTRATION_GUIDE } from '@dynamic/protocol';
-import { Icon, type IconName } from '../../components/Icons';
+import { apiClient } from '../../api/client';
+import { GitHubRepoPicker } from '../../components/GitHubRepoPicker';
+import { Icon } from '../../components/Icons';
 import { ModalShell, StatusBadge } from '../../components/Primitives';
 import { registerModal } from '../registry';
 import type { AppContextValue, ModalState } from '../../types/view-context';
@@ -86,6 +88,24 @@ const IntDetailModalBody: React.FC<{ modal: ModalState; ctx: AppContextValue }> 
       onClose={ctx.closeModal}
       footer={
         <>
+          {item.cat === 'mcp' && (
+            <button
+              type="button"
+              className="btn danger ghost"
+              onClick={async () => {
+                const res = await ctx.dispatchAction('integration.remove', {
+                  id: item.id,
+                });
+                if (res.ok && !res.toast) {
+                  ctx.showToast(`已移除 ${item.name}`);
+                }
+                ctx.closeModal();
+              }}
+            >
+              删除
+            </button>
+          )}
+          <div className="grow" />
           <button
             type="button"
             className={`btn ${item.on ? 'danger ghost' : 'primary'}`}
@@ -144,44 +164,12 @@ const IntDetailModalBody: React.FC<{ modal: ModalState; ctx: AppContextValue }> 
   );
 };
 
-/* ----------------------------------------- Connect Integration / MCP Modal */
-interface SuggestedInt {
-  name: string;
-  icon: IconName;
-  desc: string;
-  cat: 'cli' | 'mcp' | 'hook' | 'ci';
-  where: string[];
-}
-
-const SUGGESTED_INTEGRATIONS: SuggestedInt[] = [
-  { name: 'App Store Connect', icon: 'phone', desc: 'TestFlight 与上架', cat: 'mcp', where: ['审核状态', 'TestFlight'] },
-  { name: 'Google Play Console', icon: 'phone', desc: '内测与上架', cat: 'mcp', where: ['内测发布'] },
-  { name: 'Supabase', icon: 'package', desc: '数据库 · 只读', cat: 'mcp', where: ['数据库', '只读'] },
-  { name: 'Cloudflare', icon: 'zap', desc: '部署与 DNS 回调', cat: 'hook', where: ['部署回调'] },
-  { name: 'Datadog', icon: 'alert', desc: '日志与告警监控', cat: 'mcp', where: ['监控', '告警'] },
-];
-
+/* ----------------------------------------- Connect MCP Server Modal */
 const ConnectIntegrationModalBody: React.FC<{ ctx: AppContextValue }> = ({ ctx }) => {
-  const [mode, setMode] = useState<'list' | 'mcp'>('list');
   const [mcpName, setMcpName] = useState('');
   const [mcpEndpoint, setMcpEndpoint] = useState('');
   const [mcpScope, setMcpScope] = useState('只读');
   const [busy, setBusy] = useState(false);
-
-  const connectPreset = async (preset: SuggestedInt) => {
-    setBusy(true);
-    const res = await ctx.dispatchAction('integration.add', {
-      name: preset.name,
-      cat: preset.cat,
-      icon: preset.icon,
-      where: preset.where,
-    });
-    setBusy(false);
-    if (res.ok && !res.toast) {
-      ctx.showToast(`${preset.name} 已连接`);
-    }
-    ctx.closeModal();
-  };
 
   const connectCustomMcp = async () => {
     const trimmed = mcpName.trim();
@@ -197,7 +185,7 @@ const ConnectIntegrationModalBody: React.FC<{ ctx: AppContextValue }> = ({ ctx }
     });
     setBusy(false);
     if (res.ok && !res.toast) {
-      ctx.showToast(`MCP 服务器「${trimmed}」已添加`);
+      ctx.showToast(`MCP 工具服务器「${trimmed}」已添加`);
     }
     ctx.closeModal();
   };
@@ -205,95 +193,58 @@ const ConnectIntegrationModalBody: React.FC<{ ctx: AppContextValue }> = ({ ctx }
   return (
     <ModalShell
       open
-      title={mode === 'mcp' ? '添加自定义 MCP Server' : '添加集成 / MCP Server'}
+      title="添加 MCP Server"
       onClose={ctx.closeModal}
       footer={
-        mode === 'mcp' ? (
-          <>
-            <button type="button" className="btn ghost" onClick={() => setMode('list')}>
-              返回列表
-            </button>
-            <div className="grow" />
-            <button type="button" className="btn" onClick={ctx.closeModal}>
-              取消
-            </button>
-            <button
-              type="button"
-              className="btn primary"
-              disabled={!mcpName.trim() || busy}
-              onClick={() => void connectCustomMcp()}
-            >
-              添加服务器
-            </button>
-          </>
-        ) : undefined
+        <>
+          <button type="button" className="btn" onClick={ctx.closeModal}>
+            取消
+          </button>
+          <button
+            type="button"
+            className="btn primary"
+            disabled={!mcpName.trim() || busy}
+            onClick={() => void connectCustomMcp()}
+          >
+            添加服务器
+          </button>
+        </>
       }
     >
-      {mode === 'list' ? (
-        <div className="rows">
-          {SUGGESTED_INTEGRATIONS.map((item) => (
-            <div key={item.name} className="r">
-              <div className="tile" style={{ width: 34, height: 34 }}>
-                <Icon name={item.icon} size="sm" />
-              </div>
-              <span className="lbl">{item.name}</span>
-              <span className="muted">{item.desc}</span>
-              <button
-                type="button"
-                className="btn"
-                disabled={busy}
-                onClick={() => void connectPreset(item)}
-              >
-                连接
-              </button>
-            </div>
-          ))}
-          <div className="r">
-            <div className="tile" style={{ width: 34, height: 34 }}>
-              <Icon name="component" size="sm" />
-            </div>
-            <span className="lbl">自定义 MCP Server</span>
-            <span className="muted">填写命令或 SSE/HTTP 地址</span>
-            <button type="button" className="btn primary" onClick={() => setMode('mcp')}>
-              配置
-            </button>
-          </div>
-        </div>
-      ) : (
-        <>
-          <div className="field">
-            <label htmlFor="mcp-name">服务器名称</label>
-            <input
-              id="mcp-name"
-              className="input"
-              autoFocus
-              value={mcpName}
-              onChange={(e) => setMcpName(e.target.value)}
-              placeholder="例如：Linear MCP / 内部监控"
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="mcp-endpoint">启动命令或远程地址</label>
-            <input
-              id="mcp-endpoint"
-              className="input mono"
-              value={mcpEndpoint}
-              onChange={(e) => setMcpEndpoint(e.target.value)}
-              placeholder="npx -y @modelcontextprotocol/server-postgres 或 https://..."
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="mcp-scope">权限标记</label>
-            <input
-              id="mcp-scope"
-              className="input"
-              value={mcpScope}
-              onChange={(e) => setMcpScope(e.target.value)}
-              placeholder="例如：只读 / 工单"
-            />
-          </div>
-        </>
-      )}
+      <p className="muted" style={{ margin: '0 0 14px', fontSize: 13.5, lineHeight: 1.55 }}>
+        接入外部工具服务器（如数据库、文档、设计稿、工单等），让 Coding Agent 在对话和任务中安全调用。
+      </p>
+      <div className="field">
+        <label htmlFor="mcp-name">服务器名称</label>
+        <input
+          id="mcp-name"
+          className="input"
+          autoFocus
+          value={mcpName}
+          onChange={(e) => setMcpName(e.target.value)}
+          placeholder="例如：Postgres 数据库 / Figma 设计稿 / Linear"
+        />
+      </div>
+      <div className="field">
+        <label htmlFor="mcp-endpoint">启动命令或远程地址</label>
+        <input
+          id="mcp-endpoint"
+          className="input mono"
+          value={mcpEndpoint}
+          onChange={(e) => setMcpEndpoint(e.target.value)}
+          placeholder="npx -y @modelcontextprotocol/server-postgres 或 https://..."
+        />
+      </div>
+      <div className="field">
+        <label htmlFor="mcp-scope">权限与用途标记</label>
+        <input
+          id="mcp-scope"
+          className="input"
+          value={mcpScope}
+          onChange={(e) => setMcpScope(e.target.value)}
+          placeholder="例如：只读 / 文档 / 工单"
+        />
+      </div>
     </ModalShell>
   );
 };
@@ -406,10 +357,53 @@ const ReleaseNotesModalBody: React.FC<{ modal: ModalState; ctx: AppContextValue 
 const SettingsNewProjectModalBody: React.FC<{ ctx: AppContextValue }> = ({ ctx }) => {
   const [name, setName] = useState('');
   const [repo, setRepo] = useState('');
+  const [localPath, setLocalPath] = useState('');
+  const [pickingDir, setPickingDir] = useState(false);
   const [ds, setDs] = useState<string>('');
   const [busy, setBusy] = useState(false);
 
   const designSystems = ctx.snapshot?.designSystems ?? [];
+
+  const handlePickDir = async () => {
+    if (pickingDir) return;
+    setPickingDir(true);
+    try {
+      const res = await apiClient.post<{
+        ok: boolean;
+        path?: string | null;
+        cancelled?: boolean;
+        detectedRepo?: string;
+        error?: string;
+      }>(
+        '/api/fs/pick-dir',
+        localPath.trim() ? { initialDir: localPath.trim() } : {},
+      );
+      if (!res.ok) {
+        ctx.showToast(res.error || '无法打开文件夹选择器，请手动输入路径');
+        return;
+      }
+      if (!res.cancelled && res.path) {
+        setLocalPath(res.path);
+        const detected = res.detectedRepo?.trim();
+        if (detected && !repo.trim()) {
+          setRepo(detected);
+          if (!name.trim() && detected.includes('/')) {
+            const seg = detected.split('/')[1];
+            if (seg) setName(seg);
+          }
+        } else if (!name.trim()) {
+          const base = res.path.replace(/[\\/]+$/, '').split(/[\\/]/).pop();
+          if (base) setName(base);
+        }
+      }
+    } catch (err) {
+      ctx.showToast(
+        err instanceof Error ? err.message : '无法打开文件夹选择器，请手动输入路径',
+      );
+    } finally {
+      setPickingDir(false);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -419,6 +413,7 @@ const SettingsNewProjectModalBody: React.FC<{ ctx: AppContextValue }> = ({ ctx }
     const res = await ctx.dispatchAction('project.create', {
       name: trimmed,
       repo: repo.trim() || null,
+      localPath: localPath.trim() || null,
       ds: ds || null,
     });
     setBusy(false);
@@ -462,14 +457,47 @@ const SettingsNewProjectModalBody: React.FC<{ ctx: AppContextValue }> = ({ ctx }
           />
         </div>
         <div className="field">
-          <label htmlFor="np-repo">代码仓库（可选）</label>
-          <input
-            id="np-repo"
-            className="input mono"
+          <label>代码仓库（可选）</label>
+          <GitHubRepoPicker
             value={repo}
-            onChange={(e) => setRepo(e.target.value)}
-            placeholder="例如：you/my-app（非代码项目留空即可）"
+            onChange={(next) => {
+              setRepo(next);
+              if (!name.trim() && next.includes('/')) {
+                const seg = next.split('/')[1];
+                if (seg) setName(seg);
+              }
+            }}
           />
+        </div>
+        <div className="field">
+          <label htmlFor="np-local-path">本地目录（可选）</label>
+          <div className="row" style={{ gap: 8 }}>
+            <input
+              id="np-local-path"
+              className="input mono grow"
+              value={localPath}
+              onChange={(e) => setLocalPath(e.target.value)}
+              placeholder="例如：D:\Dynamic"
+            />
+            <button
+              type="button"
+              className="btn"
+              disabled={pickingDir}
+              onClick={() => void handlePickDir()}
+            >
+              {pickingDir ? (
+                <>
+                  <span className="spinner" />
+                  选择中…
+                </>
+              ) : (
+                <>
+                  <Icon name="folder" size="xs" />
+                  选择文件夹
+                </>
+              )}
+            </button>
+          </div>
         </div>
         <div className="field">
           <label htmlFor="np-ds">设计规范（可选）</label>
@@ -493,6 +521,13 @@ const SettingsNewProjectModalBody: React.FC<{ ctx: AppContextValue }> = ({ ctx }
 };
 
 /* ------------------------------------------- Interactive Worker Terminal */
+interface TerminalEntry {
+  cmd: string;
+  stdout: string;
+  stderr: string;
+  exitCode?: number;
+}
+
 const WorkerTerminalModalBody: React.FC<{ modal: ModalState; ctx: AppContextValue }> = ({
   modal,
   ctx,
@@ -501,25 +536,9 @@ const WorkerTerminalModalBody: React.FC<{ modal: ModalState; ctx: AppContextValu
   const device = ctx.snapshot?.devices.find((d) => d.id === deviceId);
   const deviceLabel = device?.name ?? deviceId;
   const isWin = device?.os === 'windows';
-  const prompt = isWin ? `PS C:\\Users\\dev>` : `${deviceLabel} ~ %`;
+  const prompt = isWin ? `${deviceLabel} >` : `${deviceLabel} $`;
 
-  const [lines, setLines] = useState<Array<{ cmd: string; out: string; ok?: boolean }>>(() =>
-    ctx.snapshot?.mode === 'prototype'
-      ? [
-          {
-            cmd: 'git worktree list',
-            out: isWin
-              ? 'D:/Dynamic                a41c9e2 [main]\nD:/wt/t-140               3f19d0a [agent/t-140-paging]'
-              : '/Users/dev/app            a41c9e2 [main]\n/Users/dev/wt/t-139       8c2d1f0 [agent/t-139-login]',
-          },
-          {
-            cmd: 'claude --version',
-            out: '2.1.0 (Claude Code)',
-            ok: true,
-          },
-        ]
-      : [],
-  );
+  const [lines, setLines] = useState<TerminalEntry[]>([]);
   const [input, setInput] = useState('');
   const [running, setRunning] = useState(false);
 
@@ -527,7 +546,7 @@ const WorkerTerminalModalBody: React.FC<{ modal: ModalState; ctx: AppContextValu
     const cmd = input.trim();
     setInput('');
     if (!cmd) {
-      setLines((prev) => [...prev, { cmd: '', out: '' }]);
+      setLines((prev) => [...prev, { cmd: '', stdout: '', stderr: '' }]);
       return;
     }
     if (cmd === 'clear' || cmd === 'cls') {
@@ -535,34 +554,42 @@ const WorkerTerminalModalBody: React.FC<{ modal: ModalState; ctx: AppContextValu
       return;
     }
     setRunning(true);
-    let out = '';
+    let stdout = '';
+    let stderr = '';
+    let exitCode: number | undefined;
     try {
-      const res = await ctx.dispatchAction<{ stdout?: string; output?: string }>('device.exec', {
+      const res = await ctx.dispatchAction<{
+        stdout?: string;
+        stderr?: string;
+        exitCode?: number;
+        output?: string;
+      }>('device.exec', {
         deviceId,
         command: cmd,
       });
-      if (res.ok && res.data && (res.data.stdout || res.data.output)) {
-        out = res.data.stdout ?? res.data.output ?? '';
+      if (res.data) {
+        stdout = typeof res.data.stdout === 'string' ? res.data.stdout : '';
+        stderr = typeof res.data.stderr === 'string' ? res.data.stderr : '';
+        exitCode = typeof res.data.exitCode === 'number' ? res.data.exitCode : undefined;
+        if (!stdout && !stderr && typeof res.data.output === 'string' && res.data.output) {
+          if (res.ok) stdout = res.data.output;
+          else stderr = res.data.output;
+        }
       }
-    } catch {
-      // fallback below
-    }
-    if (!out) {
-      const canned: Record<string, string> = {
-        ls: 'app  wt  .claude  .codex',
-        dir: 'app  wt  .claude  .codex',
-        pwd: isWin ? 'D:\\Dynamic' : '/Users/dev/app',
-        whoami: `${deviceLabel}\\dev`,
-        'git status': 'On branch main\nnothing to commit, working tree clean',
-        'codex --version': '0.28.0 (Codex CLI)',
-        'gemini --version': '0.4.1 (Gemini CLI)',
-        'gh --version': 'gh version 2.68.1',
-        'claude --version': '2.1.0 (Claude Code)',
-      };
-      out = canned[cmd] ?? `已通过 Hub 派发至 ${deviceLabel} Worker：${cmd}`;
+      if (!res.ok) {
+        if (!stderr && res.error) {
+          stderr = res.error;
+        }
+        if (exitCode === undefined) {
+          exitCode = 1;
+        }
+      }
+    } catch (err) {
+      stderr = err instanceof Error ? err.message : '命令执行失败';
+      exitCode = 1;
     }
     setRunning(false);
-    setLines((prev) => [...prev, { cmd, out }]);
+    setLines((prev) => [...prev, { cmd, stdout, stderr, exitCode }]);
   };
 
   return (
@@ -575,10 +602,19 @@ const WorkerTerminalModalBody: React.FC<{ modal: ModalState; ctx: AppContextValu
           <React.Fragment key={idx}>
             <span className="p">{prompt}</span> {line.cmd}
             {'\n'}
-            {line.out ? (
-              <span className={line.ok ? 'g' : ''}>
-                {line.out}
-                {'\n'}
+            {line.stdout ? (
+              <span>
+                {line.stdout.endsWith('\n') ? line.stdout : `${line.stdout}\n`}
+              </span>
+            ) : null}
+            {line.stderr ? (
+              <span style={{ color: '#ff6961' }}>
+                {line.stderr.endsWith('\n') ? line.stderr : `${line.stderr}\n`}
+              </span>
+            ) : null}
+            {typeof line.exitCode === 'number' && line.exitCode !== 0 ? (
+              <span style={{ color: '#ff9f0a' }}>
+                [exit code {line.exitCode}]{'\n'}
               </span>
             ) : null}
           </React.Fragment>
@@ -590,7 +626,7 @@ const WorkerTerminalModalBody: React.FC<{ modal: ModalState; ctx: AppContextValu
           spellCheck={false}
           value={input}
           onChange={(e) => setInput(e.target.value)}
-          placeholder="输入命令后按 Enter（如 ls、git status、claude --version）"
+          placeholder="输入命令后按 Enter（在 Worker 上真实执行）"
           onKeyDown={(e) => {
             if (e.key === 'Enter') {
               e.preventDefault();

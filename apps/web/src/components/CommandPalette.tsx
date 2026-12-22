@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Icon, type IconName } from './Icons';
 import { ModalShell } from './Primitives';
 import { useApp } from '../store/AppContext';
+import { exportTrace } from '../utils/trace';
 
 interface PaletteEntry {
   id: string;
@@ -23,6 +24,7 @@ export const CommandPalette: React.FC = () => {
     theme,
     setTheme,
     getModelName,
+    showToast,
   } = useApp();
 
   const open = modal?.type === 'palette';
@@ -171,6 +173,13 @@ export const CommandPalette: React.FC = () => {
         action: () => setTheme(theme === 'dark' ? 'light' : 'dark'),
       },
       {
+        id: 'act-trace',
+        group: '操作',
+        label: '导出使用轨迹',
+        icon: 'download',
+        action: () => void exportTrace().then(showToast),
+      },
+      {
         id: 'act-keys',
         group: '操作',
         label: '查看快捷键',
@@ -197,7 +206,7 @@ export const CommandPalette: React.FC = () => {
     return all.filter((item) =>
       `${item.label} ${item.sub ?? ''} ${item.group}`.toLowerCase().includes(q),
     );
-  }, [snapshot, query, theme, setTheme, openModal, getModelName]);
+  }, [snapshot, query, theme, setTheme, openModal, getModelName, showToast]);
 
   const clampedIndex = Math.min(activeIndex, Math.max(0, items.length - 1));
 
@@ -228,6 +237,7 @@ export const CommandPalette: React.FC = () => {
             setActiveIndex(0);
           }}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing) return;
             if (e.key === 'ArrowDown') {
               e.preventDefault();
               setActiveIndex((i) => Math.min(items.length - 1, i + 1));

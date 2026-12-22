@@ -12,7 +12,6 @@ Environment Variables:
   DYNAMIC_CHANNEL        stable | dev (default: stable)
   DYNAMIC_HOME           Data directory (default: ~/.dynamic or ~/.dynamic-dev)
   DYNAMIC_PORT           HTTP/WS port (default: 5173 or 5174)
-  DYNAMIC_SEED_MODE      empty | prototype (default: empty)
   DYNAMIC_WORKER_TOKEN   Optional shared secret for /ws/worker auth
 
 Options:
@@ -34,11 +33,21 @@ async function main(): Promise<void> {
 
   const config = resolveKernelConfig({}, process.env);
   const host = process.env.DYNAMIC_HOST?.trim() || '127.0.0.1';
+  let shutdownFn: ((signal: string) => Promise<void>) | null = null;
   const server = await createHubServer({
     host,
     port: config.port,
     env: process.env,
+    onShutdownRequested: () => {
+      if (shutdownFn) {
+        void shutdownFn('ADMIN_SHUTDOWN');
+      } else {
+        void server.close().finally(() => process.exit(0));
+      }
+    },
   });
+
+  server.trace.captureProcess();
 
   const clis = await server.getDetectedClis();
   const installedClis = clis.filter((c) => c.installed);
@@ -47,7 +56,7 @@ async function main(): Promise<void> {
       ? installedClis
           .map((c) => `${c.name}${c.version ? ` (${c.version})` : ''}`)
           .join(', ')
-      : 'none detected (install claude/codex/gemini/opencode or enable Sandbox in Settings)';
+      : 'none detected (install & sign in to claude / antigravity (agy) / codex / gh)';
 
   console.log(`
 ┌──────────────────────────────────────────────────────────┐
@@ -76,6 +85,7 @@ Detected CLIs: ${cliSummary}
       process.exit(1);
     }
   };
+  shutdownFn = shutdown;
 
   process.on('SIGINT', () => {
     void shutdown('SIGINT');

@@ -1,20 +1,29 @@
 import crypto from 'node:crypto';
-import type { ModelGatewayRegistry } from '@dynamic/model-gateway';
+import {
+  buildHandoffPacket,
+  calculateUsageCost,
+  formatTokenCount,
+  type ModelGatewayRegistry,
+} from '@dynamic/model-gateway';
 import type {
   CanonicalEvent,
   CliStreamChunk,
   EventActor,
+  IssuePriority,
   KernelContext,
   OrchestratorEngine,
-  ScheduleItem,
+  ReasoningEffort,
   WorkerJob,
   WorkspaceSnapshot,
 } from '@dynamic/protocol';
 import { createStageHandoff, resolveChannelContext } from './context-handoff.js';
 import { projectWorkerStream } from './egress-filter.js';
-import { classifyIntent, type IntentClassification } from './intent-router.js';
+import type {
+  DispatchThreadCategory,
+  ParsedDispatchThreadDirective,
+} from './intent-router.js';
 import {
-  buildExecutionPlan,
+  resolveModelEffort,
   rewriteRoutingRuleFromGuide,
   selectModelForTask,
   selectWorkerDevice,
@@ -33,6 +42,53 @@ export interface RouterBotV1Options {
   scheduleRunner?: ScheduleRunner;
   /** Whether to dispatch `cli.turn` jobs automatically via `ctx.dispatchJob` (default: true) */
   autoDispatchJobs?: boolean;
+}
+
+export interface DispatchStructuredThreadInput {
+  channelId: string;
+  userText: string;
+  directive: ParsedDispatchThreadDirective;
+  nowTime?: string;
+  actor?: EventActor;
+  projectId?: string;
+  /** Override whether to immediately dispatch a `cli.turn` job to the selected Worker */
+  autoDispatch?: boolean;
+}
+
+export interface DispatchStructuredThreadResult {
+  threadId: string;
+  sessionId: string;
+  issueId: string;
+  model: string;
+  modelName: string;
+  effort?: ReasoningEffort;
+  device: string;
+  projectId: string | null;
+}
+
+function labelsForDirectiveCategory(category: DispatchThreadCategory): string[] {
+  switch (category) {
+    case 'frontend':
+      return ['fe', 'feat'];
+    case 'design':
+      return ['design', 'fe'];
+    case 'ops':
+      return ['bug'];
+    case 'review':
+      return ['be'];
+    case 'research':
+      return ['feat'];
+    case 'backend':
+    case 'general':
+    default:
+      return ['be', 'feat'];
+  }
+}
+
+function priorityForDirectiveCategory(category: DispatchThreadCategory): IssuePriority {
+  if (category === 'ops') return 1;
+  if (category === 'research') return 3;
+  return 2;
 }
 
 const BOT_ACTOR: EventActor = {
@@ -68,14 +124,64 @@ function asRecord(value: unknown): Record<string, unknown> {
     : {};
 }
 
-function extractUserMessageText(event: CanonicalEvent): string {
-  const payload = asRecord(event.payload);
-  if (payload.message && typeof payload.message === 'object') {
-    const msg = asRecord(payload.message);
-    if (typeof msg.text === 'string') return msg.text;
+interface ExtractedTurnUsage {
+  input: number;
+  cache: number;
+  output: number;
+  ttft: number;
+  tps: number;
+  dur: number;
+  cost?: number;
+}
+
+function readNonNegativeNum(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function extractUsageFromWorkerResult(
+  data: unknown,
+  chunks: CliStreamChunk[],
+  durationMs?: number,
+): ExtractedTurnUsage | null {
+  if (data && typeof data === 'object') {
+    const rec = data as Record<string, unknown>;
+    if (rec.usage && typeof rec.usage === 'object') {
+      const u = rec.usage as Record<string, unknown>;
+      const input = readNonNegativeNum(u.input);
+      const output = readNonNegativeNum(u.output);
+      const cache = readNonNegativeNum(u.cache) ?? 0;
+      if (input !== undefined || output !== undefined || cache > 0) {
+        return {
+          input: Math.floor(input ?? 0),
+          cache: Math.floor(cache),
+          output: Math.floor(output ?? 0),
+          ttft: readNonNegativeNum(u.ttft) ?? 0,
+          tps: readNonNegativeNum(u.tps) ?? 0,
+          dur:
+            readNonNegativeNum(u.dur) ??
+            (durationMs !== undefined ? Math.round((durationMs / 1000) * 100) / 100 : 0),
+          cost: readNonNegativeNum(u.cost),
+        };
+      }
+    }
   }
-  if (typeof payload.text === 'string') return payload.text;
-  return '';
+
+  for (let i = chunks.length - 1; i >= 0; i -= 1) {
+    const c = chunks[i];
+    if (c.kind === 'usage') {
+      return {
+        input: Math.max(0, Math.floor(c.input)),
+        cache: Math.max(0, Math.floor(c.cache)),
+        output: Math.max(0, Math.floor(c.output)),
+        ttft: readNonNegativeNum(c.ttft) ?? 0,
+        tps: readNonNegativeNum(c.tps) ?? 0,
+        dur: durationMs !== undefined ? Math.round((durationMs / 1000) * 100) / 100 : 0,
+        cost: readNonNegativeNum(c.cost),
+      };
+    }
+  }
+
+  return null;
 }
 
 function extractChunksFromWorkerResult(data: unknown): CliStreamChunk[] {
@@ -152,193 +258,74 @@ export class RouterBotV1Engine implements OrchestratorEngine {
     }
   }
 
-  private async handleChatMessage(event: CanonicalEvent, ctx: KernelContext): Promise<void> {
-    // Only orchestrate incoming user messages; never react recursively to bot messages
-    if (event.actor.kind !== 'user') return;
+  private async handleChatMessage(_event: CanonicalEvent, _ctx: KernelContext): Promise<void> {
+    // Intentionally a no-op for raw user chat messages:
+    // ZERO canned replies and ZERO regex auto-thread creation.
+    // Hub's `chat.send` ALWAYS invokes the real Main Bot LLM, which decides whether
+    // to reply directly or emit a structured `<dispatch_thread>` directive handled via
+    // `dispatchStructuredThread(...)`.
+  }
 
-    const text = extractUserMessageText(event).trim();
-    if (!text) return;
-
-    const payload = asRecord(event.payload);
-    const channelId =
-      typeof payload.channelId === 'string' && payload.channelId
-        ? payload.channelId
-        : event.entityId;
+  /**
+   * Dispatch a real model-driven background Thread + linked Issue + Session + HandoffPacket + Dispatch Card
+   * from a validated `<dispatch_thread>` directive emitted by the Main Bot LLM.
+   */
+  async dispatchStructuredThread(
+    ctx: KernelContext,
+    input: DispatchStructuredThreadInput,
+  ): Promise<DispatchStructuredThreadResult> {
     const snapshot = ctx.contextStore.getSnapshot();
-    const nowTime = shortTime(event.ts);
-
-    const intent: IntentClassification = classifyIntent(text, channelId, snapshot);
-
-    if (intent.kind === 'small_talk') {
-      await ctx.contextStore.appendEvent({
-        type: 'chat.message.created',
-        actor: BOT_ACTOR,
-        entityType: 'chat',
-        entityId: channelId,
-        payload: {
-          channelId,
-          k: 'bot',
-          time: nowTime,
-          text: intent.directReply,
-        },
-      });
-      return;
-    }
-
-    if (intent.kind === 'schedule_create') {
-      const spec = intent.parsedSchedule;
-      const modelPick = selectModelForTask({ snapshot, ruleId: 'backend' });
-      const devicePick = selectWorkerDevice(snapshot, {
-        prompt: spec.prompt,
-        cliProvider: modelPick.cliProvider,
-      });
-
-      const scheduleId = `sch-${crypto.randomBytes(3).toString('hex')}`;
-      const scheduleItem: ScheduleItem = {
-        id: scheduleId,
-        name: spec.name,
-        prompt: spec.prompt,
-        freq: spec.freq,
-        ...(spec.every ? { every: spec.every } : {}),
-        ...(spec.day ? { day: spec.day } : {}),
-        time: spec.time,
-        channel: channelId,
-        model: modelPick.modelId,
-        device: devicePick.deviceId,
-        notify: spec.notify,
-        until: spec.until,
-        on: true,
-        runs: [],
-      };
-
-      await ctx.contextStore.appendEvent({
-        type: 'schedule.created',
-        actor: BOT_ACTOR,
-        entityType: 'schedule',
-        entityId: scheduleId,
-        payload: { schedule: scheduleItem },
-      });
-
-      const stopNote = spec.stopCondition ? `，满足「${spec.stopCondition}」后自动停止` : '';
-      await ctx.contextStore.appendEvent({
-        type: 'chat.message.created',
-        actor: BOT_ACTOR,
-        entityType: 'chat',
-        entityId: channelId,
-        payload: {
-          channelId,
-          k: 'bot',
-          time: nowTime,
-          text: `已建好定时任务「${spec.name}」（${spec.freq === 'every' ? `每 ${spec.every}` : `${spec.day ? `${spec.day} ` : ''}${spec.time}`}${stopNote}）。`,
-        },
-      });
-
-      await ctx.contextStore.appendEvent({
-        type: 'chat.message.created',
-        actor: BOT_ACTOR,
-        entityType: 'chat',
-        entityId: channelId,
-        payload: {
-          channelId,
-          k: 'schedule',
-          scheduleId,
-          time: nowTime,
-        },
-      });
-      return;
-    }
-
-    if (intent.kind === 'thread_followup') {
-      const thread = snapshot.threads.find((t) => t.id === intent.targetThreadId);
-      const sessionId = intent.targetSessionId;
-
-      // Forward verbatim user text into the thread's active session transcript
-      if (sessionId) {
-        await ctx.contextStore.appendEvent({
-          type: 'transcript.entry.appended',
-          actor: event.actor,
-          entityType: 'transcript',
-          entityId: sessionId,
-          payload: {
-            sessionId,
-            item: {
-              id: `tr-user-${crypto.randomBytes(3).toString('hex')}`,
-              k: 'user',
-              via: true,
-              text,
-            },
-          },
-        });
-      }
-
-      await ctx.contextStore.appendEvent({
-        type: 'thread.timeline.appended',
-        actor: event.actor,
-        entityType: 'thread',
-        entityId: intent.targetThreadId,
-        payload: {
-          threadId: intent.targetThreadId,
-          item: {
-            id: `tl-user-${crypto.randomBytes(3).toString('hex')}`,
-            time: nowTime,
-            icon: 'user',
-            title: `你补充：${text}`,
-            ...(sessionId ? { session: sessionId } : {}),
-          },
-        },
-      });
-
-      await ctx.contextStore.appendEvent({
-        type: 'chat.message.created',
-        actor: BOT_ACTOR,
-        entityType: 'chat',
-        entityId: channelId,
-        payload: {
-          channelId,
-          k: 'bot',
-          time: nowTime,
-          text: `已原话转给线程 ${intent.targetThreadId}（${intent.targetThreadTitle}）继续处理。`,
-        },
-      });
-
-      if (this.autoDispatchJobs && thread && sessionId) {
-        await this.dispatchSessionTurn({
-          ctx,
-          snapshot,
-          channelId: thread.channel,
-          projectId: thread.project ?? null,
-          threadId: thread.id,
-          sessionId,
-          modelId: thread.model,
-          deviceId: thread.device,
-          prompt: text,
-          time: nowTime,
-        });
-      }
-      return;
-    }
-
-    // intent.kind === 'new_demand'
-    const project = intent.projectId
-      ? (snapshot.projects.find((p) => p.id === intent.projectId) ?? null)
+    const nowTime = input.nowTime ?? shortTime();
+    const channel = snapshot.channels.find((c) => c.id === input.channelId);
+    const resolvedProjectId =
+      input.projectId ??
+      input.directive.projectId ??
+      channel?.project ??
+      snapshot.projects[0]?.id ??
+      null;
+    const project = resolvedProjectId
+      ? (snapshot.projects.find((p) => p.id === resolvedProjectId) ?? null)
       : null;
 
     const threadId = `T-${snapshot.counters.nextThread}`;
     const sessionId = `S-${snapshot.counters.nextSession}`;
     const issueId = `DYN-${snapshot.counters.nextIssue}`;
 
-    const plan = buildExecutionPlan({
+    const modelPick = selectModelForTask({
       snapshot,
-      taskId: threadId,
-      prompt: text,
-      workCategory: intent.workCategory,
-      project,
+      ruleId: input.directive.ruleId,
     });
 
-    const branchSlug = intent.workCategory;
-    const branch = project?.repo ? `agent/${threadId.toLowerCase()}-${branchSlug}` : undefined;
+    const devicePick = selectWorkerDevice(snapshot, {
+      prompt: input.directive.prompt,
+      project,
+      cliProvider: modelPick.cliProvider,
+    });
 
-    // 1. Create Thread with DispatchBrief & initial milestone
+    const channelContext = resolveChannelContext({
+      snapshot,
+      channelId: input.channelId,
+      overrideProjectId: project?.id,
+      activeThreadId: threadId,
+    });
+
+    const summaryItems =
+      input.directive.summary.length > 0
+        ? input.directive.summary
+        : [`目标：${input.directive.prompt}`];
+
+    const brief = {
+      taskId: threadId,
+      quote: input.userText.trim(),
+      reason: modelPick.rationale,
+      summary: summaryItems,
+    };
+
+    const branch = project?.repo
+      ? `agent/${threadId.toLowerCase()}-${input.directive.category}`
+      : undefined;
+
+    // 1. Create Thread with real LLM title, DispatchBrief & initial milestone
     await ctx.contextStore.appendEvent({
       type: 'thread.created',
       actor: BOT_ACTOR,
@@ -347,32 +334,29 @@ export class RouterBotV1Engine implements OrchestratorEngine {
       payload: {
         thread: {
           id: threadId,
-          title: intent.suggestedTitle,
-          channel: channelId,
+          title: input.directive.title,
+          channel: input.channelId,
           ...(project ? { project: project.id } : {}),
           status: 'run',
-          model: plan.model.modelId,
-          device: plan.device.deviceId,
+          model: modelPick.modelId || snapshot.settings.mainModel || 'unassigned',
+          device: devicePick.deviceId,
           progress: 0.05,
           tokens: '0',
           cache: '0%',
           started: nowTime,
           ...(branch ? { branch } : {}),
-          sessions: intent.requiresSession ? [sessionId] : [],
-          ...(!intent.requiresSession
-            ? { direct: '主 Bot 直接跟进状态，无需开启独立编码会话' }
-            : {}),
+          sessions: [sessionId],
         },
-        brief: plan.brief,
+        brief,
         timeline: [
           {
             id: `tl-${threadId}-1`,
             time: nowTime,
-            icon: intent.requiresSession ? 'fork' : 'bot',
-            title: intent.requiresSession
-              ? `开了会话 ${sessionId}，交给 ${plan.device.deviceId} 上的 ${plan.model.modelName}`
-              : `主 Bot 直接跟进：${intent.suggestedTitle}`,
-            ...(intent.requiresSession ? { session: sessionId } : {}),
+            icon: 'fork',
+            title: modelPick.modelName
+              ? `开了会话 ${sessionId}，交给 ${devicePick.deviceId} 上的 ${modelPick.modelName}`
+              : `开了会话 ${sessionId}，等待模型就绪`,
+            session: sessionId,
           },
         ],
       },
@@ -387,102 +371,133 @@ export class RouterBotV1Engine implements OrchestratorEngine {
       payload: {
         issue: {
           id: issueId,
-          title: intent.suggestedTitle,
+          title: input.directive.title,
           project: project?.id ?? snapshot.projects[0]?.id ?? 'default',
           status: 'progress',
-          pri: intent.issuePriority,
-          who: plan.model.modelId,
-          labels: intent.issueLabels,
+          pri: priorityForDirectiveCategory(input.directive.category),
+          who: modelPick.modelId || null,
+          labels: labelsForDirectiveCategory(input.directive.category),
           created: nowTime,
           updated: nowTime,
-          from: event.actor.name ?? '你',
+          from: input.actor?.name ?? '你',
           thread: threadId,
-          desc: text,
-          subs: plan.steps.map((s) => ({ text: s.text, done: false })),
+          desc: input.directive.prompt,
+          subs: summaryItems.map((text) => ({ text, done: false })),
         },
       },
     });
 
-    // 3. Create initial Session (with verbatim user prompt + brief reference)
-    if (intent.requiresSession) {
-      await ctx.contextStore.appendEvent({
-        type: 'session.created',
-        actor: BOT_ACTOR,
-        entityType: 'session',
-        entityId: sessionId,
-        payload: {
-          session: {
-            id: sessionId,
-            thread: threadId,
-            title: `${sessionId} ${intent.suggestedTitle}`,
-            model: plan.model.modelId,
-            device: plan.device.deviceId,
-            status: 'run',
-            time: nowTime,
-            state: '开始执行',
-            cliProvider: plan.model.cliProvider,
-            sandbox: 'workspace-write',
+    // 3. Build structured HandoffPacket from Main Bot -> target execution model
+    const mainModelId = snapshot.settings.mainModel || 'main';
+    const mainModelName =
+      snapshot.models.find((m) => m.id === mainModelId)?.name ?? '主 Bot';
+    const builtHandoff = buildHandoffPacket({
+      taskId: threadId,
+      fromModel: mainModelId,
+      toModel: modelPick.modelId || undefined,
+      fromModelLabel: mainModelName,
+      toModelLabel: modelPick.modelName || '执行 Agent',
+      taskGoal: input.directive.title,
+      currentPhase: '主 Bot 派单进入后台执行',
+      completedSummary: [],
+      artifacts: [],
+      lockedDecisions: [...channelContext.rules, ...channelContext.presetRules],
+      failedAttempts: [],
+      openQuestions: [],
+      nextObjective: input.directive.prompt,
+      recentVerbatimTurns: [{ role: 'user', text: input.userText }],
+      packetLimit: snapshot.settings.packetLimit,
+    });
+
+    await ctx.contextStore.saveHandoff(builtHandoff.packet);
+    await ctx.contextStore.appendEvent({
+      type: 'handoff.created',
+      actor: BOT_ACTOR,
+      entityType: 'handoff',
+      entityId: threadId,
+      payload: { packet: builtHandoff.packet },
+    });
+
+    // 4. Create initial Session with verbatim quote + brief reference + effort
+    await ctx.contextStore.appendEvent({
+      type: 'session.created',
+      actor: BOT_ACTOR,
+      entityType: 'session',
+      entityId: sessionId,
+      payload: {
+        session: {
+          id: sessionId,
+          thread: threadId,
+          title: `${sessionId} ${input.directive.title}`,
+          model: modelPick.modelId || snapshot.settings.mainModel || 'unassigned',
+          device: devicePick.deviceId,
+          status: 'run',
+          time: nowTime,
+          state: '开始执行',
+          ...(modelPick.cliProvider ? { cliProvider: modelPick.cliProvider } : {}),
+          sandbox: 'workspace-write',
+          ...(modelPick.effort ? { effort: modelPick.effort } : {}),
+          ...(channelContext.localPath ? { cwd: channelContext.localPath } : {}),
+        },
+        transcript: [
+          {
+            id: `tr-${sessionId}-1`,
+            k: 'user',
+            via: true,
+            text: input.userText,
           },
-          transcript: [
-            {
-              id: `tr-${sessionId}-1`,
-              k: 'user',
-              via: true,
-              text,
-            },
-            {
-              id: `tr-${sessionId}-2`,
-              k: 'brief',
-              task: threadId,
-            },
-          ],
-        },
-      });
-    }
-
-    // 4. Reply cleanly in Main Bot chat + emit Dispatch Card showing project badge & rationale
-    await ctx.contextStore.appendEvent({
-      type: 'chat.message.created',
-      actor: BOT_ACTOR,
-      entityType: 'chat',
-      entityId: channelId,
-      payload: {
-        channelId,
-        k: 'bot',
-        time: nowTime,
-        text: `[${intent.projectBadge}] 已开线程 ${threadId}（关联任务 ${issueId}），${plan.model.rationale}，执行节点：${plan.device.deviceId}。`,
+          {
+            id: `tr-${sessionId}-2`,
+            k: 'brief',
+            task: threadId,
+          },
+        ],
       },
     });
 
+    // 5. Emit Dispatch Card in chat
     await ctx.contextStore.appendEvent({
       type: 'chat.message.created',
       actor: BOT_ACTOR,
       entityType: 'chat',
-      entityId: channelId,
+      entityId: input.channelId,
       payload: {
-        channelId,
+        channelId: input.channelId,
         k: 'dispatch',
         task: threadId,
-        quote: text,
+        quote: input.userText,
         time: nowTime,
       },
     });
 
-    // 5. Dispatch Worker job with strictly isolated project context and project output cleanly
-    if (this.autoDispatchJobs && intent.requiresSession && plan.device.online) {
+    // 6. Dispatch real Worker job when enabled and model + online device are ready
+    const shouldDispatch = input.autoDispatch ?? this.autoDispatchJobs;
+    if (shouldDispatch && modelPick.modelId && devicePick.online) {
       await this.dispatchSessionTurn({
         ctx,
         snapshot: ctx.contextStore.getSnapshot(),
-        channelId,
+        channelId: input.channelId,
         projectId: project?.id ?? null,
         threadId,
         sessionId,
-        modelId: plan.model.modelId,
-        deviceId: plan.device.deviceId,
-        prompt: text,
+        modelId: modelPick.modelId,
+        effort: modelPick.effort,
+        deviceId: devicePick.deviceId,
+        prompt: input.directive.prompt,
         time: nowTime,
       });
     }
+
+    return {
+      threadId,
+      sessionId,
+      issueId,
+      model: modelPick.modelId,
+      modelName: modelPick.modelName,
+      effort: modelPick.effort,
+      device: devicePick.deviceId,
+      projectId: project?.id ?? null,
+    };
   }
 
   private async dispatchSessionTurn(params: {
@@ -493,6 +508,7 @@ export class RouterBotV1Engine implements OrchestratorEngine {
     threadId: string;
     sessionId: string;
     modelId: string;
+    effort?: ReasoningEffort;
     deviceId: string;
     prompt: string;
     time: string;
@@ -504,15 +520,22 @@ export class RouterBotV1Engine implements OrchestratorEngine {
       activeThreadId: params.threadId,
     });
 
+    const modelDef = params.snapshot.models.find((m) => m.id === params.modelId);
+    const resolvedEffort = resolveModelEffort(
+      params.effort ?? params.snapshot.settings.mainEffort ?? 'high',
+      modelDef?.supportedEfforts,
+    );
+
     const job: WorkerJob = {
       id: `job-${params.sessionId}-${crypto.randomBytes(3).toString('hex')}`,
       kind: 'cli.turn',
       sessionId: params.sessionId,
       threadId: params.threadId,
-      repoPath: channelContext.repo ?? undefined,
+      repoPath: channelContext.localPath ?? undefined,
       sandbox: 'workspace-write',
       payload: {
         model: params.modelId,
+        effort: resolvedEffort,
         prompt: params.prompt,
         systemPrompt: channelContext.systemPrompt,
       },
@@ -523,46 +546,131 @@ export class RouterBotV1Engine implements OrchestratorEngine {
     if (!result.ok && result.error && chunks.length === 0) {
       chunks.push({ kind: 'error', message: result.error });
     }
-    if (chunks.length === 0) return;
 
-    const projected = projectWorkerStream(chunks, {
-      threadId: params.threadId,
-      sessionId: params.sessionId,
-      time: params.time,
+    let hasError = !result.ok;
+    let errorMessage = result.error ?? '';
+
+    if (chunks.length > 0) {
+      const projected = projectWorkerStream(chunks, {
+        threadId: params.threadId,
+        sessionId: params.sessionId,
+        time: params.time,
+      });
+
+      if (projected.stats.hasError) {
+        hasError = true;
+        if (!errorMessage) {
+          const errChunk = chunks.find((c) => c.kind === 'error');
+          if (errChunk && errChunk.kind === 'error') {
+            errorMessage = errChunk.message;
+          }
+        }
+      }
+
+      // 1) Raw developer entries -> session transcript ONLY
+      for (const item of projected.transcriptItems) {
+        await params.ctx.contextStore.appendEvent({
+          type: 'transcript.entry.appended',
+          actor: BOT_ACTOR,
+          entityType: 'transcript',
+          entityId: params.sessionId,
+          payload: { sessionId: params.sessionId, item },
+        });
+      }
+
+      // 2) Clean plain-language milestones -> thread timeline
+      for (const tl of projected.timelineItems) {
+        await params.ctx.contextStore.appendEvent({
+          type: 'thread.timeline.appended',
+          actor: BOT_ACTOR,
+          entityType: 'thread',
+          entityId: params.threadId,
+          payload: { threadId: params.threadId, item: tl },
+        });
+      }
+
+      // 3) Compact noise-free summary -> chat (NEVER raw tool/think/diff logs)
+      for (const msg of projected.chatMessages) {
+        await params.ctx.contextStore.appendEvent({
+          type: 'chat.message.created',
+          actor: BOT_ACTOR,
+          entityType: 'chat',
+          entityId: params.channelId,
+          payload: { channelId: params.channelId, message: msg },
+        });
+      }
+    }
+
+    const turnOk = !hasError;
+    const latestSnapshot = params.ctx.contextStore.getSnapshot();
+    const usage = extractUsageFromWorkerResult(result.data, chunks, result.durationMs);
+    let formattedTokens: string | undefined;
+    let formattedCache: string | undefined;
+
+    if (usage) {
+      const modelPrice = latestSnapshot.modelPrices[params.modelId];
+      const computedCost =
+        usage.cost ??
+        (turnOk
+          ? calculateUsageCost(usage.input, usage.cache, usage.output, modelPrice)
+          : 0);
+
+      formattedTokens = formatTokenCount(usage.input + usage.output);
+      if (usage.input > 0) {
+        const pct = Math.max(0, Math.min(100, Math.round((usage.cache / usage.input) * 100)));
+        formattedCache = `${pct}%`;
+      }
+
+      await params.ctx.contextStore.appendEvent({
+        type: 'usage.logged',
+        actor: BOT_ACTOR,
+        entityType: 'usage',
+        entityId: `req-${crypto.randomBytes(3).toString('hex')}`,
+        payload: {
+          session: params.sessionId,
+          model: params.modelId,
+          input: usage.input,
+          cache: usage.cache,
+          output: usage.output,
+          ok: turnOk,
+          err: turnOk ? '' : errorMessage || '执行失败',
+          ttft: usage.ttft,
+          tps: usage.tps,
+          dur: usage.dur,
+          cost: computedCost,
+        },
+      });
+    }
+
+    // Transition session out of `run` into terminal `done` / `fail`
+    await params.ctx.contextStore.appendEvent({
+      type: 'session.updated',
+      actor: BOT_ACTOR,
+      entityType: 'session',
+      entityId: params.sessionId,
+      payload: {
+        status: turnOk ? 'done' : 'fail',
+        state: turnOk ? '已完成' : '执行失败',
+        time: params.time,
+        ...(formattedTokens ? { tokens: formattedTokens } : {}),
+      },
     });
 
-    // 1) Raw developer entries -> session transcript ONLY
-    for (const item of projected.transcriptItems) {
-      await params.ctx.contextStore.appendEvent({
-        type: 'transcript.entry.appended',
-        actor: BOT_ACTOR,
-        entityType: 'transcript',
-        entityId: params.sessionId,
-        payload: { sessionId: params.sessionId, item },
-      });
-    }
-
-    // 2) Clean plain-language milestones -> thread timeline
-    for (const tl of projected.timelineItems) {
-      await params.ctx.contextStore.appendEvent({
-        type: 'thread.timeline.appended',
-        actor: BOT_ACTOR,
-        entityType: 'thread',
-        entityId: params.threadId,
-        payload: { threadId: params.threadId, item: tl },
-      });
-    }
-
-    // 3) Compact noise-free summary -> chat (NEVER raw tool/think/diff logs)
-    for (const msg of projected.chatMessages) {
-      await params.ctx.contextStore.appendEvent({
-        type: 'chat.message.created',
-        actor: BOT_ACTOR,
-        entityType: 'chat',
-        entityId: params.channelId,
-        payload: { channelId: params.channelId, message: msg },
-      });
-    }
+    // Transition thread out of `run` (preserving `wait` if an AskCard paused it)
+    const latestThread = latestSnapshot.threads.find((t) => t.id === params.threadId);
+    const shouldUpdateThreadStatus = latestThread?.status !== 'wait';
+    await params.ctx.contextStore.appendEvent({
+      type: 'thread.updated',
+      actor: BOT_ACTOR,
+      entityType: 'thread',
+      entityId: params.threadId,
+      payload: {
+        ...(shouldUpdateThreadStatus ? { status: turnOk ? 'done' : 'fail' } : {}),
+        progress: turnOk ? 1 : (latestThread?.progress ?? 0.05),
+        ...(formattedTokens ? { tokens: formattedTokens } : {}),
+        ...(formattedCache ? { cache: formattedCache } : {}),
+      },
+    });
   }
 
   private async handleSessionModelSwitched(

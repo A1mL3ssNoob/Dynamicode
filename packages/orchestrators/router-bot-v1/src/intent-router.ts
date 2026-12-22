@@ -1,16 +1,182 @@
 import { z } from 'zod';
-import {
-  rankModelsForRule,
-  type RouteRankingResult,
-} from '@dynamic/model-gateway';
+import type { RouteRankingResult } from '@dynamic/model-gateway';
 import type {
   IssuePriority,
   Project,
   Thread,
   WorkspaceSnapshot,
 } from '@dynamic/protocol';
-import type { WorkCategory } from './planner-scheduler.js';
+import { selectModelForTask, type WorkCategory } from './planner-scheduler.js';
 import { parseNaturalSchedule, type ParsedScheduleSpec } from './schedule-runner.js';
+
+/**
+ * Version identifier for the Main Bot orchestrator prompt so Hub can detect
+ * and refresh stale pre-v2 resumed CLI sessions cleanly.
+ */
+export const MAIN_BOT_PROMPT_VERSION = 'v2' as const;
+
+/**
+ * Authoritative, concise system prompt for the real Main Bot LLM.
+ * Identifies it as Dynamicode ADE's orchestrator/dispatcher (NOT a bare single-session CLI agent),
+ * deciding whether to answer directly in chat OR emit a structured `<dispatch_thread>` directive
+ * for background execution with optimal model & device routing.
+ */
+export const MAIN_BOT_SYSTEM_PROMPT = [
+  '你是 Dynamicode ADE 的主 Bot（总调度与编排助手），不是单一会话的普通 CLI 助手。',
+  '你的核心职责是：理解用户目标、判断所属项目范围、直接解答日常对话，并在需要实际动手执行时派发独立的后台线程（Thread）与子会话（Session）。',
+  '1. 对于问候、闲聊、快速问答、讨论、追问、澄清或简短建议：直接在对话中自然、简明地回答，绝不要开启后台线程。',
+  '2. 当用户下达具体的工程、编码、设计、调研、运维、排查调试或代码审查任务时：先用简短的一两句话说明执行计划，然后在回复的最末尾追加一个结构化派单标签：',
+  '<dispatch_thread>',
+  '{"title":"简短任务标题","category":"backend|frontend|design|research|ops|review|general","projectId":"可选，匹配工作区项目ID","prompt":"给执行 Agent 的完整任务指令","summary":["关键目标1","关键目标2"]}',
+  '</dispatch_thread>',
+  '   你每输出一个 `<dispatch_thread>`，Dynamicode 会自动创建可追踪的 Thread、按评测自动挑选最优模型与在线执行设备，并启动独立的自主执行 Session 完成任务。',
+  '3. 若无需开启后台线程，绝对不要输出 `<dispatch_thread>` 标签。',
+].join('\n');
+
+export const DispatchThreadCategorySchema = z.enum([
+  'backend',
+  'frontend',
+  'design',
+  'research',
+  'ops',
+  'review',
+  'general',
+]);
+export type DispatchThreadCategory = z.infer<typeof DispatchThreadCategorySchema>;
+
+export const ParsedDispatchThreadDirectiveSchema = z.object({
+  title: z.string().min(1),
+  category: DispatchThreadCategorySchema,
+  ruleId: z.enum(['backend', 'front', 'debug', 'vision', 'research']),
+  prompt: z.string().min(1),
+  summary: z.array(z.string()),
+  projectId: z.string().min(1).optional(),
+});
+export type ParsedDispatchThreadDirective = z.infer<typeof ParsedDispatchThreadDirectiveSchema>;
+
+export interface ParseDispatchThreadResult {
+  cleanReply: string;
+  dispatch?: ParsedDispatchThreadDirective;
+}
+
+const RAW_DIRECTIVE_JSON_SCHEMA = z.object({
+  title: z.string().trim().min(1),
+  category: z.string().trim().optional(),
+  prompt: z.string().trim().min(1),
+  summary: z.array(z.string()).optional(),
+  projectId: z.string().trim().min(1).optional(),
+});
+
+function normalizeDirectiveCategory(raw?: string): DispatchThreadCategory {
+  const lower = (raw ?? '').trim().toLowerCase();
+  switch (lower) {
+    case 'backend':
+    case 'be':
+    case 'api':
+      return 'backend';
+    case 'frontend':
+    case 'front':
+    case 'fe':
+    case 'ui':
+      return 'frontend';
+    case 'design':
+    case 'vision':
+    case 'proto':
+    case 'ux':
+      return 'design';
+    case 'research':
+    case 'docs':
+    case 'doc':
+      return 'research';
+    case 'ops':
+    case 'debug':
+    case 'devops':
+    case 'infra':
+      return 'ops';
+    case 'review':
+    case 'audit':
+      return 'review';
+    case 'general':
+    default:
+      return 'general';
+  }
+}
+
+/**
+ * Map a model-emitted `<dispatch_thread>` category into one of the 5 workspace routing rule IDs.
+ */
+export function mapDirectiveCategoryToRuleId(category: DispatchThreadCategory): WorkCategory {
+  switch (category) {
+    case 'frontend':
+      return 'front';
+    case 'design':
+      return 'vision';
+    case 'research':
+      return 'research';
+    case 'ops':
+      return 'debug';
+    case 'backend':
+    case 'review':
+    case 'general':
+    default:
+      return 'backend';
+  }
+}
+
+/**
+ * Parse a structured `<dispatch_thread>{...}</dispatch_thread>` directive from the real Main Bot LLM reply.
+ *
+ * - Strips valid `<dispatch_thread>...</dispatch_thread>` blocks cleanly from `cleanReply`.
+ * - Validates `title` & `prompt` and maps `category` to a workspace routing rule ID.
+ * - If no valid `<dispatch_thread>` block exists, returns `{ cleanReply: rawText.trim() }` with `dispatch: undefined`.
+ */
+export function parseDispatchThreadDirective(rawText: string): ParseDispatchThreadResult {
+  const tagRegex = /<dispatch_thread>\s*([\s\S]*?)\s*<\/dispatch_thread>/i;
+  const match = tagRegex.exec(rawText);
+  if (!match) {
+    return { cleanReply: rawText.trim() };
+  }
+
+  let jsonCandidate = match[1].trim();
+  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(jsonCandidate);
+  if (fenced) {
+    jsonCandidate = fenced[1].trim();
+  }
+
+  try {
+    const parsedJson: unknown = JSON.parse(jsonCandidate);
+    const validated = RAW_DIRECTIVE_JSON_SCHEMA.safeParse(parsedJson);
+    if (!validated.success) {
+      return { cleanReply: rawText.trim() };
+    }
+
+    const category = normalizeDirectiveCategory(validated.data.category);
+    const ruleId = mapDirectiveCategoryToRuleId(category);
+    const summary = (validated.data.summary ?? [])
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+
+    const dispatch: ParsedDispatchThreadDirective = ParsedDispatchThreadDirectiveSchema.parse({
+      title: validated.data.title,
+      category,
+      ruleId,
+      prompt: validated.data.prompt,
+      summary,
+      ...(validated.data.projectId ? { projectId: validated.data.projectId } : {}),
+    });
+
+    const before = rawText.slice(0, match.index).trimEnd();
+    const after = rawText.slice(match.index + match[0].length).trimStart();
+    const cleanReply = [before, after].filter(Boolean).join('\n\n').trim();
+
+    return {
+      cleanReply,
+      dispatch,
+    };
+  } catch {
+    return { cleanReply: rawText.trim() };
+  }
+}
 
 export const IntentKindSchema = z.enum([
   'small_talk',
@@ -58,7 +224,7 @@ export interface NewDemandIntent {
   modelId: string;
   modelName: string;
   modelRationale: string;
-  ranking: RouteRankingResult;
+  ranking: RouteRankingResult | null;
   suggestedTitle: string;
   requiresSession: boolean;
   issuePriority: IssuePriority;
@@ -559,29 +725,19 @@ export function classifyIntent(
   // 4. New work demand -> infer project, work category, and deterministic model pick via model-gateway
   const { project, inferredFrom } = inferTargetProject(trimmed, channelId, snapshot);
   const workCategory = inferWorkCategory(trimmed, project);
-  const rule =
-    snapshot.routingRules[workCategory] ??
-    snapshot.routingRules.backend ??
-    Object.values(snapshot.routingRules)[0];
-
-  if (!rule) {
-    throw new Error('Workspace has no routing rules configured for model selection');
-  }
-
-  const ranking = rankModelsForRule({
-    rule,
-    models: snapshot.models,
-    benchmarks: snapshot.benchmarks,
-    prices: snapshot.modelPrices,
+  const modelSelection = selectModelForTask({
+    snapshot,
+    ruleId: workCategory,
   });
 
-  const modelId = ranking.selectedModelId;
-  const modelDef = snapshot.models.find((m) => m.id === modelId);
-  const modelName = modelDef?.name ?? modelId;
-  const strategyLabel = rule.strategy === 'strongest' ? '要最强' : '兼顾成本';
-  const modelRationale = ranking.isManualOverride
-    ? `${rule.name}：你在设置里指定了 ${modelName}`
-    : `${rule.name}（${strategyLabel}）：选 ${modelName} · ${ranking.reason}`;
+  const {
+    ruleId,
+    ruleName,
+    modelId,
+    modelName,
+    rationale: modelRationale,
+    ranking,
+  } = modelSelection;
 
   const projectBadge = project ? `项目：${project.name}` : '未归属项目（点击指定）';
   const requiresSession = !/(?:过审了告诉我|审核状态|盯.*审核|查一下状态)/.test(trimmed);
@@ -590,13 +746,15 @@ export function classifyIntent(
   return {
     kind: 'new_demand',
     confidence: 0.88,
-    reason: `识别为新的「${rule.name}」需求，归入「${project?.name ?? '默认'}」，按评测分配给 ${modelName}`,
+    reason: modelId
+      ? `识别为新的「${ruleName}」需求，归入「${project?.name ?? '默认'}」，分配给 ${modelName}`
+      : modelRationale,
     projectId: project?.id ?? null,
     projectName: project?.name ?? null,
     projectBadge,
     projectInferredFrom: inferredFrom,
     workCategory,
-    ruleId: rule.id,
+    ruleId,
     modelId,
     modelName,
     modelRationale,

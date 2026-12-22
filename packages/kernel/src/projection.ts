@@ -1,8 +1,7 @@
 import {
   DEFAULT_ORCHESTRATION_GUIDE,
   calculateRequestCost,
-  createEmptySeedState,
-  createPrototypeSeedState,
+  createInitialWorkspaceState,
   type AppSettings,
   type ApprovalRecord,
   type ApprovalState,
@@ -20,18 +19,25 @@ import {
   type CiRun,
   type CiRunAttempt,
   type CiRunResult,
+  type CliAccountStatus,
   type DesignSystem,
   type DesignTokens,
+  type DeviceCliProvider,
   type DeviceNode,
+  type DiskVolume,
   type DispatchBrief,
   type HandoffPacket,
   type IntegrationCategory,
   type IntegrationItem,
   type Issue,
+  type IssueComment,
   type IssuePriority,
   type IssueStatus,
   type IssueSubtask,
+  type MessageAttachment,
   type ModelBenchmark,
+  type ModelDefinition,
+  type ModelPrice,
   type Project,
   type ProjectFeature,
   type ProjectFrame,
@@ -41,6 +47,7 @@ import {
   type ProtoNode,
   type ProtoPage,
   type ProtoPageState,
+  type ReasoningEffort,
   type ReleaseEntry,
   type ReleasePhase,
   type ReviewComment,
@@ -65,8 +72,15 @@ import {
   type TranscriptItem,
   type TriageItem,
   type UsageRequestLog,
+  type Vendor,
+  type WorkspaceMode,
   type WorkspaceSnapshot,
 } from '@dynamic/protocol';
+import {
+  applyModelRemapsToSnapshot,
+  matchModelByStrippedBaseName,
+  sanitizeCatalogModels,
+} from './catalog-sanitize.js';
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -167,7 +181,15 @@ function defaultBotForChannel(id: string, name: string): BotConfig {
 
 function deriveChatPreview(msg: ChatMessage): string {
   switch (msg.k) {
-    case 'user':
+    case 'user': {
+      if (msg.text.trim() === '' && Array.isArray(msg.attachments) && msg.attachments.length > 0) {
+        if (msg.attachments.some((a) => a.kind === 'image')) {
+          return '[图片]';
+        }
+        return `[附件] ${msg.attachments[0].name}`;
+      }
+      return msg.text;
+    }
     case 'bot':
     case 'day':
     case 'fork':
@@ -188,11 +210,24 @@ function deriveChatPreview(msg: ChatMessage): string {
 function normalizeChatMessage(event: CanonicalEvent): ChatMessage {
   const payload = asRecord(event.payload);
   if (payload.message && typeof payload.message === 'object') {
-    const raw = asRecord(payload.message);
-    return {
+    const raw = structuredClone(asRecord(payload.message));
+    const msg = {
       ...raw,
       id: asString(raw.id) ?? `m-${event.seq}-${event.id}`,
-    } as ChatMessage;
+    } as Record<string, unknown>;
+    if (msg.k === 'user') {
+      const rawAtts = Array.isArray(raw.attachments)
+        ? raw.attachments
+        : Array.isArray(payload.attachments)
+          ? payload.attachments
+          : undefined;
+      if (rawAtts && rawAtts.length > 0) {
+        msg.attachments = structuredClone(rawAtts as MessageAttachment[]);
+      } else {
+        delete msg.attachments;
+      }
+    }
+    return msg as ChatMessage;
   }
 
   const k = asString(payload.k) ?? (event.actor.kind === 'user' ? 'user' : 'bot');
@@ -202,8 +237,19 @@ function normalizeChatMessage(event: CanonicalEvent): ChatMessage {
   switch (k) {
     case 'day':
       return { id, k: 'day', text: asString(payload.text) ?? '今天' };
-    case 'user':
-      return { id, k: 'user', time, text: asString(payload.text) ?? '' };
+    case 'user': {
+      const attachments =
+        Array.isArray(payload.attachments) && payload.attachments.length > 0
+          ? structuredClone(payload.attachments as MessageAttachment[])
+          : undefined;
+      return {
+        id,
+        k: 'user',
+        time,
+        text: asString(payload.text) ?? '',
+        ...(attachments ? { attachments } : {}),
+      };
+    }
     case 'bot':
       return { id, k: 'bot', time, text: asString(payload.text) ?? '' };
     case 'dispatch':
@@ -302,6 +348,244 @@ function cleanNodeDiffTags(node: ProtoNode): ProtoNode {
     }
   }
   return cloned;
+}
+
+interface DetectedAccounts {
+  claude: boolean;
+  codex: boolean;
+  antigravity: boolean;
+  github: boolean;
+}
+
+const VALID_CLI_PROVIDERS = new Set<string>(['claude', 'codex', 'antigravity', 'acp']);
+const VALID_CLI_ACCOUNT_PROVIDERS = new Set<string>([
+  'claude',
+  'codex',
+  'antigravity',
+  'github',
+  'acp',
+]);
+const VALID_REASONING_EFFORTS = new Set<string>([
+  'none',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+]);
+
+function sanitizeCliProvider(value: unknown): DeviceCliProvider | undefined {
+  return typeof value === 'string' && VALID_CLI_PROVIDERS.has(value)
+    ? (value as DeviceCliProvider)
+    : undefined;
+}
+
+function sanitizeCliProviders(value: unknown): DeviceCliProvider[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value.filter(
+    (item): item is DeviceCliProvider =>
+      typeof item === 'string' && VALID_CLI_PROVIDERS.has(item),
+  );
+}
+
+function sanitizeCliAccounts(value: unknown): CliAccountStatus[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value
+    .filter(
+      (item): item is CliAccountStatus =>
+        Boolean(item) &&
+        typeof item === 'object' &&
+        VALID_CLI_ACCOUNT_PROVIDERS.has(String((item as Record<string, unknown>).provider)),
+    )
+    .map((item) => structuredClone(item));
+}
+
+function sanitizeReasoningEffort(value: unknown): ReasoningEffort | undefined {
+  return typeof value === 'string' && VALID_REASONING_EFFORTS.has(value)
+    ? (value as ReasoningEffort)
+    : undefined;
+}
+
+function sanitizeDiskVolumes(value: unknown): DiskVolume[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out: DiskVolume[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const mount = asString(rec.mount);
+    const usedGb = asNumber(rec.usedGb);
+    const totalGb = asNumber(rec.totalGb);
+    if (mount !== undefined && usedGb !== undefined && totalGb !== undefined) {
+      const vol: DiskVolume = { mount, usedGb, totalGb };
+      const label = asString(rec.label);
+      if (label !== undefined) vol.label = label;
+      out.push(vol);
+    }
+  }
+  return out;
+}
+
+function aggregateOnlineCliAccounts(devices: readonly DeviceNode[]): CliAccountStatus[] {
+  const byProvider = new Map<CliAccountStatus['provider'], CliAccountStatus>();
+  for (const device of devices) {
+    if (device.status !== 'online' || !Array.isArray(device.cliAccounts)) continue;
+    for (const acc of device.cliAccounts) {
+      if (!VALID_CLI_ACCOUNT_PROVIDERS.has(acc.provider)) continue;
+      const existing = byProvider.get(acc.provider);
+      if (!existing) {
+        byProvider.set(acc.provider, structuredClone(acc));
+      } else if (acc.authenticated && !existing.authenticated) {
+        byProvider.set(acc.provider, structuredClone(acc));
+      } else if (acc.installed && !existing.installed && !existing.authenticated) {
+        byProvider.set(acc.provider, structuredClone(acc));
+      }
+    }
+  }
+  return Array.from(byProvider.values());
+}
+
+function detectOnlineAccounts(devices: readonly DeviceNode[]): DetectedAccounts {
+  const online = devices.filter((d) => d.status === 'online');
+  const anyHasCliAccounts = online.some(
+    (d) => Array.isArray(d.cliAccounts) && d.cliAccounts.length > 0,
+  );
+  if (anyHasCliAccounts) {
+    const accounts = online.flatMap((d) => d.cliAccounts ?? []);
+    return {
+      claude: accounts.some((a) => a.provider === 'claude' && a.authenticated === true),
+      codex: accounts.some((a) => a.provider === 'codex' && a.authenticated === true),
+      antigravity: accounts.some((a) => a.provider === 'antigravity' && a.authenticated === true),
+      github: accounts.some((a) => a.provider === 'github' && a.authenticated === true),
+    };
+  }
+  return {
+    claude: online.some((d) => Array.isArray(d.cliProviders) && d.cliProviders.includes('claude')),
+    codex: online.some((d) => Array.isArray(d.cliProviders) && d.cliProviders.includes('codex')),
+    antigravity: online.some(
+      (d) => Array.isArray(d.cliProviders) && d.cliProviders.includes('antigravity'),
+    ),
+    github: online.some((d) => Array.isArray(d.tools) && d.tools.includes('gh')),
+  };
+}
+
+function syncAccountsFromDevices(
+  state: WorkspaceSnapshot,
+  before: DetectedAccounts,
+  forceEnableInstalled: boolean,
+): void {
+  const online = state.devices.filter((d) => d.status === 'online');
+  const aggregated = aggregateOnlineCliAccounts(state.devices);
+  if (aggregated.length > 0) {
+    state.cliAccounts = aggregated;
+  } else if (online.length === 0) {
+    state.cliAccounts = [];
+  }
+
+  const after = detectOnlineAccounts(state.devices);
+  const keys: Array<keyof DetectedAccounts> = ['claude', 'codex', 'antigravity', 'github'];
+  for (const key of keys) {
+    if (!after[key]) {
+      state.settings.accounts[key] = false;
+    } else if (forceEnableInstalled || !before[key]) {
+      state.settings.accounts[key] = true;
+    }
+  }
+}
+
+const MAX_USAGE_LOGS = 2000;
+
+function resolveModelAgentProvider(model: ModelDefinition): string | null {
+  if (model.vendor === 'anthropic') return 'claude';
+  if (model.vendor === 'openai') return 'codex';
+  if (model.vendor === 'antigravity') return 'antigravity';
+  if (model.id.startsWith('antigravity/')) return 'antigravity';
+  if (model.id.startsWith('anthropic/')) return 'claude';
+  if (model.id.startsWith('openai/')) return 'codex';
+  return null;
+}
+
+/** Models explicitly chosen in a `setting.updated` patch. */
+export function pickPreferredModels(
+  patch: Record<string, unknown>,
+): NonNullable<WorkspaceSnapshot['settings']['preferredModels']> {
+  const main = asString(patch.mainModel);
+  const review =
+    patch.review && typeof patch.review === 'object'
+      ? asString((patch.review as Record<string, unknown>).model)
+      : undefined;
+  return {
+    ...(main ? { main } : {}),
+    ...(review ? { review } : {}),
+  };
+}
+
+function reconcileSelectedModels(state: WorkspaceSnapshot): void {
+  const hiddenAgents = new Set(state.settings.hiddenAgents ?? []);
+  const hiddenModels = new Set(state.settings.hiddenModels ?? []);
+  const cliAccounts = Array.isArray(state.cliAccounts) ? state.cliAccounts : [];
+  const hasCliAccounts = cliAccounts.length > 0;
+  const authenticatedAgents = new Set<string>(
+    cliAccounts.filter((a) => a.authenticated === true).map((a) => a.provider),
+  );
+
+  const eligibleModels = state.models.filter((model) => {
+    if (hiddenModels.has(model.id)) return false;
+    const provider = resolveModelAgentProvider(model);
+    if (provider && hiddenAgents.has(provider)) return false;
+    if (hasCliAccounts && provider && !authenticatedAgents.has(provider)) {
+      return false;
+    }
+    return true;
+  });
+
+  const validModelIds = new Set(eligibleModels.map((m) => m.id));
+  const fallbackModel = eligibleModels[0]?.id ?? '';
+
+  // An explicit user choice always wins as soon as it is available. When its provider is only
+  // temporarily missing (slow CLI start, logged out), the fallback below is used meanwhile
+  // but the choice itself is kept.
+  const preferred = state.settings.preferredModels;
+  const resolvePreferred = (
+    id: string | undefined,
+  ): { id: string; inferredEffort?: ReasoningEffort } | undefined => {
+    if (!id) return undefined;
+    if (validModelIds.has(id)) return { id };
+    if (state.models.some((m) => m.id === id)) return undefined;
+    const matched = matchModelByStrippedBaseName(id, eligibleModels);
+    return matched && { id: matched.model.id, inferredEffort: matched.inferredEffort };
+  };
+  const preferredMain = resolvePreferred(preferred?.main);
+  if (preferredMain && preferredMain.id !== state.settings.mainModel) {
+    state.settings.mainModel = preferredMain.id;
+    if (preferredMain.inferredEffort) state.settings.mainEffort = preferredMain.inferredEffort;
+  }
+  const preferredReview = resolvePreferred(preferred?.review);
+  if (preferredReview) state.settings.review.model = preferredReview.id;
+
+  if (!state.settings.mainModel || !validModelIds.has(state.settings.mainModel)) {
+    const matched = state.settings.mainModel
+      ? matchModelByStrippedBaseName(state.settings.mainModel, eligibleModels)
+      : undefined;
+    if (matched) {
+      state.settings.mainModel = matched.model.id;
+      if (matched.inferredEffort) {
+        state.settings.mainEffort = matched.inferredEffort;
+      }
+    } else {
+      state.settings.mainModel = fallbackModel;
+    }
+  }
+  const mainBot = state.bots.main;
+  if (mainBot && (!mainBot.workStyle.model || !validModelIds.has(mainBot.workStyle.model))) {
+    const matched = mainBot.workStyle.model
+      ? matchModelByStrippedBaseName(mainBot.workStyle.model, eligibleModels)
+      : undefined;
+    mainBot.workStyle.model = matched ? matched.model.id : state.settings.mainModel || fallbackModel;
+  }
+  if (state.settings.review.model && !validModelIds.has(state.settings.review.model)) {
+    const matched = matchModelByStrippedBaseName(state.settings.review.model, eligibleModels);
+    state.settings.review.model = matched ? matched.model.id : fallbackModel;
+  }
 }
 
 function applyEventInPlace(
@@ -421,6 +705,12 @@ function applyEventInPlace(
         id,
         name: asString(payload.name) ?? id,
         repo: payload.repo === null ? null : (asString(payload.repo) ?? null),
+        ...('localPath' in payload
+          ? {
+              localPath:
+                payload.localPath === null ? null : (asString(payload.localPath) ?? null),
+            }
+          : {}),
         ds: payload.ds === null ? null : (asString(payload.ds) ?? null),
         frame: (asString(payload.frame) as ProjectFrame | undefined) ?? 'web',
         features: Array.isArray(payload.features)
@@ -443,6 +733,10 @@ function applyEventInPlace(
         if (name !== undefined) project.name = name;
         if ('repo' in payload) {
           project.repo = payload.repo === null ? null : (asString(payload.repo) ?? null);
+        }
+        if ('localPath' in payload) {
+          project.localPath =
+            payload.localPath === null ? null : (asString(payload.localPath) ?? null);
         }
         if ('ds' in payload) {
           project.ds = payload.ds === null ? null : (asString(payload.ds) ?? null);
@@ -681,9 +975,12 @@ function applyEventInPlace(
         unread: asBoolean(raw.unread),
         pinned: asBoolean(raw.pinned),
         archived: asBoolean(raw.archived),
-        cliProvider: asString(raw.cliProvider) as Session['cliProvider'],
+        cliProvider: sanitizeCliProvider(raw.cliProvider),
         sandbox: asString(raw.sandbox) as Session['sandbox'],
         viewMode: asString(raw.viewMode) as SessionViewMode | undefined,
+        effort: sanitizeReasoningEffort(raw.effort),
+        providerSessionId: asString(raw.providerSessionId),
+        cwd: asString(raw.cwd),
       };
 
       const idx = state.sessions.findIndex((s) => s.id === id);
@@ -736,12 +1033,30 @@ function applyEventInPlace(
         if (device !== undefined) session.device = device;
         const thread = asString(payload.thread);
         if (thread !== undefined) session.thread = thread;
-        const cliProvider = asString(payload.cliProvider) as Session['cliProvider'];
+        const cliProvider = sanitizeCliProvider(payload.cliProvider);
         if (cliProvider !== undefined) session.cliProvider = cliProvider;
         const sandbox = asString(payload.sandbox) as Session['sandbox'];
         if (sandbox !== undefined) session.sandbox = sandbox;
         const viewMode = asString(payload.viewMode) as SessionViewMode | undefined;
         if (viewMode !== undefined) session.viewMode = viewMode;
+        const effort = sanitizeReasoningEffort(payload.effort);
+        if (effort !== undefined) session.effort = effort;
+        if ('providerSessionId' in payload) {
+          const providerSessionId = asString(payload.providerSessionId);
+          if (providerSessionId && providerSessionId.trim() !== '') {
+            session.providerSessionId = providerSessionId;
+          } else {
+            delete session.providerSessionId;
+          }
+        }
+        if ('cwd' in payload) {
+          const cwd = asString(payload.cwd);
+          if (cwd && cwd.trim() !== '') {
+            session.cwd = cwd;
+          } else {
+            delete session.cwd;
+          }
+        }
       }
       break;
     }
@@ -779,14 +1094,25 @@ function applyEventInPlace(
     case 'session.model.switched': {
       const session = state.sessions.find((s) => s.id === event.entityId);
       const nextModel = asString(payload.model);
-      if (session && nextModel) {
-        session.model = nextModel;
-        const cliProvider = asString(payload.cliProvider) as Session['cliProvider'];
+      const nextEffort = sanitizeReasoningEffort(payload.effort);
+      if (session && (nextModel || nextEffort !== undefined)) {
+        const cliProvider = sanitizeCliProvider(payload.cliProvider);
+        const modelChanged = Boolean(nextModel && nextModel !== session.model);
+        const providerChanged = Boolean(cliProvider && cliProvider !== session.cliProvider);
+        if (nextModel) {
+          session.model = nextModel;
+        }
+        if (nextEffort !== undefined) {
+          session.effort = nextEffort;
+        }
         if (cliProvider) session.cliProvider = cliProvider;
+        if (modelChanged || providerChanged) {
+          delete session.providerSessionId;
+        }
         if (asString(payload.state)) session.state = asString(payload.state)!;
         session.time = asString(payload.time) ?? shortTime;
 
-        if (session.thread) {
+        if (nextModel && session.thread) {
           const thread = state.threads.find((t) => t.id === session.thread);
           if (thread) thread.model = nextModel;
         }
@@ -853,8 +1179,25 @@ function applyEventInPlace(
         payload.item && typeof payload.item === 'object'
           ? asRecord(payload.item)
           : payload;
+      const clonedItem = structuredClone(raw);
+      delete clonedItem.sessionId;
+      if (clonedItem.k === 'tool' && typeof raw.ok === 'boolean') {
+        clonedItem.ok = raw.ok;
+      }
+      if (clonedItem.k === 'user') {
+        const rawAtts = Array.isArray(raw.attachments)
+          ? raw.attachments
+          : Array.isArray(payload.attachments)
+            ? payload.attachments
+            : undefined;
+        if (rawAtts && rawAtts.length > 0) {
+          clonedItem.attachments = structuredClone(rawAtts as MessageAttachment[]);
+        } else {
+          delete clonedItem.attachments;
+        }
+      }
       const item = {
-        ...structuredClone(raw),
+        ...clonedItem,
         id: asString(raw.id) ?? `tr-${sessionId}-${event.seq}`,
         ts: asString(raw.ts) ?? event.ts,
       } as TranscriptItem;
@@ -1103,6 +1446,9 @@ function applyEventInPlace(
         proto: asString(raw.proto),
         desc: asString(raw.desc),
         subs,
+        comments: Array.isArray(raw.comments)
+          ? structuredClone(raw.comments as IssueComment[])
+          : undefined,
       };
 
       const idx = state.issues.findIndex((it) => it.id === id);
@@ -1182,11 +1528,35 @@ function applyEventInPlace(
           issue.subs.splice(removeSubIdx, 1);
         }
 
-        const comment = asString(payload.comment);
-        if (comment !== undefined && comment.trim() !== '') {
-          const author = event.actor.name ?? event.actor.id;
-          const line = `[${shortTime} · ${author}] ${comment}`;
-          issue.desc = issue.desc ? `${issue.desc}\n\n${line}` : line;
+        if (Array.isArray(payload.comments)) {
+          issue.comments = structuredClone(payload.comments as IssueComment[]);
+        }
+
+        if (payload.comment !== undefined) {
+          if (typeof payload.comment === 'string') {
+            const text = payload.comment.trim();
+            if (text !== '') {
+              if (!issue.comments) issue.comments = [];
+              issue.comments.push({
+                id: `cmt-${issue.id}-${event.seq}`,
+                author: event.actor.name ?? event.actor.id,
+                time: shortTime,
+                text,
+              });
+            }
+          } else if (payload.comment && typeof payload.comment === 'object') {
+            const rawComment = asRecord(payload.comment);
+            const text = asString(rawComment.text)?.trim();
+            if (text) {
+              if (!issue.comments) issue.comments = [];
+              issue.comments.push({
+                id: asString(rawComment.id) ?? `cmt-${issue.id}-${event.seq}`,
+                author: asString(rawComment.author) ?? event.actor.name ?? event.actor.id,
+                time: asString(rawComment.time) ?? shortTime,
+                text,
+              });
+            }
+          }
         }
 
         issue.updated = asString(payload.updated) ?? shortTime;
@@ -1320,6 +1690,7 @@ function applyEventInPlace(
             time: asString(raw.time) ?? '09:00',
             channel: asString(raw.channel) ?? 'main',
             model: asString(raw.model) ?? state.settings.mainModel,
+            effort: sanitizeReasoningEffort(raw.effort),
             device: asString(raw.device) ?? state.settings.defaultDevice ?? 'local',
             notify: (asString(raw.notify) as ScheduleNotify | undefined) ?? 'found',
             until: (asString(raw.until) as ScheduleUntil | undefined) ?? 'never',
@@ -1357,6 +1728,8 @@ function applyEventInPlace(
         if (channel !== undefined) schedule.channel = channel;
         const model = asString(payload.model);
         if (model !== undefined) schedule.model = model;
+        const effort = sanitizeReasoningEffort(payload.effort);
+        if (effort !== undefined) schedule.effort = effort;
         const device = asString(payload.device);
         if (device !== undefined) schedule.device = device;
         const notify = asString(payload.notify) as ScheduleNotify | undefined;
@@ -1383,14 +1756,27 @@ function applyEventInPlace(
           payload.run && typeof payload.run === 'object'
             ? asRecord(payload.run)
             : payload;
-        const run: ScheduleRun = {
-          id: asString(raw.id) ?? `run-${event.entityId}-${event.seq}`,
-          time: asString(raw.time) ?? shortTime,
-          st: (asString(raw.st) as ScheduleRunStatus | undefined) ?? 'ok',
-          sum: asString(raw.sum) ?? '',
-          thread: asString(raw.thread),
-        };
-        schedule.runs.unshift(run);
+        const runId = asString(raw.id) ?? `run-${event.entityId}-${event.seq}`;
+        const existingIdx = schedule.runs.findIndex((r) => r.id === runId);
+        if (existingIdx >= 0) {
+          const prev = schedule.runs[existingIdx];
+          schedule.runs[existingIdx] = {
+            ...prev,
+            time: asString(raw.time) ?? prev.time,
+            st: (asString(raw.st) as ScheduleRunStatus | undefined) ?? prev.st,
+            sum: asString(raw.sum) ?? prev.sum,
+            thread: asString(raw.thread) ?? prev.thread,
+          };
+        } else {
+          const run: ScheduleRun = {
+            id: runId,
+            time: asString(raw.time) ?? shortTime,
+            st: (asString(raw.st) as ScheduleRunStatus | undefined) ?? 'ok',
+            sum: asString(raw.sum) ?? '',
+            thread: asString(raw.thread),
+          };
+          schedule.runs.unshift(run);
+        }
       }
       break;
     }
@@ -1787,13 +2173,21 @@ function applyEventInPlace(
      * Devices, Integrations & Settings
      * ====================================================================== */
     case 'device.registered': {
+      const beforeAccounts = detectOnlineAccounts(state.devices);
       const raw =
         payload.device && typeof payload.device === 'object'
           ? asRecord(payload.device)
           : payload;
+      const cloned = structuredClone(raw);
+      const sanitizedProviders = sanitizeCliProviders(cloned.cliProviders);
+      const sanitizedAccounts = sanitizeCliAccounts(cloned.cliAccounts);
+      const sanitizedDiskVolumes = sanitizeDiskVolumes(cloned.diskVolumes);
       const device = {
-        ...structuredClone(raw),
+        ...cloned,
         id: asString(raw.id) ?? event.entityId,
+        cliProviders: sanitizedProviders ?? [],
+        ...(sanitizedAccounts !== undefined ? { cliAccounts: sanitizedAccounts } : {}),
+        ...(sanitizedDiskVolumes !== undefined ? { diskVolumes: sanitizedDiskVolumes } : {}),
       } as DeviceNode;
       const idx = state.devices.findIndex((d) => d.id === device.id);
       if (idx >= 0) {
@@ -1801,14 +2195,21 @@ function applyEventInPlace(
       } else {
         state.devices.push(device);
       }
+      syncAccountsFromDevices(state, beforeAccounts, false);
+      reconcileSelectedModels(state);
       break;
     }
 
     case 'device.status.updated': {
+      const beforeAccounts = detectOnlineAccounts(state.devices);
       const device = state.devices.find((d) => d.id === event.entityId);
+      let affectsAccounts = false;
       if (device) {
         const status = asString(payload.status) as DeviceNode['status'] | undefined;
-        if (status !== undefined) device.status = status;
+        if (status !== undefined) {
+          device.status = status;
+          affectsAccounts = true;
+        }
         const cpu = asNumber(payload.cpu);
         if (cpu !== undefined) device.cpu = Math.max(0, Math.min(100, cpu));
         if (Array.isArray(payload.mem) && payload.mem.length === 2) {
@@ -1816,6 +2217,10 @@ function applyEventInPlace(
         }
         if (Array.isArray(payload.disk) && payload.disk.length === 2) {
           device.disk = [Number(payload.disk[0]), Number(payload.disk[1])];
+        }
+        const diskVolumes = sanitizeDiskVolumes(payload.diskVolumes);
+        if (diskVolumes !== undefined) {
+          device.diskVolumes = diskVolumes;
         }
         const latency = asString(payload.latency);
         if (latency !== undefined) device.latency = latency;
@@ -1826,28 +2231,50 @@ function applyEventInPlace(
         const capabilities = asStringArray(payload.capabilities);
         if (capabilities !== undefined) device.capabilities = capabilities;
         const tools = asStringArray(payload.tools);
-        if (tools !== undefined) device.tools = tools;
-        const cliProviders = asStringArray(payload.cliProviders) as
-          | DeviceNode['cliProviders']
-          | undefined;
-        if (cliProviders !== undefined) device.cliProviders = cliProviders;
+        if (tools !== undefined) {
+          device.tools = tools;
+          affectsAccounts = true;
+        }
+        const cliProviders = sanitizeCliProviders(payload.cliProviders);
+        if (cliProviders !== undefined) {
+          device.cliProviders = cliProviders;
+          affectsAccounts = true;
+        }
+        const cliAccounts = sanitizeCliAccounts(payload.cliAccounts);
+        if (cliAccounts !== undefined) {
+          device.cliAccounts = cliAccounts;
+          affectsAccounts = true;
+        }
         const repos = asStringArray(payload.repos);
         if (repos !== undefined) device.repos = repos;
+      }
+      if (affectsAccounts) {
+        syncAccountsFromDevices(state, beforeAccounts, false);
+        reconcileSelectedModels(state);
       }
       break;
     }
 
     case 'device.removed': {
+      const beforeAccounts = detectOnlineAccounts(state.devices);
       state.devices = state.devices.filter((d) => d.id !== event.entityId);
+      syncAccountsFromDevices(state, beforeAccounts, false);
+      reconcileSelectedModels(state);
       break;
     }
 
     case 'integration.toggled': {
+      if (asBoolean(payload.deleted) === true || asBoolean(payload.removed) === true) {
+        state.integrations = state.integrations.filter((it) => it.id !== event.entityId);
+        break;
+      }
       const item = state.integrations.find((it) => it.id === event.entityId);
       if (item) {
         item.on = asBoolean(payload.on) ?? !item.on;
         const name = asString(payload.name);
         if (name !== undefined) item.name = name;
+        const desc = asString(payload.desc);
+        if (desc !== undefined) item.desc = desc;
         const where = asStringArray(payload.where);
         if (where !== undefined) item.where = where;
       }
@@ -1864,6 +2291,7 @@ function applyEventInPlace(
         id,
         cat: (asString(raw.cat) as IntegrationCategory | undefined) ?? 'mcp',
         name: asString(raw.name) ?? id,
+        desc: asString(raw.desc),
         icon: asString(raw.icon) ?? 'plug',
         where: asStringArray(raw.where) ?? [],
         on: asBoolean(raw.on) ?? true,
@@ -1878,14 +2306,58 @@ function applyEventInPlace(
     }
 
     case 'setting.updated': {
-      const patch =
+      const rawPatch =
         payload.patch && typeof payload.patch === 'object'
           ? asRecord(payload.patch)
           : payload;
+      const sanitizedPatch = structuredClone(rawPatch);
+      delete sanitizedPatch.sandbox;
+
+      if (sanitizedPatch.mainEffort !== undefined) {
+        const effort = sanitizeReasoningEffort(sanitizedPatch.mainEffort);
+        if (effort !== undefined) sanitizedPatch.mainEffort = effort;
+        else delete sanitizedPatch.mainEffort;
+      }
+      if (sanitizedPatch.hiddenAgents !== undefined) {
+        const hiddenAgents = asStringArray(sanitizedPatch.hiddenAgents);
+        if (hiddenAgents !== undefined) sanitizedPatch.hiddenAgents = hiddenAgents;
+        else delete sanitizedPatch.hiddenAgents;
+      }
+      if (sanitizedPatch.hiddenModels !== undefined) {
+        const hiddenModels = asStringArray(sanitizedPatch.hiddenModels);
+        if (hiddenModels !== undefined) sanitizedPatch.hiddenModels = hiddenModels;
+        else delete sanitizedPatch.hiddenModels;
+      }
+      if (
+        sanitizedPatch.accounts &&
+        typeof sanitizedPatch.accounts === 'object' &&
+        !Array.isArray(sanitizedPatch.accounts)
+      ) {
+        const rawAcc = sanitizedPatch.accounts as Record<string, unknown>;
+        const cleanAcc: Record<string, boolean> = {};
+        for (const key of ['claude', 'codex', 'antigravity', 'github'] as const) {
+          if (typeof rawAcc[key] === 'boolean') {
+            cleanAcc[key] = rawAcc[key];
+          }
+        }
+        sanitizedPatch.accounts = cleanAcc;
+      }
+
       deepMergePlain(
         state.settings as unknown as Record<string, unknown>,
-        patch,
+        sanitizedPatch,
       );
+      const picked = pickPreferredModels(sanitizedPatch);
+      if (Object.keys(picked).length > 0) {
+        state.settings.preferredModels = { ...state.settings.preferredModels, ...picked };
+      }
+      if (
+        'hiddenAgents' in sanitizedPatch ||
+        'hiddenModels' in sanitizedPatch ||
+        'accounts' in sanitizedPatch
+      ) {
+        reconcileSelectedModels(state);
+      }
       break;
     }
 
@@ -1922,6 +2394,9 @@ function applyEventInPlace(
         cost: Math.max(0, cost),
       };
       state.usageLogs.unshift(log);
+      if (state.usageLogs.length > MAX_USAGE_LOGS) {
+        state.usageLogs.length = MAX_USAGE_LOGS;
+      }
 
       const hour = asNumber(payload.hour) ?? deterministicHour(event.ts);
       if (hour !== null && hour >= 0 && hour < state.hourlyTokensK.length) {
@@ -1933,25 +2408,135 @@ function applyEventInPlace(
     }
 
     /* ========================================================================
-     * Benchmarks, Routing & Orchestration Guide
+     * Catalog, Benchmarks, Routing & Orchestration Guide
      * ====================================================================== */
+    case 'catalog.synced': {
+      if (Array.isArray(payload.vendors)) {
+        state.vendors = structuredClone(payload.vendors as Vendor[]);
+      }
+      if (payload.modelPrices && typeof payload.modelPrices === 'object') {
+        state.modelPrices = structuredClone(
+          payload.modelPrices as Record<string, ModelPrice>,
+        );
+      }
+      if (Array.isArray(payload.models)) {
+        const { models, remap } = sanitizeCatalogModels(payload.models as ModelDefinition[]);
+        state.models = models;
+        applyModelRemapsToSnapshot(state as unknown as Record<string, unknown>, remap);
+      }
+      const sanitizedAccounts = sanitizeCliAccounts(payload.cliAccounts);
+      if (sanitizedAccounts !== undefined) {
+        state.cliAccounts = sanitizedAccounts;
+        state.settings.accounts = {
+          claude: sanitizedAccounts.some(
+            (a) => a.provider === 'claude' && a.authenticated === true,
+          ),
+          codex: sanitizedAccounts.some(
+            (a) => a.provider === 'codex' && a.authenticated === true,
+          ),
+          antigravity: sanitizedAccounts.some(
+            (a) => a.provider === 'antigravity' && a.authenticated === true,
+          ),
+          github: sanitizedAccounts.some(
+            (a) => a.provider === 'github' && a.authenticated === true,
+          ),
+        };
+      }
+      if (payload.mode === 'live' || payload.mode === 'empty') {
+        state.mode = payload.mode as WorkspaceMode;
+      }
+      reconcileSelectedModels(state);
+      break;
+    }
+
+    case 'benchmark.score.set': {
+      const benchId =
+        asString(payload.benchmarkId) ?? asString(payload.domain) ?? event.entityId;
+      const modelId = asString(payload.modelId);
+      const fetchedAt = asString(payload.fetchedAt) ?? event.ts;
+      const sourceLabel = asString(payload.source) ?? asString(payload.src) ?? '手动录入';
+
+      if (modelId && benchId) {
+        if (payload.score === null) {
+          const existing = state.benchmarks[benchId];
+          if (existing) {
+            delete existing.scores[modelId];
+            existing.fetchedAt = fetchedAt;
+          }
+          state.settings.benchmarks.updatedAt = fetchedAt;
+        } else {
+          const score = asNumber(payload.score);
+          if (score !== undefined) {
+            if (!state.benchmarks[benchId]) {
+              const domainDef = state.benchmarkDomains.find((d) => d.id === benchId);
+              state.benchmarks[benchId] = {
+                id: benchId,
+                name: asString(payload.name) ?? domainDef?.name ?? benchId,
+                what: asString(payload.what) ?? '',
+                src: sourceLabel,
+                unit: payload.unit === 'Elo' ? 'Elo' : '%',
+                scores: {},
+                verified: asBoolean(payload.verified) ?? true,
+              };
+            }
+            const bench = state.benchmarks[benchId];
+            bench.scores[modelId] = score;
+            bench.src = sourceLabel;
+            bench.fetchedAt = fetchedAt;
+            if (typeof payload.sourceUrl === 'string') {
+              bench.sourceUrl = payload.sourceUrl;
+            }
+            if (typeof payload.verified === 'boolean') {
+              bench.verified = payload.verified;
+            }
+            if (typeof payload.cohort === 'string') {
+              bench.cohort = payload.cohort;
+            }
+            state.settings.benchmarks.updatedAt = fetchedAt;
+          }
+        }
+      }
+      break;
+    }
+
+    case 'benchmark.updated':
     case 'benchmark.refreshed': {
-      if (payload.benchmarks && typeof payload.benchmarks === 'object') {
+      const replace = asBoolean(payload.replace) === true;
+      if (replace) {
+        state.benchmarks = {};
+      }
+
+      if (Array.isArray(payload.benchmarks)) {
+        for (const item of payload.benchmarks as ModelBenchmark[]) {
+          if (!item || typeof item !== 'object' || typeof item.id !== 'string') continue;
+          state.benchmarks[item.id] = structuredClone(item);
+        }
+      } else if (payload.benchmarks && typeof payload.benchmarks === 'object') {
         const updates = asRecord(payload.benchmarks);
         for (const [benchId, rawBench] of Object.entries(updates)) {
           if (!rawBench || typeof rawBench !== 'object') continue;
           const benchObj = asRecord(rawBench);
-          if (state.benchmarks[benchId]) {
+          if (state.benchmarks[benchId] && !replace) {
+            const existing = state.benchmarks[benchId];
+            if (typeof benchObj.name === 'string') existing.name = benchObj.name;
+            if (typeof benchObj.what === 'string') existing.what = benchObj.what;
+            if (typeof benchObj.src === 'string') existing.src = benchObj.src;
+            if (benchObj.unit === '%' || benchObj.unit === 'Elo') existing.unit = benchObj.unit;
+            if (typeof benchObj.sourceUrl === 'string') existing.sourceUrl = benchObj.sourceUrl;
+            if (typeof benchObj.fetchedAt === 'string') existing.fetchedAt = benchObj.fetchedAt;
+            if (typeof benchObj.verified === 'boolean') existing.verified = benchObj.verified;
+            if (typeof benchObj.cohort === 'string') existing.cohort = benchObj.cohort;
+            else if (benchObj.cohort === null) delete existing.cohort;
             if (benchObj.scores && typeof benchObj.scores === 'object') {
               Object.assign(
-                state.benchmarks[benchId].scores,
+                existing.scores,
                 benchObj.scores as Record<string, number>,
               );
             } else {
               // Allow direct modelId -> score map
               for (const [k, v] of Object.entries(benchObj)) {
                 if (typeof v === 'number') {
-                  state.benchmarks[benchId].scores[k] = v;
+                  existing.scores[k] = v;
                 }
               }
             }
@@ -1959,6 +2544,9 @@ function applyEventInPlace(
             state.benchmarks[benchId] = structuredClone(rawBench as ModelBenchmark);
           }
         }
+      } else if (payload.benchmark && typeof payload.benchmark === 'object') {
+        const bench = structuredClone(payload.benchmark as ModelBenchmark);
+        state.benchmarks[bench.id] = bench;
       } else if (
         state.benchmarks[event.entityId] &&
         payload.scores &&
@@ -1968,10 +2556,31 @@ function applyEventInPlace(
           state.benchmarks[event.entityId].scores,
           payload.scores as Record<string, number>,
         );
+        if (typeof payload.sourceUrl === 'string') {
+          state.benchmarks[event.entityId].sourceUrl = payload.sourceUrl;
+        }
+        if (typeof payload.fetchedAt === 'string') {
+          state.benchmarks[event.entityId].fetchedAt = payload.fetchedAt;
+        }
+        if (typeof payload.verified === 'boolean') {
+          state.benchmarks[event.entityId].verified = payload.verified;
+        }
+        if (typeof payload.cohort === 'string') {
+          state.benchmarks[event.entityId].cohort = payload.cohort;
+        } else if (payload.cohort === null) {
+          delete state.benchmarks[event.entityId].cohort;
+        }
+      }
+
+      if (payload.modelPrices && typeof payload.modelPrices === 'object') {
+        Object.assign(
+          state.modelPrices,
+          structuredClone(payload.modelPrices as Record<string, ModelPrice>),
+        );
       }
 
       state.settings.benchmarks.updatedAt =
-        asString(payload.updatedAt) ?? shortTime;
+        asString(payload.fetchedAt) ?? asString(payload.updatedAt) ?? shortTime;
       break;
     }
 
@@ -1989,6 +2598,8 @@ function applyEventInPlace(
         }
         const manualModel = asString(payload.manualModel);
         if (manualModel !== undefined) existing.manualModel = manualModel;
+        const effort = sanitizeReasoningEffort(payload.effort);
+        if (effort !== undefined) existing.effort = effort;
         if (payload.weights && typeof payload.weights === 'object') {
           existing.weights = structuredClone(payload.weights as Record<string, number>);
         }
@@ -2008,6 +2619,7 @@ function applyEventInPlace(
           strategy: (asString(payload.strategy) as RoutingStrategy | undefined) ?? 'strongest',
           tolerancePct: asNumber(payload.tolerancePct) ?? 10,
           manualModel: asString(payload.manualModel) ?? 'auto',
+          effort: sanitizeReasoningEffort(payload.effort),
           weights:
             payload.weights && typeof payload.weights === 'object'
               ? structuredClone(payload.weights as Record<string, number>)
@@ -2043,10 +2655,16 @@ function applyEventInPlace(
      * Release & Workspace
      * ====================================================================== */
     case 'release.updated': {
-      const action = asString(payload.action);
+      const relPayload =
+        payload.release && typeof payload.release === 'object'
+          ? asRecord(payload.release)
+          : payload;
+      const action = asString(relPayload.action) ?? asString(payload.action);
       if (action === 'update') {
         const nextVer =
-          asString(payload.targetVersion) ?? state.release.availableVersion;
+          asString(relPayload.targetVersion) ??
+          asString(payload.targetVersion) ??
+          state.release.availableVersion;
         if (nextVer && nextVer !== state.release.currentVersion) {
           const prev = state.release.currentVersion;
           state.release.keptVersions = [
@@ -2056,29 +2674,194 @@ function applyEventInPlace(
           state.release.currentVersion = nextVer;
           state.release.availableVersion = null;
           state.release.phase = null;
+          state.release.error = null;
+          delete state.release.availableTag;
+          delete state.release.availableUrl;
+          delete state.release.availableAssetName;
+          delete state.release.availableAssetSize;
+          delete state.release.availableDownloadUrl;
+          delete state.release.availableSha256;
+          delete state.release.availableHotAssetName;
+          delete state.release.availableHotAssetSize;
+          delete state.release.availableHotDownloadUrl;
+          delete state.release.availableHotSha256;
+          state.release.updateKind = null;
+          delete state.release.downloadedPath;
+          delete state.release.downloadProgress;
+          state.release.downloadSpeedBps = null;
+          state.release.downloadedBytes = null;
+          state.release.downloadTotalBytes = null;
+          state.release.activeDownloadSource = null;
         }
       }
 
-      const currentVersion = asString(payload.currentVersion);
+      const currentVersion = asString(relPayload.currentVersion);
       if (currentVersion !== undefined) state.release.currentVersion = currentVersion;
-      if ('availableVersion' in payload) {
-        state.release.availableVersion =
-          payload.availableVersion === null ? null : (asString(payload.availableVersion) ?? null);
+      if ('availableVersion' in relPayload) {
+        const nextAvailable =
+          relPayload.availableVersion === null
+            ? null
+            : (asString(relPayload.availableVersion) ?? null);
+        state.release.availableVersion = nextAvailable;
+        if (nextAvailable === null) {
+          // When availableVersion is cleared to null (e.g., startup version reconciliation
+          // or already up-to-date), clear all stale pending-update / download fields even
+          // if undefined keys were stripped during JSON serialization.
+          delete state.release.availableTag;
+          delete state.release.availableUrl;
+          delete state.release.availableAssetName;
+          delete state.release.availableAssetSize;
+          delete state.release.availableDownloadUrl;
+          delete state.release.availableSha256;
+          delete state.release.availableHotAssetName;
+          delete state.release.availableHotAssetSize;
+          delete state.release.availableHotDownloadUrl;
+          delete state.release.availableHotSha256;
+          state.release.updateKind = null;
+          delete state.release.downloadedPath;
+          delete state.release.downloadProgress;
+          state.release.downloadSpeedBps = null;
+          state.release.downloadedBytes = null;
+          state.release.downloadTotalBytes = null;
+          state.release.activeDownloadSource = null;
+        }
       }
-      if ('phase' in payload) {
+      if ('phase' in relPayload) {
         state.release.phase =
-          payload.phase === null ? null : ((asString(payload.phase) as ReleasePhase) ?? null);
+          relPayload.phase === null
+            ? null
+            : ((asString(relPayload.phase) as ReleasePhase) ?? null);
       }
-      const keptVersions = asStringArray(payload.keptVersions);
+      if ('repo' in relPayload) {
+        const repo = asString(relPayload.repo);
+        if (repo !== undefined) state.release.repo = repo;
+        else delete state.release.repo;
+      }
+      if ('lastCheckedAt' in relPayload) {
+        const lastCheckedAt = asString(relPayload.lastCheckedAt);
+        if (lastCheckedAt !== undefined) state.release.lastCheckedAt = lastCheckedAt;
+        else delete state.release.lastCheckedAt;
+      }
+      if ('availableTag' in relPayload) {
+        const availableTag = asString(relPayload.availableTag);
+        if (availableTag !== undefined) state.release.availableTag = availableTag;
+        else delete state.release.availableTag;
+      }
+      if ('availableUrl' in relPayload) {
+        const availableUrl = asString(relPayload.availableUrl);
+        if (availableUrl !== undefined) state.release.availableUrl = availableUrl;
+        else delete state.release.availableUrl;
+      }
+      if ('availableAssetName' in relPayload) {
+        const availableAssetName = asString(relPayload.availableAssetName);
+        if (availableAssetName !== undefined) state.release.availableAssetName = availableAssetName;
+        else delete state.release.availableAssetName;
+      }
+      if ('availableAssetSize' in relPayload) {
+        const availableAssetSize = asNumber(relPayload.availableAssetSize);
+        if (availableAssetSize !== undefined) state.release.availableAssetSize = availableAssetSize;
+        else delete state.release.availableAssetSize;
+      }
+      if ('availableDownloadUrl' in relPayload) {
+        const availableDownloadUrl = asString(relPayload.availableDownloadUrl);
+        if (availableDownloadUrl !== undefined) {
+          state.release.availableDownloadUrl = availableDownloadUrl;
+        } else {
+          delete state.release.availableDownloadUrl;
+        }
+      }
+      if ('availableSha256' in relPayload) {
+        const availableSha256 = asString(relPayload.availableSha256);
+        if (availableSha256 !== undefined) state.release.availableSha256 = availableSha256;
+        else delete state.release.availableSha256;
+      }
+      if ('availableHotAssetName' in relPayload) {
+        const availableHotAssetName = asString(relPayload.availableHotAssetName);
+        if (availableHotAssetName !== undefined) {
+          state.release.availableHotAssetName = availableHotAssetName;
+        } else {
+          delete state.release.availableHotAssetName;
+        }
+      }
+      if ('availableHotAssetSize' in relPayload) {
+        const availableHotAssetSize = asNumber(relPayload.availableHotAssetSize);
+        if (availableHotAssetSize !== undefined) {
+          state.release.availableHotAssetSize = availableHotAssetSize;
+        } else {
+          delete state.release.availableHotAssetSize;
+        }
+      }
+      if ('availableHotDownloadUrl' in relPayload) {
+        const availableHotDownloadUrl = asString(relPayload.availableHotDownloadUrl);
+        if (availableHotDownloadUrl !== undefined) {
+          state.release.availableHotDownloadUrl = availableHotDownloadUrl;
+        } else {
+          delete state.release.availableHotDownloadUrl;
+        }
+      }
+      if ('availableHotSha256' in relPayload) {
+        const availableHotSha256 = asString(relPayload.availableHotSha256);
+        if (availableHotSha256 !== undefined) {
+          state.release.availableHotSha256 = availableHotSha256;
+        } else {
+          delete state.release.availableHotSha256;
+        }
+      }
+      if ('updateKind' in relPayload) {
+        if (relPayload.updateKind === 'hot' || relPayload.updateKind === 'full') {
+          state.release.updateKind = relPayload.updateKind;
+        } else {
+          state.release.updateKind = null;
+        }
+      }
+      if ('downloadedPath' in relPayload) {
+        const downloadedPath = asString(relPayload.downloadedPath);
+        if (downloadedPath !== undefined) state.release.downloadedPath = downloadedPath;
+        else delete state.release.downloadedPath;
+      }
+      if ('downloadProgress' in relPayload) {
+        const downloadProgress = asNumber(relPayload.downloadProgress);
+        if (downloadProgress !== undefined) {
+          state.release.downloadProgress = Math.max(0, Math.min(1, downloadProgress));
+        } else {
+          delete state.release.downloadProgress;
+        }
+      }
+      if ('downloadSpeedBps' in relPayload) {
+        const downloadSpeedBps = asNumber(relPayload.downloadSpeedBps);
+        state.release.downloadSpeedBps =
+          downloadSpeedBps !== undefined ? Math.max(0, downloadSpeedBps) : null;
+      }
+      if ('downloadedBytes' in relPayload) {
+        const downloadedBytes = asNumber(relPayload.downloadedBytes);
+        state.release.downloadedBytes =
+          downloadedBytes !== undefined ? Math.max(0, Math.floor(downloadedBytes)) : null;
+      }
+      if ('downloadTotalBytes' in relPayload) {
+        const downloadTotalBytes = asNumber(relPayload.downloadTotalBytes);
+        state.release.downloadTotalBytes =
+          downloadTotalBytes !== undefined ? Math.max(0, Math.floor(downloadTotalBytes)) : null;
+      }
+      if ('activeDownloadSource' in relPayload) {
+        state.release.activeDownloadSource =
+          relPayload.activeDownloadSource === null
+            ? null
+            : (asString(relPayload.activeDownloadSource) ?? null);
+      }
+      if ('error' in relPayload) {
+        state.release.error =
+          relPayload.error === null ? null : (asString(relPayload.error) ?? null);
+      }
+      const keptVersions = asStringArray(relPayload.keptVersions);
       if (keptVersions !== undefined) state.release.keptVersions = keptVersions;
-      if (Array.isArray(payload.releases)) {
-        state.release.releases = structuredClone(payload.releases as ReleaseEntry[]);
+      if (Array.isArray(relPayload.releases)) {
+        state.release.releases = structuredClone(relPayload.releases as ReleaseEntry[]);
       }
-      if (payload.addRelease && typeof payload.addRelease === 'object') {
-        state.release.releases.unshift(structuredClone(payload.addRelease as ReleaseEntry));
+      if (relPayload.addRelease && typeof relPayload.addRelease === 'object') {
+        state.release.releases.unshift(structuredClone(relPayload.addRelease as ReleaseEntry));
       }
-      if (payload.devBuild && typeof payload.devBuild === 'object') {
-        Object.assign(state.release.devBuild, structuredClone(asRecord(payload.devBuild)));
+      if (relPayload.devBuild && typeof relPayload.devBuild === 'object') {
+        Object.assign(state.release.devBuild, structuredClone(asRecord(relPayload.devBuild)));
       }
       if (payload.settings && typeof payload.settings === 'object') {
         deepMergePlain(
@@ -2101,6 +2884,14 @@ function applyEventInPlace(
         ].slice(0, 5);
       }
       state.release.phase = null;
+      state.release.error = null;
+      state.release.updateKind = null;
+      delete state.release.downloadedPath;
+      delete state.release.downloadProgress;
+      state.release.downloadSpeedBps = null;
+      state.release.downloadedBytes = null;
+      state.release.downloadTotalBytes = null;
+      state.release.activeDownloadSource = null;
       // Per docs/04 section 5: rolling back pauses auto-updates until manually re-enabled.
       if (asBoolean(payload.keepAutoUpdate) !== true) {
         state.settings.release.auto = false;
@@ -2109,8 +2900,7 @@ function applyEventInPlace(
     }
 
     case 'workspace.reset': {
-      const mode = payload.mode === 'prototype' ? 'prototype' : 'empty';
-      const next = mode === 'empty' ? createEmptySeedState() : createPrototypeSeedState();
+      const next = createInitialWorkspaceState();
       next.lastEventSeq = event.seq;
       return next;
     }

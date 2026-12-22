@@ -1,17 +1,24 @@
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import type { WebSocket } from 'ws';
 import type { KernelHost } from '@dynamic/kernel';
 import {
   resolveProviderForModel,
   type ModelGatewayRegistry,
+  type TurnObserver,
 } from '@dynamic/model-gateway';
 import {
+  CliTurnAttachmentSchema,
+  type CliTurnRequest,
   WsClientMessageSchema,
+  type CliAccountStatus,
   type CliProviderKind,
   type CliStreamChunk,
+  type CliTurnAttachment,
   type DeviceNode,
   type EventActor,
+  type ReasoningEffort,
   type SandboxMode,
   type WorkerJob,
   type WorkerJobResult,
@@ -25,8 +32,9 @@ const WORKER_ACTOR: EventActor = {
   name: 'Worker Hub',
 };
 
-const DEFAULT_JOB_TIMEOUT_MS = 120_000;
+const DEFAULT_JOB_TIMEOUT_MS = 180_000;
 const DEFAULT_EXEC_TIMEOUT_MS = 30_000;
+const DEFAULT_INACTIVITY_THRESHOLD_MS = 30_000;
 
 export interface ConnectedWorkerInfo {
   deviceId: string;
@@ -50,14 +58,30 @@ export interface TerminalExitRelayEvent {
   exitCode: number;
 }
 
+export interface DeviceTelemetryEvent {
+  deviceId: string;
+  cpu: number;
+  mem: [number, number];
+  disk: [number, number];
+  diskVolumes?: DeviceNode['diskVolumes'];
+  latency?: number;
+  ts: string;
+}
+
 export interface WorkerHubOptions {
   kernel: KernelHost;
   gatewayRegistry: ModelGatewayRegistry;
   workerToken?: string;
   defaultCwd?: string;
   defaultJobTimeoutMs?: number;
+  /** Minimum timeoutMs above which timeout acts as a sliding inactivity timer (default: 30_000) */
+  inactivityTimeoutThresholdMs?: number;
+  /** Watches model turns run by a Worker (local ones go through `gatewayRegistry`) */
+  turnObserver?: TurnObserver;
   onTerminalData?: (event: TerminalDataRelayEvent) => void;
   onTerminalExit?: (event: TerminalExitRelayEvent) => void;
+  onDeviceTelemetry?: (event: DeviceTelemetryEvent) => void;
+  onWorkerRegistered?: (device: DeviceNode) => void | Promise<void>;
 }
 
 interface PendingJobEntry {
@@ -68,6 +92,9 @@ interface PendingJobEntry {
   onChunk?: (chunk: CliStreamChunk) => void;
   resolve: (result: WorkerJobResult) => void;
   timer: ReturnType<typeof setTimeout>;
+  maxWallTimer?: ReturnType<typeof setTimeout>;
+  resetIdleTimer?: () => void;
+  clearTimers: () => void;
 }
 
 interface ConnectedWorkerSocket {
@@ -76,17 +103,57 @@ interface ConnectedWorkerSocket {
   device: DeviceNode;
   connectedAt: string;
   lastHeartbeatAt: string;
+  isLoopback: boolean;
+}
+
+const MAX_ATTACHMENT_INLINE_BYTES = 10 * 1024 * 1024;
+
+function isLoopbackAddress(addr?: string): boolean {
+  if (!addr) return true;
+  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+}
+
+async function enrichJobAttachmentsForRemoteWorker(job: WorkerJob): Promise<WorkerJob> {
+  if (job.kind !== 'cli.turn') return job;
+  const payload = asRecord(job.payload);
+  if (!Array.isArray(payload.attachments) || payload.attachments.length === 0) {
+    return job;
+  }
+  const parsed = CliTurnAttachmentSchema.array().safeParse(payload.attachments);
+  if (!parsed.success || parsed.data.length === 0) return job;
+
+  let enrichedAny = false;
+  const enriched: CliTurnAttachment[] = [];
+  for (const att of parsed.data) {
+    if (att.kind === 'image' && !att.dataBase64 && att.path) {
+      try {
+        const stat = await fs.promises.stat(att.path);
+        if (stat.isFile() && stat.size > 0 && stat.size <= MAX_ATTACHMENT_INLINE_BYTES) {
+          const buf = await fs.promises.readFile(att.path);
+          enriched.push({ ...att, dataBase64: buf.toString('base64') });
+          enrichedAny = true;
+          continue;
+        }
+      } catch {
+        // Keep original attachment metadata if disk read fails
+      }
+    }
+    enriched.push(att);
+  }
+
+  if (!enrichedAny) return job;
+  return {
+    ...job,
+    payload: {
+      ...payload,
+      attachments: enriched,
+    },
+  };
 }
 
 export interface DispatchJobHooks {
   onChunk?: (chunk: CliStreamChunk) => void;
   signal?: AbortSignal;
-}
-
-function isSandboxEnabled(settings: unknown): boolean {
-  if (!settings || typeof settings !== 'object') return false;
-  const sb = (settings as { sandbox?: { enabled?: unknown } }).sandbox;
-  return sb?.enabled === true;
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -98,6 +165,18 @@ function asRecord(value: unknown): Record<string, unknown> {
 function readString(obj: Record<string, unknown>, key: string): string | undefined {
   const val = obj[key];
   return typeof val === 'string' && val.length > 0 ? val : undefined;
+}
+
+function parseLatencyMs(raw?: string): number | undefined {
+  if (!raw) return undefined;
+  const match = /(\d+(?:\.\d+)?)/.exec(raw);
+  if (!match) return undefined;
+  const num = Number.parseFloat(match[1]);
+  return Number.isFinite(num) && num >= 0 ? num : undefined;
+}
+
+function partialChunkData(chunks: CliStreamChunk[]): { data?: { chunks: CliStreamChunk[] } } {
+  return chunks.length > 0 ? { data: { chunks: [...chunks] } } : {};
 }
 
 function runLocalShell(
@@ -182,30 +261,41 @@ function runLocalGit(
 export class WorkerHub {
   private readonly kernel: KernelHost;
   private readonly gatewayRegistry: ModelGatewayRegistry;
+  private readonly turnObserver?: TurnObserver;
   private readonly workerToken?: string;
   private readonly defaultCwd: string;
   private readonly defaultJobTimeoutMs: number;
+  private readonly inactivityTimeoutThresholdMs: number;
   private readonly onTerminalData?: (event: TerminalDataRelayEvent) => void;
   private readonly onTerminalExit?: (event: TerminalExitRelayEvent) => void;
+  private readonly onDeviceTelemetry?: (event: DeviceTelemetryEvent) => void;
+  private readonly onWorkerRegistered?: (device: DeviceNode) => void | Promise<void>;
 
   private readonly workers = new Map<string, ConnectedWorkerSocket>();
   private readonly socketToDeviceId = new Map<WebSocket, string>();
+  private readonly socketIsLoopback = new WeakMap<WebSocket, boolean>();
   private readonly pendingJobs = new Map<string, PendingJobEntry>();
 
   constructor(options: WorkerHubOptions) {
     this.kernel = options.kernel;
     this.gatewayRegistry = options.gatewayRegistry;
+    this.turnObserver = options.turnObserver;
     this.workerToken = options.workerToken?.trim() || undefined;
     this.defaultCwd = options.defaultCwd ?? process.cwd();
     this.defaultJobTimeoutMs = options.defaultJobTimeoutMs ?? DEFAULT_JOB_TIMEOUT_MS;
+    this.inactivityTimeoutThresholdMs =
+      options.inactivityTimeoutThresholdMs ?? DEFAULT_INACTIVITY_THRESHOLD_MS;
     this.onTerminalData = options.onTerminalData;
     this.onTerminalExit = options.onTerminalExit;
+    this.onDeviceTelemetry = options.onDeviceTelemetry;
+    this.onWorkerRegistered = options.onWorkerRegistered;
   }
 
   /**
    * Attach a newly accepted `/ws/worker` WebSocket connection.
    */
-  handleConnection(socket: WebSocket): void {
+  handleConnection(socket: WebSocket, remoteAddress?: string): void {
+    this.socketIsLoopback.set(socket, isLoopbackAddress(remoteAddress));
     socket.on('message', (raw) => {
       void this.handleRawMessage(socket, raw);
     });
@@ -251,6 +341,130 @@ export class WorkerHub {
   }
 
   /**
+   * Returns a shallow copy of `snapshot` with live in-memory telemetry (`cpu`, `mem`,
+   * `disk`, `diskVolumes`, `latency`) overlaid onto connected devices without writing to SQLite.
+   */
+  overlayLiveTelemetry<T extends { devices: DeviceNode[] }>(snapshot: T): T {
+    if (this.workers.size === 0 || snapshot.devices.length === 0) return snapshot;
+    let changed = false;
+    const devices = snapshot.devices.map((d) => {
+      const live = this.workers.get(d.id);
+      if (!live || live.socket.readyState !== 1) return d;
+      changed = true;
+      return {
+        ...d,
+        status: 'online' as const,
+        cpu: live.device.cpu,
+        mem: live.device.mem,
+        disk: live.device.disk,
+        ...(live.device.diskVolumes ? { diskVolumes: live.device.diskVolumes } : {}),
+        ...(live.device.latency ? { latency: live.device.latency } : {}),
+      };
+    });
+    return changed ? { ...snapshot, devices } : snapshot;
+  }
+
+  /**
+   * Collect live `CliAccountStatus[]` reported by currently connected online Workers.
+   * Deduplicates by provider, preferring `authenticated === true`, then `installed === true`.
+   */
+  collectConnectedCliAccounts(): CliAccountStatus[] {
+    const byProvider = new Map<string, CliAccountStatus>();
+    for (const entry of this.workers.values()) {
+      if (entry.socket.readyState !== 1) continue;
+      for (const acc of entry.device.cliAccounts ?? []) {
+        const existing = byProvider.get(acc.provider);
+        if (
+          !existing ||
+          (acc.authenticated && !existing.authenticated) ||
+          (!existing.installed && acc.installed)
+        ) {
+          byProvider.set(acc.provider, structuredClone(acc));
+        }
+      }
+    }
+    return Array.from(byProvider.values());
+  }
+
+  /**
+   * Re-commits `device.registered` and default-device bindings for every live connected Worker
+   * socket (used after `/api/workspace/reset` so connected Workers stay online in
+   * `snapshot.devices` and truthful `settings.accounts` stay synced).
+   */
+  async reannounceConnectedWorkers(): Promise<void> {
+    for (const entry of this.workers.values()) {
+      if (entry.socket.readyState !== 1) continue;
+      const liveDevice: DeviceNode = {
+        ...entry.device,
+        status: 'online',
+      };
+      entry.device = liveDevice;
+      await this.announceWorkerDevice(liveDevice);
+    }
+  }
+
+  private async announceWorkerDevice(device: DeviceNode): Promise<void> {
+    await this.kernel.commitEvent(
+      {
+        type: 'device.registered',
+        actor: {
+          kind: 'worker',
+          id: device.id,
+          name: device.name,
+        },
+        entityType: 'device',
+        entityId: device.id,
+        payload: { device },
+      },
+      { dispatch: false },
+    );
+
+    // Auto-bind default routing devices when starting from an empty workspace
+    const snap = this.kernel.getSnapshot();
+    const settingsPatch: Record<string, unknown> = {};
+    if (!snap.settings.defaultDevice || snap.settings.defaultDevice === 'local') {
+      settingsPatch.defaultDevice = device.id;
+    }
+    if (
+      !snap.settings.xcodeDevice &&
+      (device.os === 'macos' || device.tools.some((t) => /xcode|xcrun/i.test(t)))
+    ) {
+      settingsPatch.xcodeDevice = device.id;
+    }
+    if (
+      !snap.settings.androidDevice &&
+      device.tools.some((t) => /adb|android/i.test(t))
+    ) {
+      settingsPatch.androidDevice = device.id;
+    }
+    if (Object.keys(settingsPatch).length > 0) {
+      await this.kernel.commitEvent(
+        {
+          type: 'setting.updated',
+          actor: WORKER_ACTOR,
+          entityType: 'setting',
+          entityId: 'settings',
+          payload: { patch: settingsPatch },
+        },
+        { dispatch: false },
+      );
+    }
+    const mainSession = snap.sessions.find((s) => s.id === 'main');
+    if (mainSession && mainSession.device === 'local') {
+      await this.kernel.commitEvent(
+        {
+          type: 'session.updated',
+          actor: WORKER_ACTOR,
+          entityType: 'session',
+          entityId: 'main',
+          payload: { device: device.id },
+        },
+        { dispatch: false },
+      );
+    }
+  }
+
+  /**
    * Dispatch a `WorkerJob` to a connected remote Worker or fall back to local host execution.
    */
   async dispatchJob(
@@ -260,7 +474,9 @@ export class WorkerHub {
   ): Promise<WorkerJobResult> {
     const targetWorker = this.resolveTargetWorker(deviceId);
     if (targetWorker) {
-      return this.dispatchToRemoteWorker(targetWorker, job, hooks);
+      return job.kind === 'cli.turn' && this.turnObserver
+        ? this.dispatchObservedTurn(this.turnObserver, targetWorker, job, hooks)
+        : this.dispatchToRemoteWorker(targetWorker, job, hooks);
     }
 
     const resolvedDeviceId =
@@ -269,6 +485,38 @@ export class WorkerHub {
         : deviceId;
 
     return this.executeLocalFallback(resolvedDeviceId, job, hooks);
+  }
+
+  private async dispatchObservedTurn(
+    observe: TurnObserver,
+    worker: Parameters<WorkerHub['dispatchToRemoteWorker']>[0],
+    job: WorkerJob,
+    hooks?: DispatchJobHooks,
+  ): Promise<WorkerJobResult> {
+    const payload = asRecord(job.payload);
+    const turn = observe({
+      ...(payload as Partial<CliTurnRequest>),
+      sessionId: job.sessionId ?? job.id,
+      threadId: job.threadId,
+      model: readString(payload, 'model') ?? '',
+      prompt: readString(payload, 'prompt') ?? '',
+      cwd: readString(payload, 'cwd') ?? job.repoPath,
+      sandbox: job.sandbox,
+    });
+    try {
+      const result = await this.dispatchToRemoteWorker(worker, job, {
+        ...hooks,
+        onChunk: (chunk) => {
+          turn.onChunk(chunk);
+          hooks?.onChunk?.(chunk);
+        },
+      });
+      turn.onEnd(result);
+      return result;
+    } catch (err) {
+      turn.onEnd({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      throw err;
+    }
   }
 
   /**
@@ -287,13 +535,14 @@ export class WorkerHub {
             jobId,
           });
         }
-        clearTimeout(pending.timer);
+        pending.clearTimers();
         this.pendingJobs.delete(jobId);
         pending.resolve({
           jobId,
           deviceId: pending.deviceId,
           ok: false,
           error: '任务已取消',
+          ...partialChunkData(pending.chunks),
         });
         cancelled = true;
       }
@@ -309,13 +558,14 @@ export class WorkerHub {
               jobId: id,
             });
           }
-          clearTimeout(pending.timer);
+          pending.clearTimers();
           this.pendingJobs.delete(id);
           pending.resolve({
             jobId: id,
             deviceId: pending.deviceId,
             ok: false,
             error: '会话已停止',
+            ...partialChunkData(pending.chunks),
           });
           cancelled = true;
         }
@@ -421,12 +671,13 @@ export class WorkerHub {
 
   close(): void {
     for (const [, pending] of this.pendingJobs) {
-      clearTimeout(pending.timer);
+      pending.clearTimers();
       pending.resolve({
         jobId: pending.jobId,
         deviceId: pending.deviceId,
         ok: false,
         error: 'Hub server closing',
+        ...partialChunkData(pending.chunks),
       });
     }
     this.pendingJobs.clear();
@@ -448,7 +699,10 @@ export class WorkerHub {
       if (exact && exact.socket.readyState === 1) {
         return exact;
       }
-      return null;
+      // If targeting generic 'local' and an embedded/local worker is connected, route to it
+      if (deviceId !== 'local') {
+        return null;
+      }
     }
 
     const defaultId = this.kernel.getSnapshot().settings.defaultDevice;
@@ -467,68 +721,110 @@ export class WorkerHub {
     return null;
   }
 
-  private dispatchToRemoteWorker(
+  private async dispatchToRemoteWorker(
     worker: ConnectedWorkerSocket,
     job: WorkerJob,
     hooks?: DispatchJobHooks,
   ): Promise<WorkerJobResult> {
-    const timeoutMs = job.timeoutMs ?? this.defaultJobTimeoutMs;
+    const outboundJob = worker.isLoopback
+      ? job
+      : await enrichJobAttachmentsForRemoteWorker(job);
+    const timeoutMs = outboundJob.timeoutMs ?? this.defaultJobTimeoutMs;
+    const useIdleTimeout = timeoutMs >= this.inactivityTimeoutThresholdMs;
 
     return new Promise<WorkerJobResult>((resolve) => {
-      const timer = setTimeout(() => {
-        const entry = this.pendingJobs.get(job.id);
+      const failOnTimeout = (reason: string) => {
+        const entry = this.pendingJobs.get(outboundJob.id);
         if (!entry) return;
-        this.pendingJobs.delete(job.id);
+        entry.clearTimers();
+        this.pendingJobs.delete(outboundJob.id);
         if (worker.socket.readyState === 1) {
           this.sendToSocket(worker.socket, {
             type: 'ws:worker.cancel',
-            jobId: job.id,
+            jobId: outboundJob.id,
           });
         }
         resolve({
-          jobId: job.id,
+          jobId: outboundJob.id,
           deviceId: worker.deviceId,
           ok: false,
-          error: `Worker 任务超时（${timeoutMs}ms）`,
+          error: reason,
+          ...partialChunkData(entry.chunks),
         });
-      }, timeoutMs);
-      timer.unref?.();
+      };
+
+      const armIdleTimer = (): ReturnType<typeof setTimeout> => {
+        const t = setTimeout(() => {
+          failOnTimeout(
+            useIdleTimeout
+              ? `Worker 任务长时间无输出响应（已静默 ${Math.round(timeoutMs / 1000)}s）`
+              : `Worker 任务超时（${timeoutMs}ms）`,
+          );
+        }, timeoutMs);
+        t.unref?.();
+        return t;
+      };
+
+      const maxWallMs = Math.max(timeoutMs * 4, 900_000);
+      let maxWallTimer: ReturnType<typeof setTimeout> | undefined;
+      if (useIdleTimeout) {
+        maxWallTimer = setTimeout(() => {
+          failOnTimeout(`Worker 任务超过最长运行上限（${Math.round(maxWallMs / 60_000)} 分钟）`);
+        }, maxWallMs);
+        maxWallTimer.unref?.();
+      }
+
+      let abortCleanup: (() => void) | undefined;
 
       const pending: PendingJobEntry = {
-        jobId: job.id,
+        jobId: outboundJob.id,
         deviceId: worker.deviceId,
-        sessionId: job.sessionId,
+        sessionId: outboundJob.sessionId,
         chunks: [],
         onChunk: hooks?.onChunk,
         resolve,
-        timer,
+        timer: armIdleTimer(),
+        maxWallTimer,
+        clearTimers: () => {
+          clearTimeout(pending.timer);
+          if (pending.maxWallTimer) {
+            clearTimeout(pending.maxWallTimer);
+            pending.maxWallTimer = undefined;
+          }
+          if (abortCleanup) {
+            abortCleanup();
+            abortCleanup = undefined;
+          }
+        },
       };
-      this.pendingJobs.set(job.id, pending);
+
+      if (useIdleTimeout) {
+        pending.resetIdleTimer = () => {
+          clearTimeout(pending.timer);
+          pending.timer = armIdleTimer();
+        };
+      }
+
+      this.pendingJobs.set(outboundJob.id, pending);
 
       if (hooks?.signal) {
+        const signal = hooks.signal;
         const onAbort = () => {
-          this.cancelJob(job.id);
+          this.cancelJob(outboundJob.id);
         };
-        if (hooks.signal.aborted) {
+        if (signal.aborted) {
           onAbort();
           return;
         }
-        hooks.signal.addEventListener('abort', onAbort, { once: true });
+        signal.addEventListener('abort', onAbort, { once: true });
+        abortCleanup = () => {
+          signal.removeEventListener('abort', onAbort);
+        };
       }
-
-      // Attach sandboxMode flag ONLY if settings.sandbox.enabled is explicitly true
-      const snapshot = this.kernel.getSnapshot();
-      const jobPayload =
-        job.kind === 'cli.turn' && isSandboxEnabled(snapshot.settings)
-          ? { ...job.payload, sandboxMode: true }
-          : job.payload;
 
       this.sendToSocket(worker.socket, {
         type: 'ws:worker.job',
-        job: {
-          ...job,
-          payload: jobPayload,
-        },
+        job: outboundJob,
       });
     });
   }
@@ -544,10 +840,6 @@ export class WorkerHub {
 
     if (job.kind === 'cli.turn') {
       const snapshot = this.kernel.getSnapshot();
-      const explicitSandbox =
-        payload.sandboxMode === true || isSandboxEnabled(snapshot.settings);
-      // Strictly honor BYOS native CLI rules: NEVER fake a real CLI unless sandbox.enabled is true
-      this.gatewayRegistry.setSandboxMode(explicitSandbox);
 
       const model = readString(payload, 'model') ?? snapshot.settings.mainModel;
       const prompt = readString(payload, 'prompt') ?? '';
@@ -556,6 +848,14 @@ export class WorkerHub {
         (readString(payload, 'provider') as CliProviderKind | undefined) ??
         resolveProviderForModel(model, snapshot.models);
 
+      const effort = readString(payload, 'effort') as ReasoningEffort | undefined;
+      const parsedAtts = Array.isArray(payload.attachments)
+        ? CliTurnAttachmentSchema.array().safeParse(payload.attachments)
+        : null;
+      const attachments =
+        parsedAtts && parsedAtts.success && parsedAtts.data.length > 0
+          ? parsedAtts.data
+          : undefined;
       const chunks: CliStreamChunk[] = [];
       const result = await this.gatewayRegistry.runTurn(
         {
@@ -563,12 +863,14 @@ export class WorkerHub {
           threadId: job.threadId,
           provider,
           model,
+          ...(effort ? { effort } : {}),
           prompt,
-          cwd: this.defaultCwd,
+          ...(attachments ? { attachments } : {}),
+          cwd,
           sandbox: job.sandbox ?? 'workspace-write',
           systemPrompt: readString(payload, 'systemPrompt'),
           resumeSessionId: readString(payload, 'resumeSessionId'),
-          timeoutMs: job.timeoutMs,
+          timeoutMs: job.timeoutMs ?? this.defaultJobTimeoutMs,
         },
         (chunk) => {
           chunks.push(chunk);
@@ -698,6 +1000,19 @@ export class WorkerHub {
     socket: WebSocket,
     msg: WsClientMessage,
   ): Promise<void> {
+    if (
+      msg.type !== 'ws:worker.register' &&
+      msg.type !== 'ws:ping' &&
+      !this.socketToDeviceId.has(socket)
+    ) {
+      this.sendToSocket(socket, {
+        type: 'ws:error',
+        message: 'Worker must register before sending messages',
+        code: 'UNAUTHORIZED',
+      });
+      return;
+    }
+
     switch (msg.type) {
       case 'ws:worker.register': {
         if (this.workerToken && msg.token !== this.workerToken) {
@@ -733,66 +1048,97 @@ export class WorkerHub {
           device,
           connectedAt: nowIso,
           lastHeartbeatAt: nowIso,
+          isLoopback: this.socketIsLoopback.get(socket) ?? true,
         });
         this.socketToDeviceId.set(socket, device.id);
 
-        await this.kernel.commitEvent(
-          {
-            type: 'device.registered',
-            actor: {
-              kind: 'worker',
-              id: device.id,
-              name: device.name,
-            },
-            entityType: 'device',
-            entityId: device.id,
-            payload: { device },
-          },
-          { dispatch: false },
-        );
+        await this.announceWorkerDevice(device);
+        await this.onWorkerRegistered?.(device);
         return;
       }
 
       case 'ws:worker.heartbeat': {
-        const entry = this.workers.get(msg.deviceId);
+        const nowIso = new Date().toISOString();
+        const registeredId = this.socketToDeviceId.get(socket);
+        const targetId = registeredId ?? msg.deviceId;
+        const entry = this.workers.get(targetId);
+        const snapDevice = this.kernel
+          .getSnapshot()
+          .devices.find((d) => d.id === targetId);
+        const prevStatus = snapDevice?.status;
+
         if (entry) {
-          entry.lastHeartbeatAt = new Date().toISOString();
+          entry.lastHeartbeatAt = nowIso;
           entry.device = {
             ...entry.device,
             status: 'online',
             cpu: msg.cpu,
             mem: msg.mem,
             disk: msg.disk,
+            ...(msg.diskVolumes ? { diskVolumes: msg.diskVolumes } : {}),
             ...(msg.latency ? { latency: msg.latency } : {}),
           };
         }
 
-        await this.kernel.commitEvent(
-          {
-            type: 'device.status.updated',
-            actor: {
-              kind: 'worker',
-              id: msg.deviceId,
-              name: entry?.device.name ?? msg.deviceId,
+        const latencyMs = parseLatencyMs(msg.latency);
+        this.onDeviceTelemetry?.({
+          deviceId: targetId,
+          cpu: msg.cpu,
+          mem: msg.mem,
+          disk: msg.disk,
+          ...(msg.diskVolumes ? { diskVolumes: msg.diskVolumes } : {}),
+          ...(latencyMs !== undefined ? { latency: latencyMs } : {}),
+          ts: nowIso,
+        });
+
+        // Only write a durable SQLite event if status or durable capabilities actually changed
+        const capabilitiesChanged =
+          entry &&
+          snapDevice &&
+          (JSON.stringify(entry.device.cliProviders) !== JSON.stringify(snapDevice.cliProviders) ||
+            JSON.stringify(entry.device.cliAccounts ?? []) !==
+              JSON.stringify(snapDevice.cliAccounts ?? []) ||
+            JSON.stringify(entry.device.tools) !== JSON.stringify(snapDevice.tools) ||
+            JSON.stringify(entry.device.repos) !== JSON.stringify(snapDevice.repos));
+
+        if (!snapDevice || prevStatus !== 'online' || capabilitiesChanged) {
+          await this.kernel.commitEvent(
+            {
+              type: 'device.status.updated',
+              actor: {
+                kind: 'worker',
+                id: targetId,
+                name: entry?.device.name ?? targetId,
+              },
+              entityType: 'device',
+              entityId: targetId,
+              payload: {
+                status: 'online',
+                cpu: msg.cpu,
+                mem: msg.mem,
+                disk: msg.disk,
+                ...(msg.diskVolumes ? { diskVolumes: msg.diskVolumes } : {}),
+                ...(msg.latency ? { latency: msg.latency } : {}),
+                ...(entry
+                  ? {
+                      cliProviders: entry.device.cliProviders,
+                      cliAccounts: entry.device.cliAccounts,
+                      tools: entry.device.tools,
+                      repos: entry.device.repos,
+                    }
+                  : {}),
+              },
             },
-            entityType: 'device',
-            entityId: msg.deviceId,
-            payload: {
-              status: 'online',
-              cpu: msg.cpu,
-              mem: msg.mem,
-              disk: msg.disk,
-              ...(msg.latency ? { latency: msg.latency } : {}),
-            },
-          },
-          { dispatch: false },
-        );
+            { dispatch: false },
+          );
+        }
         return;
       }
 
       case 'ws:worker.chunk': {
         const pending = this.pendingJobs.get(msg.jobId);
         if (pending) {
+          pending.resetIdleTimer?.();
           pending.chunks.push(msg.chunk);
           pending.onChunk?.(msg.chunk);
         }
@@ -807,7 +1153,7 @@ export class WorkerHub {
         const pending = this.pendingJobs.get(msg.result.jobId);
         if (!pending) return;
 
-        clearTimeout(pending.timer);
+        pending.clearTimers();
         this.pendingJobs.delete(msg.result.jobId);
 
         // Preserve accumulated streamed chunks on `data` if worker didn't bundle them
@@ -839,6 +1185,15 @@ export class WorkerHub {
         return;
       }
 
+      case 'ws:terminal.exit': {
+        this.onTerminalExit?.({
+          ptyId: msg.ptyId,
+          deviceId: msg.deviceId,
+          exitCode: msg.exitCode,
+        });
+        return;
+      }
+
       case 'ws:ping': {
         this.sendToSocket(socket, {
           type: 'ws:pong',
@@ -864,13 +1219,14 @@ export class WorkerHub {
       // Fail all in-flight jobs for this worker cleanly
       for (const [jobId, pending] of this.pendingJobs) {
         if (pending.deviceId === deviceId) {
-          clearTimeout(pending.timer);
+          pending.clearTimers();
           this.pendingJobs.delete(jobId);
           pending.resolve({
             jobId,
             deviceId,
             ok: false,
             error: `Worker ${deviceId} 连接已断开`,
+            ...partialChunkData(pending.chunks),
           });
         }
       }

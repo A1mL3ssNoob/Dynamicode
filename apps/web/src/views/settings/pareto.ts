@@ -9,6 +9,10 @@ import type { RankModelData, RankModelEntry } from '../../types/view-context';
 
 export const BENCH_SHORT: Record<string, string> = {
   swe: 'SWE-bench',
+  'swe-lite': 'SWE-bench Lite',
+  'swe-bash': 'SWE Bash',
+  'swe-multilingual': 'SWE Multi',
+  'swe-multimodal': 'SWE Vision',
   tb: 'Terminal-Bench',
   lcb: 'LiveCodeBench',
   webdev: 'WebDev Arena',
@@ -21,13 +25,33 @@ export const BENCH_SHORT: Record<string, string> = {
   browse: 'BrowseComp',
   mrcr: 'MRCR',
   simpleqa: 'SimpleQA',
+  'livebench-reasoning': 'LiveBench 推理',
+  'livebench-math': 'LiveBench 数学',
+  'livebench-language': 'LiveBench 语言',
+  'livebench-agent': 'LiveBench 工具',
+  'livebench-data': 'LiveBench 数据',
+  'livebench-design': 'LiveBench 设计',
+  'livebench-research': 'LiveBench 调研',
+  'mainbot-code': '主 Bot 编程',
+  'mainbot-front': '主 Bot 前端',
+  'mainbot-vision': '主 Bot 视觉',
+  'mainbot-reason': '主 Bot 推理',
+  'mainbot-math': '主 Bot 数学',
+  'mainbot-agent': '主 Bot 工具',
+  'mainbot-long': '主 Bot 长文',
+  'mainbot-text': '主 Bot 文本',
+  'mainbot-fact': '主 Bot 事实',
+  'mainbot-data': '主 Bot 数据',
 };
 
 export interface ExtendedRankEntry extends RankModelEntry {
+  hasScore: boolean;
+  hasPrice: boolean;
   dominatedByName?: string;
 }
 
 export interface ExtendedRankData extends RankModelData {
+  hasScores: boolean;
   rows: ExtendedRankEntry[];
   cap: ExtendedRankEntry[];
   par: ExtendedRankEntry[];
@@ -56,13 +80,13 @@ export function normScore(bench: ModelBenchmark | undefined, modelId: string): n
 
 /**
  * Weighted composite score over benchmarks where the model has a recorded score.
- * Missing benchmarks are omitted from both numerator and denominator.
+ * Returns null if no weighted benchmark has a recorded score for this model.
  */
-export function compositeScore(
+export function compositeScoreNullable(
   weights: Record<string, number>,
   benchmarks: Record<string, ModelBenchmark>,
   modelId: string,
-): number {
+): number | null {
   let sum = 0;
   let totalW = 0;
   for (const [benchId, weight] of Object.entries(weights)) {
@@ -72,12 +96,19 @@ export function compositeScore(
     sum += weight * ns;
     totalW += weight;
   }
-  return totalW > 0 ? sum / totalW : 0;
+  return totalW > 0 ? sum / totalW : null;
+}
+
+export function compositeScore(
+  weights: Record<string, number>,
+  benchmarks: Record<string, ModelBenchmark>,
+  modelId: string,
+): number {
+  return compositeScoreNullable(weights, benchmarks, modelId) ?? 0;
 }
 
 /**
  * Estimated per-task USD cost given typical [inputK, outputK] tokens and optional cachedK tokens.
- * When cachedK === 0, matches Prototype: (inputK * inputPerM + outputK * outputPerM) / 1000.
  */
 export function estimateTaskCost(
   typicalTokensK: [number, number],
@@ -104,6 +135,7 @@ function dominates(b: { score: number; cost: number }, a: { score: number; cost:
 /**
  * Pure deterministic calculation of capability ranking, Pareto frontier layers,
  * dominance relationships, and recommended model pick for a routing rule.
+ * Handles 0 models and 0 benchmarks cleanly without fabricated scores or NaN.
  */
 export function computeRouteRank(
   rule: RoutingRule,
@@ -111,75 +143,106 @@ export function computeRouteRank(
   cachedK = 0,
 ): ExtendedRankData {
   const models: ModelDefinition[] = snapshot.models;
-  const rows: ExtendedRankEntry[] = models.map((m) => ({
-    modelId: m.id,
-    modelName: m.name,
-    score: compositeScore(rule.weights, snapshot.benchmarks, m.id),
-    cost: estimateTaskCost(rule.typicalTokensK, snapshot.modelPrices, m.id, cachedK),
-    layer: 1,
-  }));
+  const rows: ExtendedRankEntry[] = models.map((m) => {
+    const rawScore = compositeScoreNullable(rule.weights, snapshot.benchmarks, m.id);
+    const hasPrice = Boolean(snapshot.modelPrices[m.id]);
+    return {
+      modelId: m.id,
+      modelName: m.name,
+      score: rawScore ?? 0,
+      hasScore: rawScore !== null,
+      cost: estimateTaskCost(rule.typicalTokensK, snapshot.modelPrices, m.id, cachedK),
+      hasPrice,
+      layer: 1,
+    };
+  });
 
-  // Compute Pareto frontier layers iteratively
-  let remaining = rows.slice();
-  let layer = 1;
-  while (remaining.length > 0) {
-    const frontier = remaining.filter(
-      (a) => !remaining.some((b) => b !== a && dominates(b, a)),
-    );
-    for (const entry of frontier) {
-      entry.layer = layer;
+  const hasScores = rows.some((r) => r.hasScore);
+
+  if (hasScores) {
+    // Only compute Pareto dominance layers when real benchmark scores exist
+    let remaining = rows.slice();
+    let layer = 1;
+    while (remaining.length > 0) {
+      const frontier = remaining.filter(
+        (a) => !remaining.some((b) => b !== a && dominates(b, a)),
+      );
+      for (const entry of frontier) {
+        entry.layer = layer;
+      }
+      remaining = remaining.filter((entry) => !frontier.includes(entry));
+      layer += 1;
     }
-    remaining = remaining.filter((entry) => !frontier.includes(entry));
-    layer += 1;
+
+    for (const r of rows) {
+      const dominators = rows
+        .filter((b) => b !== r && dominates(b, r))
+        .sort((x, y) => x.cost - y.cost || y.score - x.score);
+      if (dominators.length > 0) {
+        r.dominatedBy = dominators[0].modelId;
+        r.dominatedByName = dominators[0].modelName;
+      }
+    }
   }
 
-  // Record cheapest dominating model for each dominated model
-  for (const r of rows) {
-    const dominators = rows
-      .filter((b) => b !== r && dominates(b, r))
-      .sort((x, y) => x.cost - y.cost || y.score - x.score);
-    if (dominators.length > 0) {
-      r.dominatedBy = dominators[0].modelId;
-      r.dominatedByName = dominators[0].modelName;
-    }
-  }
+  const cap = hasScores
+    ? rows.slice().sort((x, y) => {
+        if (x.hasScore !== y.hasScore) return x.hasScore ? -1 : 1;
+        return y.score - x.score || x.cost - y.cost;
+      })
+    : rows.slice();
 
-  const cap = rows.slice().sort((x, y) => y.score - x.score || x.cost - y.cost);
-  const par = rows
-    .slice()
-    .sort((x, y) => x.layer - y.layer || y.score - x.score || x.cost - y.cost);
+  const par = hasScores
+    ? rows
+        .slice()
+        .sort((x, y) => x.layer - y.layer || y.score - x.score || x.cost - y.cost)
+    : rows.slice().sort((x, y) => {
+        if (x.hasPrice !== y.hasPrice) return x.hasPrice ? -1 : 1;
+        return x.cost - y.cost;
+      });
 
-  const fallback: ExtendedRankEntry = {
-    modelId: 'opus',
-    modelName: 'Claude Opus',
+  const emptyPlaceholder: ExtendedRankEntry = {
+    modelId: '',
+    modelName: '未就绪',
     score: 0,
+    hasScore: false,
     cost: 0,
+    hasPrice: false,
     layer: 1,
   };
-  const best = cap[0] ?? fallback;
+  const best = cap[0] ?? emptyPlaceholder;
 
   let pick = best;
-  if (rule.strategy === 'balanced') {
+  if (hasScores && rule.strategy === 'balanced' && best.score > 0) {
     const floor = best.score * (1 - rule.tolerancePct / 100);
     const eligible = rows
-      .filter((r) => r.layer === 1 && r.score >= floor)
+      .filter((r) => r.hasScore && r.layer === 1 && r.score >= floor)
       .sort((x, y) => x.cost - y.cost || y.score - x.score);
     if (eligible.length > 0) {
       pick = eligible[0];
     }
   }
 
-  return { rows, cap, par, best, pick };
+  return { hasScores, rows, cap, par, best, pick };
 }
 
 export function routeWhy(rule: RoutingRule, rank: ExtendedRankData): string {
+  if (rank.rows.length === 0) {
+    return '尚未登录任何原生 CLI';
+  }
+  if (!rank.hasScores || rank.best.score <= 0) {
+    return '暂无评测分 · 请先拉取真实评测';
+  }
   const p = rank.pick;
-  if (p.modelId === rank.best.modelId || rank.best.score <= 0) {
+  if (p.modelId === rank.best.modelId) {
     return `综合分第 1 · ${p.score.toFixed(1)}`;
   }
   const dropPct = Math.round((1 - p.score / rank.best.score) * 100);
-  const ratio = p.cost > 0 ? Math.max(1, Math.round(rank.best.cost / p.cost)) : 1;
-  return `比最强低 ${dropPct}% · 每次便宜 ${ratio} 倍`;
+  if (p.cost > 0 && rank.best.cost > 0) {
+    const ratio = Math.max(1, Math.round(rank.best.cost / p.cost));
+    return `比最强低 ${dropPct}% · 每次便宜 ${ratio} 倍`;
+  }
+  return `比最强低 ${dropPct}%`;
 }
 
 export function resolveRouteModel(
@@ -189,14 +252,16 @@ export function resolveRouteModel(
 ): { modelId: string; modelName: string; isManual: boolean; why: string; rank: ExtendedRankData } {
   const rank = computeRouteRank(rule, snapshot, cachedK);
   if (rule.manualModel && rule.manualModel !== 'auto') {
-    const name = snapshot.models.find((m) => m.id === rule.manualModel)?.name ?? rule.manualModel;
-    return {
-      modelId: rule.manualModel,
-      modelName: name,
-      isManual: true,
-      why: '你在设置里指定的',
-      rank,
-    };
+    const found = snapshot.models.find((m) => m.id === rule.manualModel);
+    if (found) {
+      return {
+        modelId: found.id,
+        modelName: found.name,
+        isManual: true,
+        why: '你在设置里指定的',
+        rank,
+      };
+    }
   }
   return {
     modelId: rank.pick.modelId,
@@ -261,6 +326,7 @@ export function formatScore(bench: ModelBenchmark | undefined, value: number | u
 }
 
 export function formatCost(c: number): string {
+  if (c <= 0) return '—';
   if (c >= 10) return '$' + c.toFixed(0);
   return '$' + c.toFixed(2);
 }
@@ -278,6 +344,7 @@ export function formatUsd(n: number): string {
   if (n >= 1000) return '$' + Math.round(n).toLocaleString('en-US');
   if (n >= 100) return '$' + n.toFixed(0);
   if (n >= 1) return '$' + n.toFixed(2);
+  if (n === 0) return '$0.00';
   return '$' + n.toFixed(3);
 }
 

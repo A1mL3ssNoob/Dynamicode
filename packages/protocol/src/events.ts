@@ -39,6 +39,7 @@ export const EntityTypeSchema = z.enum([
   'integration',
   'setting',
   'usage',
+  'catalog',
   'benchmark',
   'route',
   'guide',
@@ -119,8 +120,11 @@ export const CanonicalEventTypeSchema = z.enum([
   'setting.updated',
   // Usage
   'usage.logged',
-  // Benchmarks, Routing & Guide
+  // Catalog, Benchmarks, Routing & Guide
+  'catalog.synced',
   'benchmark.refreshed',
+  'benchmark.updated',
+  'benchmark.score.set',
   'route.updated',
   'guide.updated',
   // Release & Workspace

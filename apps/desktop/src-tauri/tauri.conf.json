@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Dynamicode",
-  "version": "0.1.0",
+  "version": "0.1.11",
   "identifier": "dev.dynamic.ade",
   "build": {
     "beforeDevCommand": {
@@ -40,6 +40,9 @@
     "active": true,
     "createUpdaterArtifacts": false,
     "targets": "all",
+    "externalBin": [
+      "binaries/dynamicode-daemon"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -68,7 +71,7 @@
     "updater": {
       "pubkey": "",
       "endpoints": [
-        "https://github.com/OWNER/REPO/releases/latest/download/latest.json"
+        "https://github.com/A1mL3ssNoob/Dynamicode/releases/latest/download/latest.json"
       ],
       "windows": {
         "installMode": "passive"

@@ -1,21 +1,28 @@
-import type {
-  CliProviderAdapter,
-  CliProviderCapabilities,
-  CliStreamChunk,
-  CliTurnRequest,
-  CliTurnResult,
-  ModelPrice,
-  PlanStep,
-} from '@dynamic/protocol';
-import { detectCli } from '../cli-detector.js';
 import {
+  DYNAMICODE_VERSION,
+  type CliProviderAdapter,
+  type CliProviderCapabilities,
+  type CliStreamChunk,
+  type CliTurnRequest,
+  type CliTurnResult,
+  type ModelPrice,
+} from '@dynamic/protocol';
+import { detectCli, invalidateCliCache } from '../cli-detector.js';
+import {
+  parseAcpSessionUpdate,
+  selectAcpPermissionOption,
+} from './antigravity-cli.js';
+import {
+  AbortBeforeSpawnError,
   buildUsageSummary,
   composePromptWithContext,
   createLineSplitter,
+  createThinkingDeltaFilter,
   spawnCliProcess,
-  summarizeToolArgs,
   terminateChildProcess,
+  type SpawnedCliHandle,
 } from './process-utils.js';
+import { createAcpToolStateTracker } from './tool-normalizer.js';
 
 export interface AcpCliDriverOptions {
   /** Binary name or absolute path to an ACP-compatible local agent CLI (default: 'opencode') */
@@ -25,22 +32,9 @@ export interface AcpCliDriverOptions {
   prices?: Record<string, ModelPrice>;
 }
 
-interface JsonRpcRequest {
-  jsonrpc: '2.0';
-  id: number;
-  method: string;
-  params?: Record<string, unknown>;
-}
-
-interface JsonRpcNotification {
-  jsonrpc: '2.0';
-  method: string;
-  params?: Record<string, unknown>;
-}
-
 interface JsonRpcMessage {
   jsonrpc?: string;
-  id?: number | string;
+  id?: number | string | null;
   method?: string;
   params?: Record<string, unknown>;
   result?: Record<string, unknown>;
@@ -54,132 +48,34 @@ export function mapAcpSessionUpdate(params: Record<string, unknown>): {
   chunks: CliStreamChunk[];
   textDelta?: string;
 } {
-  const chunks: CliStreamChunk[] = [];
-  let textDelta: string | undefined;
-
-  const update =
-    params.update && typeof params.update === 'object'
-      ? (params.update as Record<string, unknown>)
-      : params;
-  const kind =
-    typeof update.sessionUpdate === 'string'
-      ? update.sessionUpdate
-      : typeof update.type === 'string'
-        ? update.type
-        : '';
-
-  const extractContentText = (obj: Record<string, unknown>): string => {
-    if (typeof obj.text === 'string') return obj.text;
-    if (obj.content && typeof obj.content === 'object') {
-      const c = obj.content as Record<string, unknown>;
-      if (typeof c.text === 'string') return c.text;
-    }
-    if (typeof obj.content === 'string') return obj.content;
-    return '';
-  };
-
-  if (kind === 'agent_thought_chunk' || kind === 'thought') {
-    const text = extractContentText(update);
-    if (text) {
-      chunks.push({ kind: 'thinking', text });
-    }
-    return { chunks };
-  }
-
-  if (kind === 'agent_message_chunk' || kind === 'message') {
-    const text = extractContentText(update);
-    if (text) {
-      chunks.push({ kind: 'text', text, delta: true });
-      textDelta = text;
-    }
-    return { chunks, textDelta };
-  }
-
-  if (kind === 'plan' && Array.isArray(update.entries)) {
-    const items: PlanStep[] = update.entries
-      .filter((e): e is Record<string, unknown> => Boolean(e && typeof e === 'object'))
-      .map((e) => {
-        const status = String(e.status ?? 'pending');
-        return {
-          text: String(e.content ?? e.title ?? ''),
-          status:
-            status === 'completed' || status === 'done'
-              ? 'done'
-              : status === 'in_progress' || status === 'running'
-                ? 'run'
-                : 'todo',
-        };
-      });
-    if (items.length > 0) {
-      chunks.push({ kind: 'plan', items });
-    }
-    return { chunks };
-  }
-
-  if (kind === 'tool_call') {
-    const callId =
-      typeof update.toolCallId === 'string' && update.toolCallId
-        ? update.toolCallId
-        : `acp-tool-${Date.now()}`;
-    const verb =
-      typeof update.title === 'string' && update.title
-        ? update.title
-        : typeof update.kind === 'string'
-          ? update.kind
-          : 'Tool';
-    chunks.push({
-      kind: 'tool_start',
-      callId,
-      verb,
-      arg: summarizeToolArgs(update.rawInput ?? update.locations),
-    });
-    return { chunks };
-  }
-
-  if (kind === 'tool_call_update') {
-    const callId =
-      typeof update.toolCallId === 'string' && update.toolCallId ? update.toolCallId : 'acp-tool';
-    const status = typeof update.status === 'string' ? update.status : '';
-    const out =
-      typeof update.rawOutput === 'string'
-        ? update.rawOutput
-        : update.rawOutput
-          ? JSON.stringify(update.rawOutput)
-          : extractContentText(update);
-
-    if (status === 'completed' || status === 'failed' || status === 'error') {
-      chunks.push({
-        kind: 'tool_end',
-        callId,
-        out: out ? out.slice(0, 4000) : undefined,
-        ok: status === 'completed',
-      });
-    } else if (out) {
-      chunks.push({
-        kind: 'tool_output',
-        callId,
-        out: out.slice(0, 4000),
-      });
-    }
-  }
-
-  return { chunks };
+  const parsed = parseAcpSessionUpdate(params);
+  return { chunks: parsed.chunks, textDelta: parsed.textDelta };
 }
 
 /**
  * Standard ACP (Agent Client Protocol) JSON-RPC 2.0 over stdio adapter.
  * Lifecycle: `initialize` -> `session/new` (or `session/load`) -> `session/prompt` -> streaming `session/update`.
+ * Handles bidirectional `session/request_permission` requests and returns `-32601` for unknown methods
+ * so ACP agents (e.g. OpenCode) NEVER deadlock.
  */
 export class AcpCliDriver implements CliProviderAdapter {
   readonly provider = 'acp' as const;
   private readonly binaryName: string;
   private readonly baseArgs: string[];
-  private readonly prices?: Record<string, ModelPrice>;
+  private prices?: Record<string, ModelPrice>;
 
   constructor(options: AcpCliDriverOptions = {}) {
     this.binaryName = options.binaryName ?? 'opencode';
     this.baseArgs = options.args ?? ['acp'];
     this.prices = options.prices;
+  }
+
+  updatePrices(prices: Record<string, ModelPrice>): void {
+    this.prices = prices;
+  }
+
+  dispose(): void {
+    // Stateless per-turn driver — no pooled processes
   }
 
   async probe(): Promise<CliProviderCapabilities> {
@@ -201,6 +97,13 @@ export class AcpCliDriver implements CliProviderAdapter {
     onChunk: (chunk: CliStreamChunk) => void,
     signal?: AbortSignal,
   ): Promise<CliTurnResult> {
+    if (signal?.aborted) {
+      const msg = '任务已取消';
+      onChunk({ kind: 'error', message: msg, code: 'ABORTED' });
+      onChunk({ kind: 'done', exitCode: 130 });
+      return { ok: false, text: '', exitCode: 130, error: msg };
+    }
+
     const caps = await this.probe();
     if (!caps.installed || !caps.binaryPath) {
       const error = `CLI ${this.binaryName} 未安装或未登录`;
@@ -215,21 +118,35 @@ export class AcpCliDriver implements CliProviderAdapter {
     let streamedText = '';
     let settled = false;
 
-    const spawned = spawnCliProcess(caps.binaryPath, this.baseArgs, {
-      cwd: req.cwd,
-      env: req.env,
-      signal,
-      timeoutMs: req.timeoutMs,
-    });
+    let spawned: SpawnedCliHandle;
+    try {
+      spawned = spawnCliProcess(caps.binaryPath, this.baseArgs, {
+        cwd: req.cwd,
+        env: req.env,
+        signal,
+        timeoutMs: req.timeoutMs,
+        gracefulAbortMs: 300,
+      });
+    } catch (err) {
+      if (err instanceof AbortBeforeSpawnError) {
+        const msg = '任务已取消';
+        onChunk({ kind: 'error', message: msg, code: 'ABORTED' });
+        onChunk({ kind: 'done', exitCode: 130 });
+        return { ok: false, text: '', exitCode: 130, error: msg };
+      }
+      throw err;
+    }
 
     const stderrChunks: string[] = [];
+    const toolTracker = createAcpToolStateTracker();
+    const thinkingFilter = createThinkingDeltaFilter();
     let nextRpcId = 1;
     const pending = new Map<
       number,
       { resolve: (val: Record<string, unknown>) => void; reject: (err: Error) => void }
     >();
 
-    const writeJsonRpc = (payload: JsonRpcRequest | JsonRpcNotification): void => {
+    const writeJsonRpc = (payload: Record<string, unknown>): void => {
       if (spawned.child.stdin && !spawned.child.stdin.destroyed) {
         spawned.child.stdin.write(`${JSON.stringify(payload)}\n`, 'utf8');
       }
@@ -253,7 +170,8 @@ export class AcpCliDriver implements CliProviderAdapter {
       pending.clear();
     };
 
-    const onAbortNotify = (): void => {
+    // Send `session/cancel` FIRST before `spawnCliProcess` force-kills after `gracefulAbortMs`!
+    spawned.setOnBeforeTerminate(() => {
       if (acpSessionId) {
         writeJsonRpc({
           jsonrpc: '2.0',
@@ -262,15 +180,7 @@ export class AcpCliDriver implements CliProviderAdapter {
         });
       }
       rejectAllPending(new Error('任务已取消'));
-    };
-
-    if (signal) {
-      if (signal.aborted) {
-        onAbortNotify();
-      } else {
-        signal.addEventListener('abort', onAbortNotify, { once: true });
-      }
-    }
+    });
 
     const splitter = createLineSplitter((line) => {
       const trimmed = line.trim();
@@ -282,7 +192,7 @@ export class AcpCliDriver implements CliProviderAdapter {
         return;
       }
 
-      if (typeof msg.id === 'number' && pending.has(msg.id)) {
+      if (typeof msg.id === 'number' && !msg.method && pending.has(msg.id)) {
         const waiter = pending.get(msg.id)!;
         pending.delete(msg.id);
         if (msg.error) {
@@ -293,8 +203,29 @@ export class AcpCliDriver implements CliProviderAdapter {
         return;
       }
 
+      // Bidirectional server-to-client requests (NEVER deadlock OpenCode/ACP agents!)
+      if (msg.id !== undefined && msg.id !== null && typeof msg.method === 'string') {
+        if (msg.method === 'session/request_permission') {
+          const optionId = selectAcpPermissionOption(msg.params ?? {}, req.sandbox);
+          writeJsonRpc({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              outcome: optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' },
+            },
+          });
+        } else {
+          writeJsonRpc({
+            jsonrpc: '2.0',
+            id: msg.id,
+            error: { code: -32601, message: 'Method not supported by client' },
+          });
+        }
+        return;
+      }
+
       if (msg.method === 'session/update' && msg.params) {
-        const mapped = mapAcpSessionUpdate(msg.params);
+        const mapped = parseAcpSessionUpdate(msg.params, { toolTracker, thinkingFilter });
         for (const chunk of mapped.chunks) {
           if (!firstTokenMs && (chunk.kind === 'text' || chunk.kind === 'thinking')) {
             firstTokenMs = Date.now();
@@ -313,6 +244,9 @@ export class AcpCliDriver implements CliProviderAdapter {
     });
 
     spawned.child.on('error', (err) => {
+      if ((err as { code?: unknown }).code === 'ENOENT') {
+        invalidateCliCache(this.binaryName);
+      }
       rejectAllPending(err);
     });
 
@@ -327,7 +261,6 @@ export class AcpCliDriver implements CliProviderAdapter {
     });
 
     try {
-      // Step 1: ACP initialize handshake
       await sendRequest('initialize', {
         protocolVersion: 1,
         clientCapabilities: {
@@ -335,12 +268,11 @@ export class AcpCliDriver implements CliProviderAdapter {
           terminal: false,
         },
         clientInfo: {
-          name: 'dynamic-ade',
-          version: '0.1.0',
+          name: 'dynamicode',
+          version: DYNAMICODE_VERSION,
         },
       });
 
-      // Step 2: Create or resume ACP session
       if (req.resumeSessionId) {
         const loadRes = await sendRequest('session/load', {
           sessionId: req.resumeSessionId,
@@ -357,7 +289,6 @@ export class AcpCliDriver implements CliProviderAdapter {
         acpSessionId = typeof newRes.sessionId === 'string' ? newRes.sessionId : req.sessionId;
       }
 
-      // Step 3: Send prompt & stream notifications until completion
       const promptRes = await sendRequest('session/prompt', {
         sessionId: acpSessionId,
         prompt: [{ type: 'text', text: fullPrompt }],
@@ -406,14 +337,13 @@ export class AcpCliDriver implements CliProviderAdapter {
       };
     } catch (err) {
       settled = true;
-      const message =
-        spawned.wasAborted()
-          ? '任务已取消'
-          : spawned.wasTimedOut()
-            ? `ACP agent 执行超时 (${req.timeoutMs}ms)`
-            : err instanceof Error
-              ? err.message
-              : String(err);
+      const message = spawned.wasAborted()
+        ? '任务已取消'
+        : spawned.wasTimedOut()
+          ? `ACP agent 执行超时 (${req.timeoutMs}ms)`
+          : err instanceof Error
+            ? err.message
+            : String(err);
       const code = spawned.wasAborted()
         ? 'ABORTED'
         : spawned.wasTimedOut()
@@ -429,9 +359,6 @@ export class AcpCliDriver implements CliProviderAdapter {
         error: message,
       };
     } finally {
-      if (signal) {
-        signal.removeEventListener('abort', onAbortNotify);
-      }
       spawned.dispose();
       spawned.child.stdin?.end();
       terminateChildProcess(spawned.child);
