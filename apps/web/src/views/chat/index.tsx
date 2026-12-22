@@ -8,9 +8,11 @@ import { ChatRightPanel } from './ChatRightPanel';
 import { ChatSidebar } from './ChatSidebar';
 import { ChatView } from './ChatView';
 import { getChannelById } from './chatHelpers';
+import { registerThreadActions } from './ThreadActions';
 import { ThreadDetailMain, ThreadDetailRight } from './ThreadDetailView';
 
 registerChatModalsAndMenus();
+registerThreadActions();
 
 /**
  * Collapses the host `<aside className="right">` cleanly when the view's right panel is closed,

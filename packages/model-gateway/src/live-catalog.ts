@@ -6,6 +6,15 @@ import type {
   Vendor,
 } from '@dynamic/protocol';
 import {
+  ARENA_BOARDS,
+  ARENA_SOURCE_LABEL,
+  buildArenaBenchmarks,
+  fetchArenaBoard,
+  type ArenaBoard,
+  type ArenaRow,
+} from './arena.js';
+import { modelMatchesExternalLabel } from './model-match.js';
+import {
   discoverAntigravityAcpModels,
   type AntigravityAcpDiscoveryResult,
 } from './drivers/antigravity-cli.js';
@@ -17,6 +26,9 @@ export const SWEBENCH_LEADERBOARDS_URL =
   'https://raw.githubusercontent.com/swe-bench/swe-bench.github.io/master/data/leaderboards.json';
 export const LIVEBENCH_LATEST_CSV_URL = 'https://livebench.ai/data/20261216/table.csv';
 export const LIVEBENCH_COHORT_LABEL = 'LiveBench 2026-12-16';
+const LIVEBENCH_HOME_URL = 'https://livebench.ai/';
+/** Used when the site's release list can't be read */
+const LIVEBENCH_KNOWN_RELEASE = '20261216';
 
 export interface FetchLiveCatalogOptions {
   fetchImpl?: typeof fetch;
@@ -53,6 +65,8 @@ export interface FetchLiveBenchmarksOptions {
   timeoutMs?: number;
   /** Existing benchmarks so user-entered `手动录入` scores are ALWAYS preserved */
   existingBenchmarks?: Record<string, ModelBenchmark>;
+  /** Source switches (`settings.benchmarks.sources`); a source is on unless set to false */
+  sources?: Record<string, boolean>;
   /** Optional callback invoking the user's authenticated Coding Agent to research missing official scores */
   mainBotResearcher?: (prompt: string) => Promise<string>;
 }
@@ -690,63 +704,52 @@ export async function fetchLiveModelsForProviders(
   };
 }
 
-/**
- * Normalize a model name/ID into a canonical sorted set of lowercase tokens so
- * "Claude Opus 4.6" matches "Claude 4.6 Opus", "GPT-5.2 Codex" matches "GPT 5.2 Codex",
- * and LiveBench IDs like "claude-4-sonnet-20250514-base" match "Claude Sonnet 4",
- * while NEVER falsely matching different version numbers (e.g. 4.5 != 4.6 != 5.5).
- */
-export function normalizeModelMatchTokens(raw: string): string[] {
-  const cleaned = raw
-    .toLowerCase()
-    .replace(/^(anthropic|openai|google|antigravity|deepseek|meta-llama|qwen)[:/]\s*/g, '')
-    .replace(/\([^)]*\)/g, ' ')
-    // Strip LiveBench thinking/effort variant suffixes (e.g. "-thinking-32k", "-base", "-high-effort")
-    .replace(/-(?:base|thinking(?:-\d+k)?|high|medium|low|effort)\b/g, ' ')
-    // Normalize dotted/hyphenated version pairs like 4-5 -> 4.5
-    .replace(/\b(\d)-(\d)\b/g, '$1.$2')
-    .replace(/\bpreview\b/g, ' ')
-    .replace(/\binstruct\b/g, ' ')
-    .replace(/\bcli\b/g, ' ')
-    .replace(/[^a-z0-9.]+/g, ' ')
-    .trim();
-
-  if (!cleaned) return [];
-  const tokens = cleaned
-    .split(/\s+/)
-    .filter((t) => t.length > 0 && !/^\d{8}$/.test(t));
-
-  return [...new Set(tokens)].sort();
-}
-
-export function modelMatchesExternalLabel(
-  model: Pick<ModelDefinition, 'id' | 'name' | 'cliModelId'>,
-  externalLabel: string,
-): boolean {
-  const label = externalLabel.trim();
-  if (!label) return false;
-  const targetTokens = normalizeModelMatchTokens(label);
-  if (targetTokens.length === 0) return false;
-
-  const candidates = [model.name, model.cliModelId ?? '', model.id].filter(Boolean);
-  for (const cand of candidates) {
-    const candTokens = normalizeModelMatchTokens(cand);
-    if (
-      candTokens.length === targetTokens.length &&
-      candTokens.every((t, idx) => t === targetTokens[idx])
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
 export function modelMatchesLeaderboardEntry(
   model: Pick<ModelDefinition, 'id' | 'name' | 'cliModelId'>,
   entry: SweBenchEntryRaw,
 ): boolean {
   const entryLabel = (entry.model_display || entry.name || '').trim();
   return modelMatchesExternalLabel(model, entryLabel);
+}
+
+/** LiveBench keeps its release list inside the site's script, as an array of YYYYMMDD strings. */
+export function parseLiveBenchReleases(script: string): string[] {
+  const lists = script.match(/\["20\d{6}"(?:,"20\d{6}")*\]/g) ?? [];
+  return [...new Set(lists.flatMap((l) => JSON.parse(l) as string[]))].sort();
+}
+
+/** Newest LiveBench table; one release per fetch, never mixed. Falls back to the known release. */
+async function fetchLiveBenchTable(
+  fetchImpl: typeof fetch,
+  timeoutMs: number,
+): Promise<{ date: string; csv: string }> {
+  const label = (r: string) => `${r.slice(0, 4)}-${r.slice(4, 6)}-${r.slice(6)}`;
+  try {
+    const lookupMs = Math.min(timeoutMs, 6000);
+    const html = await fetchTextWithTimeout(LIVEBENCH_HOME_URL, fetchImpl, lookupMs, 'text/html');
+    const src = /src="([^"]*main[^"]*\.js)"/.exec(html)?.[1];
+    if (src) {
+      const scriptUrl = new URL(src, LIVEBENCH_HOME_URL);
+      if (scriptUrl.origin === new URL(LIVEBENCH_HOME_URL).origin) {
+        const script = await fetchTextWithTimeout(scriptUrl.href, fetchImpl, lookupMs, '*/*');
+        const newest = parseLiveBenchReleases(script).at(-1);
+        if (newest && newest > LIVEBENCH_KNOWN_RELEASE) {
+          const url = `${LIVEBENCH_HOME_URL}data/${newest}/table.csv`;
+          const csv = await fetchTextWithTimeout(url, fetchImpl, timeoutMs, 'text/csv, text/plain');
+          if (/^model,/i.test(csv.replace(/^\uFEFF/, ''))) return { date: label(newest), csv };
+        }
+      }
+    }
+  } catch {
+    // The known release below still gives real scores
+  }
+  const csv = await fetchTextWithTimeout(
+    LIVEBENCH_LATEST_CSV_URL,
+    fetchImpl,
+    timeoutMs,
+    'text/csv, text/plain',
+  );
+  return { date: label(LIVEBENCH_KNOWN_RELEASE), csv };
 }
 
 /**
@@ -871,8 +874,8 @@ export function extractLiveBenchScores(
 
 /**
  * Build a crisp, focused research prompt for Main Bot benchmark lookup (`主 Bot 联网补全`).
- * Prioritizes models missing `LiveBench 2026-12-16` (`lcb` / `livebench-reasoning`) scores;
- * if all models already have LiveBench scores, selects up to `maxModels` missing secondary
+ * Prioritizes models no board has scored at all; if every model has some score, selects up to
+ * `maxModels` missing secondary
  * domains (`vision` / `math` / `long`). Capping at `maxModels = 6` keeps search duration fast (~25–60s).
  */
 export function buildMainBotBenchmarkPrompt(
@@ -881,18 +884,17 @@ export function buildMainBotBenchmarkPrompt(
   maxModels = 6,
 ): { prompt: string; targetModels: ModelDefinition[] } {
   const cap = Math.max(1, Math.floor(maxModels));
-  const lcbScores = existingBenchmarks.lcb?.scores ?? {};
-  const reasonScores = existingBenchmarks['livebench-reasoning']?.scores ?? {};
-
-  const missingLiveBench = models.filter(
-    (m) => !(m.id in lcbScores) || !(m.id in reasonScores),
+  // Routers pick other models and never appear on a public board; asking about them wastes the slots.
+  const candidates = models.filter((m) => !/\borchestrator\b/i.test(m.name));
+  const missingEverywhere = candidates.filter(
+    (m) => !Object.values(existingBenchmarks).some((b) => m.id in b.scores),
   );
 
   let targetModels: ModelDefinition[];
   let focusHint: string;
 
-  if (missingLiveBench.length > 0) {
-    targetModels = missingLiveBench.slice(0, cap);
+  if (missingEverywhere.length > 0) {
+    targetModels = missingEverywhere.slice(0, cap);
     focusHint =
       '重点补全这些模型在 LiveBench 2026、SWE-bench、Artificial Analysis、GPQA、MMMU、OSWorld 的官方成绩。';
   } else {
@@ -902,13 +904,13 @@ export function buildMainBotBenchmarkPrompt(
         return Boolean(sc && modelId in sc);
       });
 
-    const missingSecondary = models.filter(
+    const missingSecondary = candidates.filter(
       (m) =>
-        !hasSecondary(m.id, ['mainbot-vision', 'swe-multimodal', 'mmmu', 'screenspot']) ||
-        !hasSecondary(m.id, ['mainbot-math', 'livebench-math']) ||
-        !hasSecondary(m.id, ['mainbot-long', 'mrcr']),
+        !hasSecondary(m.id, ['arena-vision', 'mainbot-vision', 'swe-multimodal', 'mmmu', 'screenspot']) ||
+        !hasSecondary(m.id, ['arena-math', 'mainbot-math', 'livebench-math']) ||
+        !hasSecondary(m.id, ['arena-long', 'mainbot-long', 'mrcr']),
     );
-    targetModels = (missingSecondary.length > 0 ? missingSecondary : models).slice(0, cap);
+    targetModels = (missingSecondary.length > 0 ? missingSecondary : candidates).slice(0, cap);
     focusHint =
       '这些模型已有主榜成绩，请重点补全视觉（MMMU / ScreenSpot）、数学（LiveBench Math / AIME）、长上下文（MRCR）与 Agent（OSWorld / τ²-bench）等次级领域官方成绩。';
   }
@@ -1050,11 +1052,13 @@ export function parseMainBotResearchResponse(
  * 1. SWE-bench Official (`Verified`, `Bash-only`, `Multilingual`, `Multimodal`, `Lite`) -> `code` & `vision`
  * 2. LiveBench Official (`livebench.ai`) -> `code`, `reason`, `math`, `text`, `agent`, `data`, `front`, `fact`
  * 3. OpenRouter Pricing & Capabilities -> real `modelPrices` & `contextWindow`
- * 4. Optional Main Bot Live Research (`options.mainBotResearcher`) -> strict `https://` verified lookup
+ * 4. LMArena leaderboard dataset -> human-preference Elo, incl. vision, math and long inputs
+ * 5. Optional Main Bot Live Research (`options.mainBotResearcher`) -> strict `https://` verified lookup
  *
  * STRICT HONESTY RULES:
  * - Any model/benchmark pair NOT found in a real fetched source is strictly omitted (left blank).
  * - Existing user-entered `手动录入` benchmarks/scores are ALWAYS preserved.
+ * - Main Bot findings, and the last result of a source that failed this time, are kept too.
  * - Network/parse failures are reported honestly in `errors[]`.
  */
 export async function fetchLiveBenchmarks(
@@ -1085,18 +1089,31 @@ export async function fetchLiveBenchmarks(
     }
   };
 
-  const [sweSettled, liveBenchSettled, orSettled] = await Promise.allSettled([
-    fetchJsonWithTimeout(SWEBENCH_LEADERBOARDS_URL, fetchImpl, timeoutMs),
-    fetchTextWithTimeout(LIVEBENCH_LATEST_CSV_URL, fetchImpl, timeoutMs, 'text/csv, text/plain'),
-    fetchJsonWithTimeout(OPENROUTER_MODELS_URL, fetchImpl, timeoutMs),
+  const isOn = (source: string): boolean => options.sources?.[source] !== false;
+  /** Sources that were asked but did not answer; their previous scores stay */
+  const failedSrcPrefixes: string[] = [];
+  const skipped = Symbol('source switched off');
+  const ask = <T>(source: string, run: () => Promise<T>): Promise<T | typeof skipped> =>
+    isOn(source) ? run() : Promise.resolve(skipped);
+
+  const [sweSettled, liveBenchSettled, orSettled, arenaSettled] = await Promise.allSettled([
+    ask('swebench', () => fetchJsonWithTimeout(SWEBENCH_LEADERBOARDS_URL, fetchImpl, timeoutMs)),
+    ask('livebench', () => fetchLiveBenchTable(fetchImpl, timeoutMs)),
+    ask('openrouter', () => fetchJsonWithTimeout(OPENROUTER_MODELS_URL, fetchImpl, timeoutMs)),
+    ask('lmarena', () =>
+      Promise.allSettled(ARENA_BOARDS.map((board) => fetchArenaBoard(board, fetchImpl, timeoutMs))),
+    ),
   ]);
 
   // 1. Official SWE-bench Leaderboards (each board is its own strict single cohort)
-  if (sweSettled.status === 'fulfilled') {
+  if (sweSettled.status === 'fulfilled' && sweSettled.value === skipped) {
+    // switched off
+  } else if (sweSettled.status === 'fulfilled') {
     const payload = sweSettled.value as { leaderboards?: SweBenchLeaderboardRaw[] };
     const boards = Array.isArray(payload?.leaderboards) ? payload.leaderboards : null;
     if (!boards) {
       errors.push('SWE-bench 响应格式无效（缺少 leaderboards 数组）');
+      failedSrcPrefixes.push('SWE-bench');
     } else {
       sourcesSucceeded.push('SWE-bench Official');
       for (const board of boards) {
@@ -1130,6 +1147,8 @@ export async function fetchLiveBenchmarks(
           }
         }
 
+        // A board that lists none of these models would only add an empty column
+        if (Object.keys(scores).length === 0) continue;
         benchmarks[spec.id] = {
           id: spec.id,
           name: spec.name,
@@ -1148,15 +1167,17 @@ export async function fetchLiveBenchmarks(
     const msg =
       sweSettled.reason instanceof Error ? sweSettled.reason.message : String(sweSettled.reason);
     errors.push(`无法获取 SWE-bench 官方榜单：${msg}`);
+    failedSrcPrefixes.push('SWE-bench');
   }
 
-  // 2. Official LiveBench Single Unified Cohort (2026-12-16) — NEVER mix older benchmark versions
-  if (liveBenchSettled.status === 'fulfilled') {
-    const liveBenchScores = extractLiveBenchScores(liveBenchSettled.value, updatedModels);
+  // 2. Official LiveBench Single Unified Cohort — NEVER mix older benchmark versions
+  if (liveBenchSettled.status === 'fulfilled' && typeof liveBenchSettled.value === 'object') {
+    const { date: liveBenchDate, csv: liveBenchCsv } = liveBenchSettled.value;
+    const liveBenchScores = extractLiveBenchScores(liveBenchCsv, updatedModels);
     const hasValidCsv =
-      Object.keys(liveBenchScores).length > 0 || liveBenchSettled.value.includes(',');
+      Object.keys(liveBenchScores).length > 0 || liveBenchCsv.includes(',');
     if (hasValidCsv) {
-      sourcesSucceeded.push(`LiveBench Official (2026-12-16)`);
+      sourcesSucceeded.push(`LiveBench Official (${liveBenchDate})`);
       for (const [metricKey, scoreMap] of Object.entries(liveBenchScores)) {
         const spec = LIVEBENCH_METRIC_SPECS[metricKey];
         if (!spec || Object.keys(scoreMap).length === 0) continue;
@@ -1165,8 +1186,8 @@ export async function fetchLiveBenchmarks(
           id: spec.id,
           name: spec.name,
           what: spec.what,
-          src: 'LiveBench Official (2026-12-16)',
-          cohort: LIVEBENCH_COHORT_LABEL,
+          src: `LiveBench Official (${liveBenchDate})`,
+          cohort: `LiveBench ${liveBenchDate}`,
           unit: '%',
           scores: scoreMap,
           sourceUrl: 'https://livebench.ai/',
@@ -1178,24 +1199,28 @@ export async function fetchLiveBenchmarks(
             spec.domain,
             modelId,
             score,
-            `${spec.name} (2026-12-16)`,
+            `${spec.name} (${liveBenchDate})`,
             'https://livebench.ai/',
           );
         }
       }
     } else {
       errors.push('无法获取 LiveBench 官方榜单：LiveBench CSV 解析为空');
+      failedSrcPrefixes.push('LiveBench');
     }
-  } else {
+  } else if (liveBenchSettled.status === 'rejected') {
     const reason =
       liveBenchSettled.reason instanceof Error
         ? liveBenchSettled.reason.message
         : String(liveBenchSettled.reason);
     errors.push(`无法获取 LiveBench 官方榜单：${reason}`);
+    failedSrcPrefixes.push('LiveBench');
   }
 
   // 3. OpenRouter Live Pricing & Context Window Refresh
-  if (orSettled.status === 'fulfilled') {
+  if (orSettled.status === 'fulfilled' && orSettled.value === skipped) {
+    // switched off
+  } else if (orSettled.status === 'fulfilled') {
     const payload = orSettled.value as { data?: OpenRouterModelRaw[] };
     const rawList = Array.isArray(payload?.data) ? payload.data : null;
     if (!rawList) {
@@ -1242,7 +1267,27 @@ export async function fetchLiveBenchmarks(
     errors.push(`无法获取 OpenRouter 实时定价：${msg}`);
   }
 
-  // 4. Optional Main Bot Live Research Callback
+  // 4. LMArena leaderboard dataset
+  if (arenaSettled.status === 'fulfilled' && Array.isArray(arenaSettled.value)) {
+    const boards: Partial<Record<ArenaBoard, ArenaRow[]>> = {};
+    const failures: string[] = [];
+    arenaSettled.value.forEach((settled, i) => {
+      if (settled.status === 'fulfilled') boards[ARENA_BOARDS[i]] = settled.value;
+      else {
+        failures.push(settled.reason instanceof Error ? settled.reason.message : String(settled.reason));
+      }
+    });
+    if (failures.length > 0) {
+      errors.push(`无法获取 LMArena 官方榜单（${failures.length}/${ARENA_BOARDS.length}）：${failures[0]}`);
+      failedSrcPrefixes.push('LMArena');
+    }
+    if (failures.length < ARENA_BOARDS.length) sourcesSucceeded.push(ARENA_SOURCE_LABEL);
+    for (const { bench } of buildArenaBenchmarks(boards, updatedModels, fetchedAt)) {
+      benchmarks[bench.id] = bench;
+    }
+  }
+
+  // 5. Optional Main Bot Live Research Callback
   if (options.mainBotResearcher && updatedModels.length > 0) {
     const { prompt, targetModels } = buildMainBotBenchmarkPrompt(updatedModels, benchmarks);
     const allowedIds = new Set(updatedModels.map((m) => m.id));
@@ -1274,10 +1319,21 @@ export async function fetchLiveBenchmarks(
     }
   }
 
-  // 5. ALWAYS preserve existing user-entered `手动录入` benchmarks/scores
+  // 6. Keep what this run could not have fetched: manual scores, Main Bot findings, failed sources
   if (options.existingBenchmarks) {
     for (const [id, prevBench] of Object.entries(options.existingBenchmarks)) {
-      if (prevBench.src !== '手动录入' && !id.startsWith('manual-')) continue;
+      const isManual = prevBench.src === '手动录入' || id.startsWith('manual-');
+      if (!isManual) {
+        const keep =
+          id.startsWith('mainbot-') || failedSrcPrefixes.some((p) => prevBench.src.startsWith(p));
+        if (!keep || Object.keys(prevBench.scores).length === 0) continue;
+        const fresh = benchmarks[id];
+        if (!fresh) benchmarks[id] = { ...prevBench, scores: { ...prevBench.scores } };
+        else if (id.startsWith('mainbot-')) {
+          benchmarks[id] = { ...fresh, scores: { ...prevBench.scores, ...fresh.scores } };
+        }
+        continue;
+      }
       const current = benchmarks[id];
       if (!current) {
         benchmarks[id] = {

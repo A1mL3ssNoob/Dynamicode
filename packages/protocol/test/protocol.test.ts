@@ -61,12 +61,16 @@ describe('@dynamic/protocol', () => {
       'livebench-data',
       'livebench-design',
       'livebench-research',
+      'arena-vision',
+      'arena-math',
+      'arena-long',
     ]) {
       expect(allWiredBenchIds).toContain(id);
     }
     expect(parsed.benchmarkSources.map((s) => s.id)).toEqual([
       'swebench',
       'livebench',
+      'lmarena',
       'openrouter',
       'mainbot',
     ]);
@@ -107,10 +111,15 @@ describe('@dynamic/protocol', () => {
     ]);
     for (const rule of Object.values(parsed.routingRules)) {
       expect(rule.manualModel).toBe('auto');
-      expect(Object.keys(rule.weights)).toHaveLength(0);
+      expect(Object.values(rule.weights).reduce((a, b) => a + b, 0)).toBe(100);
+      // Only benchmarks the app fetches: unknown ones score every model 0
+      for (const id of Object.keys(rule.weights)) {
+        expect(id).toMatch(/^(lcb|livebench-(agent|design|research|data)|arena-(vision|long))$/);
+        expect(allWiredBenchIds).toContain(id);
+      }
     }
 
-    expect(DYNAMICODE_VERSION).toBe('0.1.11');
+    expect(DYNAMICODE_VERSION).toBe('0.1.14');
     expect(parsed.settings.mainModel).toBe('');
     expect(parsed.settings.mainEffort).toBe('medium');
     expect(parsed.settings.release.downloadMirror).toBe('auto');
@@ -126,9 +135,9 @@ describe('@dynamic/protocol', () => {
     });
     expect('sandbox' in parsed.settings).toBe(false);
     expect(parsed.release.repo).toBe('A1mL3ssNoob/Dynamicode');
-    expect(parsed.release.currentVersion).toBe('0.1.11');
-    expect(parsed.release.releases[0].notes).toContain('Dynamicode v0.1.11');
-    expect(parsed.release.devBuild.ver).toBe('0.1.11-dev');
+    expect(parsed.release.currentVersion).toBe('0.1.14');
+    expect(parsed.release.releases[0].notes).toContain('Dynamicode v0.1.14');
+    expect(parsed.release.devBuild.ver).toBe('0.1.14-dev');
 
     const liveRelease = ReleaseStateSchema.parse({
       ...parsed.release,

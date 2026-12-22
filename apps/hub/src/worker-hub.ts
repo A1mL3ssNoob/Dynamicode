@@ -114,7 +114,7 @@ function isLoopbackAddress(addr?: string): boolean {
 }
 
 async function enrichJobAttachmentsForRemoteWorker(job: WorkerJob): Promise<WorkerJob> {
-  if (job.kind !== 'cli.turn') return job;
+  if (job.kind !== 'cli.turn' && job.kind !== 'cli.steer') return job;
   const payload = asRecord(job.payload);
   if (!Array.isArray(payload.attachments) || payload.attachments.length === 0) {
     return job;
@@ -757,8 +757,8 @@ export class WorkerHub {
         const t = setTimeout(() => {
           failOnTimeout(
             useIdleTimeout
-              ? `Worker 任务长时间无输出响应（已静默 ${Math.round(timeoutMs / 1000)}s）`
-              : `Worker 任务超时（${timeoutMs}ms）`,
+              ? `${Math.round(timeoutMs / 1000)} 秒没有响应`
+              : `${Math.round(timeoutMs / 1000)} 秒内没有完成`,
           );
         }, timeoutMs);
         t.unref?.();
@@ -769,7 +769,7 @@ export class WorkerHub {
       let maxWallTimer: ReturnType<typeof setTimeout> | undefined;
       if (useIdleTimeout) {
         maxWallTimer = setTimeout(() => {
-          failOnTimeout(`Worker 任务超过最长运行上限（${Math.round(maxWallMs / 60_000)} 分钟）`);
+          failOnTimeout(`超过最长运行时间（${Math.round(maxWallMs / 60_000)} 分钟）`);
         }, maxWallMs);
         maxWallTimer.unref?.();
       }
@@ -894,6 +894,26 @@ export class WorkerHub {
         ...(result.error ? { error: result.error } : {}),
         durationMs: Date.now() - started,
       };
+    }
+
+    if (job.kind === 'cli.steer') {
+      const attachments = CliTurnAttachmentSchema.array().safeParse(payload.attachments);
+      const taken = await this.gatewayRegistry.steerSession(job.sessionId ?? '', {
+        prompt: readString(payload, 'prompt') ?? '',
+        ...(attachments.success ? { attachments: attachments.data } : {}),
+      });
+      return {
+        jobId: job.id,
+        deviceId,
+        ok: taken,
+        ...(taken ? {} : { error: '没有正在进行的执行可以接收这条消息' }),
+        durationMs: Date.now() - started,
+      };
+    }
+
+    // Copies of the code are the Worker's business; without one the task runs where it is
+    if (job.kind.startsWith('workspace.')) {
+      return { jobId: job.id, deviceId, ok: false, data: { unsupported: true } };
     }
 
     if (job.kind === 'exec.run') {

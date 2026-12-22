@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   createEmptySeedState,
+  MAIN_BOT_DEFAULT_RULES,
   type CanonicalEvent,
   type CliProviderAdapter,
   type CliStreamChunk,
@@ -10,6 +11,7 @@ import {
   type KernelContext,
   type NewCanonicalEvent,
   type ScheduleItem,
+  type Thread,
   type UiEmission,
   type WorkerJob,
   type WorkerJobResult,
@@ -17,6 +19,7 @@ import {
 } from '@dynamic/protocol';
 import { ModelGatewayRegistry, rankModelsForRule } from '@dynamic/model-gateway';
 import {
+  buildWorkerPrompt,
   classifyIntent,
   createRouterBotV1Engine,
   createStageHandoff,
@@ -25,8 +28,9 @@ import {
   looksLikeLocalPath,
   MAIN_BOT_PROMPT_VERSION,
   MAIN_BOT_SYSTEM_PROMPT,
-  parseDispatchThreadDirective,
+  parseMainBotReply,
   parseNaturalSchedule,
+  parseTaskResult,
   PolicyGate,
   projectWorkerStream,
   resolveChannelContext,
@@ -834,6 +838,9 @@ function createMockKernelContext(initialSnapshot: WorkspaceSnapshot): {
       };
       emittedEvents.push(full);
       if (full.type === 'thread.created') {
+        snapshot.threads.unshift(structuredClone(full.payload.thread) as Thread);
+      }
+      if (full.type === 'thread.created') {
         snapshot.counters.nextThread += 1;
       } else if (full.type === 'session.created') {
         snapshot.counters.nextSession += 1;
@@ -1072,20 +1079,20 @@ describe('2. Context & Handoff Manager (docs/00 §2.3 & docs/03 §3.2)', () => {
 
     // 5. Main Bot channel receives concise live workspace awareness (projects, online devices, active threads)
     const mainCtx = resolveChannelContext({ snapshot, channelId: 'main' });
-    expect(mainCtx.systemPrompt).toContain('工作区已配置项目');
-    expect(mainCtx.systemPrompt).toContain('id=shop');
-    expect(mainCtx.systemPrompt).toContain('本地目录: D:\\Work\\shop-app');
-    expect(mainCtx.systemPrompt).toContain('在线执行设备');
-    expect(mainCtx.systemPrompt).toContain('mac-mini');
-    expect(mainCtx.systemPrompt).toContain('win-desk');
-    expect(mainCtx.systemPrompt).not.toContain('linux-server');
-    expect(mainCtx.systemPrompt).toContain('当前活跃/近期线程');
-    expect(mainCtx.systemPrompt).toContain('T-140');
-    expect(mainCtx.systemPrompt).toContain('T-139');
+    expect(mainCtx.liveContext).toContain('工作区已配置项目');
+    expect(mainCtx.liveContext).toContain('id=shop');
+    expect(mainCtx.liveContext).toContain('本地目录: D:\\Work\\shop-app');
+    expect(mainCtx.liveContext).toContain('在线执行设备');
+    expect(mainCtx.liveContext).toContain('mac-mini');
+    expect(mainCtx.liveContext).toContain('win-desk');
+    expect(mainCtx.liveContext).not.toContain('linux-server');
+    expect(mainCtx.liveContext).toContain('当前活跃/近期线程');
+    expect(mainCtx.liveContext).toContain('T-140');
+    expect(mainCtx.liveContext).toContain('T-139');
 
     // Project-isolated channel MUST NOT leak another project's threads (T-136 is in infra)
-    expect(boundCtx.systemPrompt).toContain('T-140');
-    expect(boundCtx.systemPrompt).not.toContain('T-136');
+    expect(boundCtx.liveContext).toContain('T-140');
+    expect(boundCtx.liveContext).not.toContain('T-136');
   });
 });
 
@@ -1130,8 +1137,19 @@ describe('3. Planner & Node Scheduler (Honest Empty / Authenticated-CLI Routing)
     expect(weightSum).toBe(100);
     expect(rewritten.rule.strategy).toBe('balanced');
     expect(rewritten.rule.tolerancePct).toBe(15);
-    expect(rewritten.rule.weights.tb).toBeGreaterThan(20);
+    expect(rewritten.rule.weights['livebench-agent']).toBeGreaterThan(30);
     expect(rewritten.ranking?.selectedModelId).toBeTruthy();
+  });
+
+  it('falls back to the main model when no candidate has a score for this work, instead of the cheapest', () => {
+    const snap = structuredClone(snapshot);
+    snap.routingRules.backend.weights = { 'not-fetched': 100 };
+    snap.routingRules.backend.manualModel = 'auto';
+    const priciest = selectModelForTask({ snapshot, ruleId: 'backend' }).modelId;
+    snap.settings.mainModel = priciest;
+    const pick = selectModelForTask({ snapshot: snap, ruleId: 'backend' });
+    expect(pick.modelId).toBe(priciest);
+    expect(pick.ranking).toBeNull();
   });
 
   it('handles 0 models (clean empty state) and 0 benchmarks honestly without crashing', async () => {
@@ -1763,55 +1781,136 @@ describe('7. Schedule Runner (Natural-Language Parser & Stop-When-Achieved)', ()
 });
 
 describe('8. Model-Driven Main Bot Directive & RouterBotV1Engine Orchestration', () => {
-  it('parses <dispatch_thread> directives cleanly and returns undefined for normal chat replies', () => {
-    expect(MAIN_BOT_PROMPT_VERSION).toBe('v2');
+  it('reads everything the main bot wants done from one reply and keeps tags away from the user', () => {
+    expect(MAIN_BOT_PROMPT_VERSION).toBe('v3');
     expect(MAIN_BOT_SYSTEM_PROMPT).toContain('Dynamicode ADE 的主 Bot');
     expect(MAIN_BOT_SYSTEM_PROMPT).toContain('<dispatch_thread>');
+    expect(MAIN_BOT_SYSTEM_PROMPT).toContain('<thread_message>');
     expect(MAIN_BOT_SYSTEM_PROMPT).toContain('projectId');
 
-    // 1. Normal chat reply -> dispatch is undefined
-    const normal = parseDispatchThreadDirective('  你好！有什么我可以帮你的？  ');
-    expect(normal.cleanReply).toBe('你好！有什么我可以帮你的？');
-    expect(normal.dispatch).toBeUndefined();
+    expect(parseMainBotReply('  你好！有什么我可以帮你的？  ')).toEqual({
+      text: '你好！有什么我可以帮你的？',
+      actions: [],
+      broken: 0,
+    });
 
-    // 2. Structured <dispatch_thread> directive -> cleanReply stripped + parsed directive
-    const withDirective = parseDispatchThreadDirective(
+    // Two new things and one addition to earlier work, in one message
+    const reply = parseMainBotReply(
       [
-        '好的，我来开一个后台线程帮你实现优惠券核销接口。',
+        '接口和结账按钮各开一个线程，登录页的补充转过去了。',
         '',
         '<dispatch_thread>',
-        '{"title":"新增优惠券核销接口","category":"backend","prompt":"在移动商城后端新增 POST /api/coupons/redeem 接口并补充单测","summary":["设计核销接口与幂等校验","编写单元测试并通过"]}',
+        '{"title":"新增优惠券核销接口","category":"backend","prompt":"新增 POST /api/coupons/redeem 接口","summary":["幂等校验"," "],"quote":"加个核销接口","projectId":"shop"}',
         '</dispatch_thread>',
+        '<thread_message>{"threadId":"t-3","text":"圆角再小一点"}</thread_message>',
+        '<dispatch_thread>\n```json\n{"title":"重构结账按钮","category":"frontend","prompt":"圆角改为 8px"}\n```\n</dispatch_thread>',
       ].join('\n'),
     );
-    expect(withDirective.cleanReply).toBe('好的，我来开一个后台线程帮你实现优惠券核销接口。');
-    expect(withDirective.dispatch).toBeDefined();
-    expect(withDirective.dispatch?.title).toBe('新增优惠券核销接口');
-    expect(withDirective.dispatch?.category).toBe('backend');
-    expect(withDirective.dispatch?.ruleId).toBe('backend');
-    expect(withDirective.dispatch?.prompt).toContain('/api/coupons/redeem');
-    expect(withDirective.dispatch?.summary).toEqual([
-      '设计核销接口与幂等校验',
-      '编写单元测试并通过',
+    expect(reply.text).toBe('接口和结账按钮各开一个线程，登录页的补充转过去了。');
+    expect(reply.actions).toEqual([
+      {
+        kind: 'dispatch',
+        directive: {
+          title: '新增优惠券核销接口',
+          category: 'backend',
+          ruleId: 'backend',
+          prompt: '新增 POST /api/coupons/redeem 接口',
+          summary: ['幂等校验'],
+          projectId: 'shop',
+          quote: '加个核销接口',
+        },
+      },
+      { kind: 'message', threadId: 'T-3', text: '圆角再小一点' },
+      {
+        kind: 'dispatch',
+        directive: {
+          title: '重构结账按钮',
+          category: 'frontend',
+          ruleId: 'front',
+          prompt: '圆角改为 8px',
+          summary: [],
+        },
+      },
     ]);
 
-    // 3. Frontend / design / ops category mapping + fenced json inside tag
-    const fencedFront = parseDispatchThreadDirective(
-      '马上处理。\n<dispatch_thread>\n```json\n{"title":"重构结账按钮","category":"frontend","prompt":"调整结账按钮圆角为 8px","summary":["更新样式"]}\n```\n</dispatch_thread>',
+    // Models put real line breaks into JSON strings
+    const multiline = parseMainBotReply(
+      '好。<dispatch_thread>{"title":"修滚动","prompt":"第一行\n第二行 \\"引号\\"","projectId":null}</dispatch_thread>',
     );
-    expect(fencedFront.cleanReply).toBe('马上处理。');
-    expect(fencedFront.dispatch?.category).toBe('frontend');
-    expect(fencedFront.dispatch?.ruleId).toBe('front');
+    expect(multiline.actions[0]).toMatchObject({
+      directive: { prompt: '第一行\n第二行 "引号"', category: 'general' },
+    });
 
-    // 4. Malformed JSON or missing required fields -> safe fallback without throwing
-    const malformed = parseDispatchThreadDirective('回复内容 <dispatch_thread>{bad json</dispatch_thread>');
-    expect(malformed.dispatch).toBeUndefined();
-    expect(malformed.cleanReply).toBe('回复内容 <dispatch_thread>{bad json</dispatch_thread>');
+    // What can't be read is counted, so it can be asked for again
+    expect(parseMainBotReply('回复 <dispatch_thread>{bad json</dispatch_thread>')).toMatchObject({
+      text: '回复 <dispatch_thread>{bad json</dispatch_thread>',
+      actions: [],
+      broken: 1,
+    });
+    expect(
+      parseMainBotReply('回复 <dispatch_thread>{"title":"仅有标题"}</dispatch_thread>').broken,
+    ).toBe(1);
+  });
 
-    const missingPrompt = parseDispatchThreadDirective(
-      '回复内容 <dispatch_thread>{"title":"仅有标题"}</dispatch_thread>',
-    );
-    expect(missingPrompt.dispatch).toBeUndefined();
+  it('gives a worker its own prompt: do it yourself, no list of threads, no dispatch rules', () => {
+    const snapshot = createRealWorkspaceFixture();
+    snapshot.bots.main.rules = [...MAIN_BOT_DEFAULT_RULES, '提交信息写中文'];
+    const context = resolveChannelContext({ snapshot, channelId: 'main', overrideProjectId: 'shop' });
+    const thread = snapshot.threads.find((t) => t.id === 'T-140')!;
+    const prompt = buildWorkerPrompt({
+      context,
+      settings: snapshot.settings,
+      thread,
+      workspace: { path: '/work/t-140', branch: 'agent/t-140' },
+    });
+    expect(prompt).toContain('亲自动手');
+    expect(prompt).toContain('/work/t-140');
+    expect(prompt).toContain('提交信息写中文');
+    expect(prompt).toContain('<task_result>');
+    for (const rule of MAIN_BOT_DEFAULT_RULES) expect(prompt).not.toContain(rule);
+    expect(prompt).not.toContain('T-139');
+
+    // The main bot keeps its rules, and sees the threads in every turn instead of once
+    expect(context.systemPrompt).toContain(MAIN_BOT_DEFAULT_RULES[0]);
+    expect(context.systemPrompt).not.toContain('T-140');
+    expect(context.liveContext).toContain('T-140');
+
+    const strict = buildWorkerPrompt({
+      context,
+      settings: { ...snapshot.settings, approval: { ...snapshot.settings.approval, push: 'L2' } },
+      thread,
+      workspace: { path: '/work/t-140', branch: 'agent/t-140' },
+    });
+    expect(strict).toContain('不要推送');
+  });
+
+  it('reads how a task ended and never shows the tag', () => {
+    const said =
+      '原因是样式冲突，已经改好。\n<task_result>{"status":"done","summary":"修好了闪动"}</task_result>';
+    expect(parseTaskResult(said)).toEqual({
+      text: '原因是样式冲突，已经改好。',
+      result: { status: 'done', summary: '修好了闪动' },
+    });
+    expect(parseTaskResult('没有标签')).toEqual({ text: '没有标签' });
+
+    const chunks: CliStreamChunk[] = [
+      { kind: 'text', text: '我先看看代码。' },
+      { kind: 'tool_start', callId: 'c1', verb: 'Edit', arg: 'a.css' },
+      { kind: 'tool_end', callId: 'c1', ok: true },
+      { kind: 'text', text: said },
+    ];
+    const done = projectWorkerStream(chunks, { threadId: 'T-1', sessionId: 'S-1' });
+    expect(JSON.stringify(done)).not.toContain('task_result');
+    expect(done.chatMessages[0]).toMatchObject({
+      text: 'T-1：原因是样式冲突，已经改好。（共改动 1 个文件）',
+    });
+    const failed = projectWorkerStream(chunks, {
+      threadId: 'T-1',
+      sessionId: 'S-1',
+      outcome: { ok: false, summary: '没有改动任何代码' },
+    });
+    expect(failed.chatMessages[0]).toMatchObject({ text: 'T-1 没做完：没有改动任何代码' });
+    expect(failed.timelineItems.some((t) => t.bad)).toBe(true);
   });
 
   it('emits ZERO canned replies and ZERO bogus threads on raw chat.message.created ("你好", "这么快？")', async () => {
@@ -1845,15 +1944,16 @@ describe('8. Model-Driven Main Bot Directive & RouterBotV1Engine Orchestration',
 
     // A) Model-driven dispatchStructuredThread
     const mock = createMockKernelContext(createRealWorkspaceFixture());
-    const parsed = parseDispatchThreadDirective(
+    const parsed = parseMainBotReply(
       '好的，已为你安排后台线程。\n<dispatch_thread>{"title":"新增优惠券核销接口","category":"backend","prompt":"给移动商城加一个优惠券核销接口并补充测试","summary":["实现核销逻辑","补全 12 项单测"]}</dispatch_thread>',
     );
-    expect(parsed.dispatch).toBeDefined();
+    const action = parsed.actions[0];
+    if (action?.kind !== 'dispatch') throw new Error('no dispatch');
 
     const dispatched = await engine.dispatchStructuredThread(mock.ctx, {
       channelId: 'main',
       userText: '给移动商城加一个优惠券核销接口',
-      directive: parsed.dispatch!,
+      directive: action.directive,
       nowTime: '19:35',
       actor: { kind: 'user', id: 'u1', name: '你' },
     });

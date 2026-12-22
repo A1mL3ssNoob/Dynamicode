@@ -35,7 +35,7 @@ function main() {
     fs.readFileSync(path.join(desktopDir, 'package.json'), 'utf8'),
   );
   const version = parseArg(argv, '--version') || desktopPkg.version;
-  const minShellVersion = parseArg(argv, '--min-shell') || '0.1.9';
+  const minShellVersion = parseArg(argv, '--min-shell') || '0.1.13'; // older shells keep showing their built-in pages
   const outDirArg = parseArg(argv, '--out-dir');
   const outDir = outDirArg
     ? path.resolve(process.cwd(), outDirArg)

@@ -196,6 +196,11 @@ jobs:
           DYNAMIC_BUILD_TAG: ${{ steps.build_tag.outputs.tag }}
         run: pnpm --dir apps/desktop exec tauri build --ci --no-sign --bundles ${{ github.event_name == 'pull_request' && matrix.pr_bundles || matrix.full_bundles }}
 
+      - name: Test desktop shell (hot updates must change the window's pages)
+        if: runner.os == 'Linux'
+        working-directory: apps/desktop/src-tauri
+        run: cargo test --release --features tauri/custom-protocol --lib
+
       - name: Upload desktop installers
         uses: actions/upload-artifact@v4
         with:
@@ -221,6 +226,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Download 3-platform desktop installers
         uses: actions/download-artifact@v4
@@ -292,26 +299,20 @@ jobs:
           elif [ "$REF_NAME" = "main" ]; then
             TAG="v${VERSION}-ci.${RUN_NUMBER}"
             TITLE="Dynamicode v${VERSION} (CI #${RUN_NUMBER})"
-            RELEASE_FLAG="--latest"
+            # Formal releases (vX.Y.Z) own "Latest"; per-merge builds are for the beta channel.
+            RELEASE_FLAG="--prerelease"
           else
             TAG="v${VERSION}-ci.${RUN_NUMBER}"
             TITLE="Dynamicode v${VERSION} (CI #${RUN_NUMBER} · ${REF_NAME})"
             RELEASE_FLAG="--prerelease"
           fi
 
+          # The app shows these notes to people, so list what changed since the last formal release.
+          LAST_TAG="$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude '*-*' "$TARGET_SHA" 2>/dev/null || true)"
           {
-            echo "Automated CI build artifacts for **Dynamicode** (\`${SHORT_SHA}\`)."
+            git log --no-merges --max-count=20 --format='- %s' "${LAST_TAG:+${LAST_TAG}..}${TARGET_SHA}"
             echo ""
-            echo "- **Workflow Run:** https://github.com/${REPO}/actions/runs/${RUN_ID}"
-            echo "- **Commit:** \`${TARGET_SHA}\`"
-            echo "- **Channel:** \`${TAG}\`"
-            echo ""
-            echo "### Included Artifacts"
-            for f in dist-release-flat/*; do
-              name="$(basename "$f")"
-              size="$(du -h "$f" | cut -f1)"
-              echo "- \`${name}\` (${size})"
-            done
+            echo "[${SHORT_SHA}](https://github.com/${REPO}/commit/${TARGET_SHA}) · [CI](https://github.com/${REPO}/actions/runs/${RUN_ID})"
           } > release-notes.md
 
           if gh release view "$TAG" >/dev/null 2>&1; then

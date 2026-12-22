@@ -5,6 +5,7 @@ export interface JumpScrubberProps {
   sessionId: string;
   items: TranscriptItem[];
   scrollRef: React.RefObject<HTMLDivElement | null>;
+  onJump: () => void;
 }
 
 /**
@@ -16,6 +17,7 @@ export const JumpScrubber: React.FC<JumpScrubberProps> = ({
   sessionId,
   items,
   scrollRef,
+  onJump,
 }) => {
   const userInputs = items.filter((x): x is Extract<TranscriptItem, { k: 'user' }> => x.k === 'user');
   const [activeIdx, setActiveIdx] = useState(0);
@@ -48,6 +50,7 @@ export const JumpScrubber: React.FC<JumpScrubberProps> = ({
     const target = sc.querySelector<HTMLElement>(`.tr-user[data-u="${index}"]`);
     if (!target) return;
     const scRect = sc.getBoundingClientRect();
+    onJump();
     const targetTop = sc.scrollTop + (target.getBoundingClientRect().top - scRect.top) - 16;
     sc.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
     target.classList.remove('flash');

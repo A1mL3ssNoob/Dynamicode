@@ -11,7 +11,9 @@ import type {
   EventActor,
   IssuePriority,
   KernelContext,
+  MessageAttachment,
   OrchestratorEngine,
+  Project,
   ReasoningEffort,
   WorkerJob,
   WorkspaceSnapshot,
@@ -29,6 +31,7 @@ import {
   selectWorkerDevice,
 } from './planner-scheduler.js';
 import { PolicyGate } from './policy-gate.js';
+import { buildWorkerPrompt, workerRules } from './worker-prompt.js';
 import { DiffReviewAgent, type DiffReviewRequest, type DiffReviewResult } from './review-agent.js';
 import {
   ScheduleRunner,
@@ -47,6 +50,7 @@ export interface RouterBotV1Options {
 export interface DispatchStructuredThreadInput {
   channelId: string;
   userText: string;
+  attachments?: MessageAttachment[];
   directive: ParsedDispatchThreadDirective;
   nowTime?: string;
   actor?: EventActor;
@@ -277,15 +281,17 @@ export class RouterBotV1Engine implements OrchestratorEngine {
     const snapshot = ctx.contextStore.getSnapshot();
     const nowTime = input.nowTime ?? shortTime();
     const channel = snapshot.channels.find((c) => c.id === input.channelId);
-    const resolvedProjectId =
-      input.projectId ??
-      input.directive.projectId ??
-      channel?.project ??
-      snapshot.projects[0]?.id ??
+    const findProject = (ref?: string): Project | undefined =>
+      ref ? snapshot.projects.find((p) => p.id === ref || p.name === ref) : undefined;
+    const project =
+      findProject(input.projectId) ??
+      findProject(input.directive.projectId) ??
+      findProject(channel?.project) ??
+      snapshot.projects[0] ??
       null;
-    const project = resolvedProjectId
-      ? (snapshot.projects.find((p) => p.id === resolvedProjectId) ?? null)
-      : null;
+    // Only the user's own words may be shown as theirs
+    const quoted = input.directive.quote?.trim();
+    const userText = quoted && input.userText.includes(quoted) ? quoted : input.userText.trim();
 
     const threadId = `T-${snapshot.counters.nextThread}`;
     const sessionId = `S-${snapshot.counters.nextSession}`;
@@ -316,7 +322,7 @@ export class RouterBotV1Engine implements OrchestratorEngine {
 
     const brief = {
       taskId: threadId,
-      quote: input.userText.trim(),
+      quote: userText,
       reason: modelPick.rationale,
       summary: summaryItems,
     };
@@ -401,11 +407,11 @@ export class RouterBotV1Engine implements OrchestratorEngine {
       currentPhase: '主 Bot 派单进入后台执行',
       completedSummary: [],
       artifacts: [],
-      lockedDecisions: [...channelContext.rules, ...channelContext.presetRules],
+      lockedDecisions: workerRules(channelContext),
       failedAttempts: [],
       openQuestions: [],
       nextObjective: input.directive.prompt,
-      recentVerbatimTurns: [{ role: 'user', text: input.userText }],
+      recentVerbatimTurns: [{ role: 'user', text: userText }],
       packetLimit: snapshot.settings.packetLimit,
     });
 
@@ -444,7 +450,8 @@ export class RouterBotV1Engine implements OrchestratorEngine {
             id: `tr-${sessionId}-1`,
             k: 'user',
             via: true,
-            text: input.userText,
+            text: userText,
+            ...(input.attachments?.length ? { attachments: input.attachments } : {}),
           },
           {
             id: `tr-${sessionId}-2`,
@@ -465,7 +472,7 @@ export class RouterBotV1Engine implements OrchestratorEngine {
         channelId: input.channelId,
         k: 'dispatch',
         task: threadId,
-        quote: input.userText,
+        quote: userText,
         time: nowTime,
       },
     });
@@ -537,7 +544,11 @@ export class RouterBotV1Engine implements OrchestratorEngine {
         model: params.modelId,
         effort: resolvedEffort,
         prompt: params.prompt,
-        systemPrompt: channelContext.systemPrompt,
+        systemPrompt: buildWorkerPrompt({
+          context: channelContext,
+          settings: params.snapshot.settings,
+          thread: params.snapshot.threads.find((t) => t.id === params.threadId),
+        }),
       },
     };
 
@@ -546,6 +557,12 @@ export class RouterBotV1Engine implements OrchestratorEngine {
     if (!result.ok && result.error && chunks.length === 0) {
       chunks.push({ kind: 'error', message: result.error });
     }
+
+    // The user stopped, archived or deleted the thread meanwhile: a late result must not change that
+    const current = params.ctx.contextStore
+      .getSnapshot()
+      .threads.find((t) => t.id === params.threadId);
+    if (!current || current.archived || current.status === 'pause') return;
 
     let hasError = !result.ok;
     let errorMessage = result.error ?? '';

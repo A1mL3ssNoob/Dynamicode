@@ -610,6 +610,18 @@ export function isReleaseNewer(
 }
 
 /**
+ * Build tag of the code that is actually running. The tag belongs to the installed shell, so it
+ * says nothing once a hot bundle runs on top of it; '' means "no tag, compare versions only".
+ */
+export function resolveRunningBuildTag(
+  env: Record<string, string | undefined>,
+  shellBuildTag?: string,
+): string {
+  if (env.DYNAMIC_RUNNING_VERSION?.trim()) return '';
+  return shellBuildTag?.trim() || env.DYNAMIC_BUILD_TAG?.trim() || '';
+}
+
+/**
  * Sanitize a release tag or filename segment for safe local filesystem storage.
  */
 export function sanitizeTag(tag: string): string {
@@ -917,13 +929,27 @@ export function canUpdateNow(
   };
 }
 
-function parseReleaseNotes(body: string | null | undefined): string[] {
+function stripInlineMarkdown(text: string): string {
+  return text
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/(\*\*|__|~~)(.+?)\1/g, '$2')
+    .replace(/`([^`]+)`/g, '$1')
+    .trim();
+}
+
+/** Plain-text change list: the list items, or every prose line when there is no list. */
+export function parseReleaseNotes(body: string | null | undefined): string[] {
   if (!body) return [];
-  return body
-    .replace(/\r\n/g, '\n')
-    .split('\n')
-    .map((line) => line.replace(/^\s*[-*•]\s*/, '').trim())
-    .filter((line) => line.length > 0 && !line.startsWith('#'));
+  const lines = body
+    .replace(/^\uFEFF/, '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !/^(#|>|```|-{3,}$)/.test(line));
+  const bullet = /^(?:[-*•+]|\d+\.)\s+/;
+  const items = lines.filter((line) => bullet.test(line));
+  return (items.length > 0 ? items : lines)
+    .map((line) => stripInlineMarkdown(line.replace(bullet, '')))
+    .filter(Boolean);
 }
 
 function parseReleasePrs(body: string | null | undefined): number[] {
@@ -955,12 +981,18 @@ function resolveReleaseEffectiveVersion(
 function toReleaseEntry(rel: GitHubReleaseRaw, matchedAsset?: ReleaseAssetInfo): ReleaseEntry {
   const ver = resolveReleaseEffectiveVersion(rel, matchedAsset);
   const notes = parseReleaseNotes(rel.body);
+  const body = rel.body?.replace(/^\uFEFF/, '').trim();
   return {
     ver,
     date: rel.published_at ? rel.published_at.slice(0, 10) : '刚刚',
     prs: parseReleasePrs(rel.body),
     notes: notes.length > 0 ? notes : rel.name ? [rel.name] : [],
+    ...(body ? { body } : {}),
   };
+}
+
+function isFormalTag(tag: string): boolean {
+  return /^v?\d+\.\d+\.\d+$/.test(tag.trim());
 }
 
 function compareResolvedReleasesDesc(
@@ -973,6 +1005,9 @@ function compareResolvedReleasesDesc(
     const cmp = compareSemver(b.effectiveVer, a.effectiveVer);
     if (cmp !== 0) return cmp;
   }
+  // `v0.1.11`, `v0.1.11-ci.29` and `pr-3` can all carry 0.1.11: the formal release wins.
+  const formal = Number(isFormalTag(b.rel.tag_name)) - Number(isFormalTag(a.rel.tag_name));
+  if (formal !== 0) return formal;
   const ta = a.rel.published_at ? Date.parse(a.rel.published_at) : 0;
   const tb = b.rel.published_at ? Date.parse(b.rel.published_at) : 0;
   return tb - ta;
@@ -1423,9 +1458,10 @@ export class ReleaseManager {
         })
         .sort(compareResolvedReleasesDesc);
 
-      const releases = resolvedCandidates.map((c) =>
-        toReleaseEntry(c.rel, c.matchedAsset ?? c.hotAsset),
-      );
+      // One entry per version: candidates are sorted, so the first of each version is the one offered.
+      const releases = resolvedCandidates
+        .filter((c, i, all) => all.findIndex((o) => o.effectiveVer === c.effectiveVer) === i)
+        .map((c) => toReleaseEntry(c.rel, c.matchedAsset ?? c.hotAsset));
       this.state.releases = releases;
 
       const top = resolvedCandidates[0];

@@ -6,6 +6,8 @@ import {
   CanonicalEventSchema,
   NewCanonicalEventSchema,
   WorkspaceSnapshotSchema,
+  createEmptySeedState,
+  upgradeRoutingWeights,
   type CanonicalEvent,
   type EntityType,
   type NewCanonicalEvent,
@@ -148,6 +150,19 @@ export function migrateLegacySnapshot(raw: unknown): unknown {
   }
 
   sanitizeAntigravityModelsInSnapshot(snap);
+
+  // Which benchmark belongs to which domain is app data, not user data: always the current list
+  const { benchmarkDomains, benchmarkSources } = createEmptySeedState();
+  snap.benchmarkDomains = benchmarkDomains;
+  snap.benchmarkSources = benchmarkSources;
+
+  if (snap.routingRules && typeof snap.routingRules === 'object') {
+    for (const [id, rule] of Object.entries(snap.routingRules as Record<string, unknown>)) {
+      if (!rule || typeof rule !== 'object') continue;
+      const rec = rule as { weights?: Record<string, number> };
+      rec.weights = upgradeRoutingWeights(id, rec.weights ?? {});
+    }
+  }
 
   return snap;
 }

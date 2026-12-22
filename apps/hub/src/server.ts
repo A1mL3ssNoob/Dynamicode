@@ -10,6 +10,7 @@ import {
   DEFAULT_RELEASE_REPO,
   type DefaultIntegrationsGateway,
   type FetchLike,
+  resolveRunningBuildTag,
 } from '@dynamic/integrations';
 import {
   EventStore,
@@ -718,7 +719,7 @@ export async function createHubServer(
         initialSnapshot.release.repo ||
         DEFAULT_RELEASE_REPO,
       runningVersion: effectiveVersion,
-      currentBuildTag: env.DYNAMIC_BUILD_TAG,
+      currentBuildTag: resolveRunningBuildTag(env),
       ...(options.fetchImpl
         ? { fetchImpl: options.fetchImpl as unknown as FetchLike }
         : {}),

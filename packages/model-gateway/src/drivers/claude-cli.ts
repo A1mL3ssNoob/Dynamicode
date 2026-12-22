@@ -1,6 +1,7 @@
 import type {
   CliProviderAdapter,
   CliProviderCapabilities,
+  CliSteerInput,
   CliStreamChunk,
   CliTurnAttachment,
   CliTurnRequest,
@@ -274,7 +275,22 @@ export function createClaudeStreamNormalizer(): {
   };
 }
 
+/** Tools that reach other sessions on this computer or outlive the turn; a task has no use for them. */
+const CLAUDE_OUTSIDE_TOOLS = [
+  'SendMessage',
+  'ListAgents',
+  'RemoteTrigger',
+  'PushNotification',
+  'CronCreate',
+  'CronDelete',
+  'CronList',
+  'ScheduleWakeup',
+  'EnterWorktree',
+  'ExitWorktree',
+];
+
 function appendClaudeCommonFlags(args: string[], req: CliTurnRequest): void {
+  args.push('--disallowedTools', CLAUDE_OUTSIDE_TOOLS.join(','));
   const mappedModel = mapModelAliasToCliModel('claude', req.model);
   if (mappedModel) {
     args.push('--model', mappedModel);
@@ -298,7 +314,7 @@ function appendClaudeCommonFlags(args: string[], req: CliTurnRequest): void {
         '--permission-mode',
         'acceptEdits',
         '--allowedTools',
-        'WebSearch,WebFetch,Read,Glob,Grep,Edit,Write,Bash',
+        'WebSearch,WebFetch,Read,Glob,Grep,Edit,Write,NotebookEdit,Bash,PowerShell',
       );
       break;
     case 'danger-full-access':
@@ -406,9 +422,29 @@ export function buildClaudePersistentArgs(req: CliTurnRequest): string[] {
     'stream-json',
     '--verbose',
     '--include-partial-messages',
+    // Echoes each user message once the model has read it, which is how a steered turn knows it is over
+    '--replay-user-messages',
   ];
   appendClaudeCommonFlags(args, req);
   return args;
+}
+
+/** Text of a user message Claude Code echoes back when it reads it; undefined for anything else. */
+export function readReplayedUserText(event: unknown): string | undefined {
+  if (!event || typeof event !== 'object') return undefined;
+  const e = event as { type?: unknown; isReplay?: unknown; message?: { content?: unknown } };
+  if (e.type !== 'user' || e.isReplay !== true) return undefined;
+  return userFrameText(e.message?.content);
+}
+
+function userFrameText(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .map((b: { type?: unknown; text?: unknown }) =>
+      b?.type === 'text' && typeof b.text === 'string' ? b.text : '',
+    )
+    .join('');
 }
 
 interface ActiveClaudeTurn {
@@ -424,6 +460,7 @@ class WarmClaudeStreamRuntime implements PoolableRuntime {
   private disposed = false;
   private activeTurn?: ActiveClaudeTurn;
   readonly sessionId: string;
+  private billedUsd = 0;
   providerSessionId?: string;
 
   constructor(
@@ -463,6 +500,17 @@ class WarmClaudeStreamRuntime implements PoolableRuntime {
 
   isAlive(): boolean {
     return this.alive && !this.disposed && this.spawned.child.exitCode === null;
+  }
+
+  /**
+   * The CLI reports what the whole process has cost so far. Returns this turn's share: what came on
+   * top since the last report, added to what the turn already had.
+   */
+  costSince(totalUsd: number | undefined, soFar = 0): number | undefined {
+    if (totalUsd === undefined) return soFar || undefined;
+    const added = totalUsd >= this.billedUsd ? totalUsd - this.billedUsd : totalUsd;
+    this.billedUsd = totalUsd;
+    return soFar + added;
   }
 
   setActiveTurn(turn?: ActiveClaudeTurn): void {
@@ -535,6 +583,7 @@ export class ClaudeCliDriver implements CliProviderAdapter {
   private readonly binaryName: string;
   private readonly enablePool: boolean;
   private readonly pool: WarmSessionPool<WarmClaudeStreamRuntime>;
+  private readonly steerable = new Map<string, (input: CliSteerInput) => Promise<boolean>>();
   private prices?: Record<string, ModelPrice>;
 
   constructor(options: ClaudeCliDriverOptions = {}) {
@@ -553,6 +602,10 @@ export class ClaudeCliDriver implements CliProviderAdapter {
 
   dispose(): void {
     this.pool.disposeAll();
+  }
+
+  async steer(sessionId: string, input: CliSteerInput): Promise<boolean> {
+    return (await this.steerable.get(sessionId)?.(input)) ?? false;
   }
 
   async probe(): Promise<CliProviderCapabilities> {
@@ -638,6 +691,10 @@ export class ClaudeCliDriver implements CliProviderAdapter {
     let usageRaw: ParsedClaudeEvent['usage'];
     let emittedAnyChunk = false;
     const normalizer = createClaudeStreamNormalizer();
+    // Messages written to the process that the model has not read yet. Older CLIs echo nothing,
+    // so nothing is waited for until the first echo proves this one does.
+    const unread: string[] = [];
+    let echoes = false;
 
     return new Promise((resolve) => {
       let finished = false;
@@ -648,6 +705,7 @@ export class ClaudeCliDriver implements CliProviderAdapter {
         finished = true;
         clearTurnTimeout();
         if (signal) signal.removeEventListener('abort', onAbort);
+        if (this.steerable.get(req.sessionId) === steer) this.steerable.delete(req.sessionId);
         runtime!.setActiveTurn(undefined);
         resolve(outcome);
       };
@@ -673,6 +731,22 @@ export class ClaudeCliDriver implements CliProviderAdapter {
         signal.addEventListener('abort', onAbort, { once: true });
       }
 
+      const send = (frame: Awaited<ReturnType<typeof buildClaudeUserMessageFrame>>): void => {
+        unread.push(userFrameText(frame.message.content));
+        runtime!.sendUserFrame(frame);
+      };
+      const steer = async (input: CliSteerInput): Promise<boolean> => {
+        const frame = await buildClaudeUserMessageFrame(input.prompt, input.attachments);
+        // The process may still be starting; only one that echoes can be trusted not to lose this
+        for (let i = 0; i < 200 && !echoes && !finished; i++) {
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        if (finished || !echoes || !runtime!.isAlive()) return false;
+        send(frame);
+        return true;
+      };
+      this.steerable.set(req.sessionId, steer);
+
       const clearTurnTimeout = runtime!.attachTurnTimeout(req.timeoutMs, () => {
         this.pool.evict(poolKey);
         const msg = `claude CLI 执行超时 (${req.timeoutMs}ms)`;
@@ -696,12 +770,24 @@ export class ClaudeCliDriver implements CliProviderAdapter {
           if (!trimmed) return;
           try {
             const parsedJson: unknown = JSON.parse(trimmed);
+            const echoed = readReplayedUserText(parsedJson);
+            if (echoed !== undefined) {
+              echoes = true;
+              const at = unread.indexOf(echoed);
+              if (at >= 0) unread.splice(at, 1);
+              return;
+            }
             const parsed = normalizer.process(parsedJson);
             if (parsed.providerSessionId) {
               runtime!.providerSessionId = parsed.providerSessionId;
             }
             if (parsed.usage) {
-              usageRaw = parsed.usage;
+              usageRaw = {
+                input: (usageRaw?.input ?? 0) + parsed.usage.input,
+                cache: (usageRaw?.cache ?? 0) + parsed.usage.cache,
+                output: (usageRaw?.output ?? 0) + parsed.usage.output,
+                costUsd: runtime!.costSince(parsed.usage.costUsd, usageRaw?.costUsd),
+              };
             }
             if (parsed.errorMessage) {
               errorMessage = parsed.errorMessage;
@@ -718,6 +804,15 @@ export class ClaudeCliDriver implements CliProviderAdapter {
             }
             if (parsed.assistantText && parsed.chunks.length === 0) {
               finalResultText = parsed.assistantText;
+            }
+
+            // A message that arrived while the last answer was being written is read right after it
+            if (parsed.isResult && !errorMessage && echoes && unread.length > 0) {
+              if (streamedText) {
+                streamedText += '\n\n';
+                onChunk({ kind: 'text', text: '\n\n', delta: true });
+              }
+              return;
             }
 
             if (parsed.isResult) {
@@ -830,9 +925,7 @@ export class ClaudeCliDriver implements CliProviderAdapter {
 
       const prompt = composePromptWithContext(req, { includeSystemPrompt: false });
       void buildClaudeUserMessageFrame(prompt, req.attachments).then((frame) => {
-        if (!finished) {
-          runtime!.sendUserFrame(frame);
-        }
+        if (!finished) send(frame);
       });
     });
   }

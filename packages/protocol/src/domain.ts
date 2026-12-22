@@ -319,6 +319,8 @@ export const SessionSchema = z.object({
   effort: ReasoningEffortSchema.optional(),
   providerSessionId: z.string().optional(),
   cwd: z.string().optional(),
+  /** Commit its own copy of the code started from; set once that copy exists */
+  baseCommit: z.string().optional(),
 });
 export type Session = z.infer<typeof SessionSchema>;
 
@@ -1063,7 +1065,10 @@ export const ReleaseEntrySchema = z.object({
   ver: z.string().min(1),
   date: z.string(),
   prs: z.array(z.number().int().positive()),
+  /** Plain-text change list */
   notes: z.array(z.string()),
+  /** Original Markdown, for the full view */
+  body: z.string().optional(),
 });
 export type ReleaseEntry = z.infer<typeof ReleaseEntrySchema>;
 

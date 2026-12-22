@@ -1,4 +1,6 @@
 import { useSyncExternalStore } from 'react';
+import type { LiveStreams } from '../../store/liveStreams';
+import { formatToolDisplay } from '../../utils/toolFormat';
 import type {
   AskCard,
   AskKind,
@@ -103,6 +105,7 @@ export interface ChatUiState {
   loginOpening: Record<string, boolean>;
   threadFilter: 'run' | 'all';
   showArchivedChat: boolean;
+  showArchivedThreads: boolean;
   renamingChannelId: string | null;
   typingChannelId: string | null;
   botMemTab: 'all' | BotMemoryKind;
@@ -117,6 +120,7 @@ let chatUiState: ChatUiState = {
   loginOpening: {},
   threadFilter: 'run',
   showArchivedChat: false,
+  showArchivedThreads: false,
   renamingChannelId: null,
   typingChannelId: null,
   botMemTab: 'all',
@@ -160,6 +164,13 @@ export function getProjectById(
 ): Project | undefined {
   if (!id) return undefined;
   return snapshot.projects.find((p) => p.id === id);
+}
+
+export function getPullRequestUrl(thread: Thread, snapshot: WorkspaceSnapshot): string | undefined {
+  const repo = snapshot.projects.find((p) => p.id === thread.project)?.repo;
+  return thread.pr && repo && /^[\w.-]+\/[\w.-]+$/.test(repo)
+    ? `https://github.com/${repo}/pull/${thread.pr}`
+    : undefined;
 }
 
 export function getThreadById(id: string | undefined, snapshot: WorkspaceSnapshot): Thread | undefined {
@@ -234,7 +245,11 @@ export function getAskResolvedText(ask: AskCard, snapshot: WorkspaceSnapshot): s
 }
 
 export function getPendingAsks(snapshot: WorkspaceSnapshot): AskCard[] {
-  return snapshot.asks.filter((a) => isAskPending(a, snapshot));
+  // A thread the user stopped or archived no longer waits for them
+  const idle = new Set(
+    snapshot.threads.filter((t) => t.archived || t.status === 'pause').map((t) => t.id),
+  );
+  return snapshot.asks.filter((a) => isAskPending(a, snapshot) && !(a.task && idle.has(a.task)));
 }
 
 export function getAsksOf(entityId: string, snapshot: WorkspaceSnapshot): AskCard[] {
@@ -340,6 +355,19 @@ export function getMergeGate(
 
 /* ----------------------------------------------------- Thread display */
 
+/** Still working, or waiting for the user before it can go on */
+export function isThreadLive(thread: Thread): boolean {
+  return thread.status === 'run' || thread.status === 'wait';
+}
+
+/** Why a thread failed, in plain words. Older records hold internal wording. */
+export function plainFailure(raw: string): string {
+  const text = raw.replace(/^(执行受阻|没跑完)[：:]\s*/, '').trim();
+  const ms = /超时[（(](\d+)ms[）)]/.exec(text);
+  const secs = ms ? Math.round(Number(ms[1]) / 1000) : /已静默 (\d+)s/.exec(text)?.[1];
+  return `没跑完：${secs ? `${secs} 秒没有响应` : text}`;
+}
+
 export function getTimelineFor(
   thread: Thread | undefined,
   snapshot: WorkspaceSnapshot,
@@ -408,29 +436,67 @@ export function getThreadWho(
   return modelId ? getModelName(modelId) : '未配置模型';
 }
 
+const STEP_WORDS: Record<string, string> = {
+  Read: '正在看',
+  Edit: '正在改',
+  Write: '正在写',
+  Search: '正在找',
+  Grep: '正在找',
+  Glob: '正在找',
+  List: '正在看',
+  Run: '正在运行',
+  Fetch: '正在看网页',
+};
+
+/** What the worker is busy with this second, from the live stream of its running session. */
+export function getThreadStep(
+  thread: Thread,
+  snapshot: WorkspaceSnapshot,
+  streams: LiveStreams,
+): string | undefined {
+  if (thread.status !== 'run') return undefined;
+  const session = getThreadSessions(thread.id, snapshot).find((s) => s.status === 'run');
+  const live = session && streams[session.id];
+  if (!live || live.settled) return undefined;
+  const tool = live.tools[live.tools.length - 1];
+  if (!tool) return '正在思考';
+  const { verb, arg } = formatToolDisplay(tool.verb, tool.arg);
+  // A folder path says nothing in one short line; the file name does
+  const isFile = ['Read', 'Edit', 'Write', 'List'].includes(verb);
+  const target = isFile ? arg.split(/[\\/]/).filter(Boolean).pop() : arg;
+  return [STEP_WORDS[verb] ?? '正在用', STEP_WORDS[verb] ? '' : verb, target]
+    .filter(Boolean)
+    .join(' ');
+}
+
 export function getThreadNow(
   threadId: string,
   snapshot: WorkspaceSnapshot,
   getModelName: (id: string) => string,
+  streams: LiveStreams,
 ): string {
   const t = getThreadById(threadId, snapshot);
   if (!t) return '';
   const w = getWaitLabel(threadId, snapshot);
   if (w) return w;
-  if (t.status === 'pause') return '已暂停';
+  if (t.status === 'pause') return '已停止';
   if (t.status === 'done') return t.pr ? `已合并 PR #${t.pr}` : '已完成';
   const tl = getTimelineFor(t, snapshot, getModelName).filter((x) => !x.ask);
+  if (t.status === 'fail') {
+    const why = tl.filter((x) => x.bad).pop()?.title;
+    return why ? plainFailure(why) : '没跑完';
+  }
   const last = tl[tl.length - 1];
-  return last?.title ?? '';
+  return getThreadStep(t, snapshot, streams) ?? last?.title ?? '';
 }
 
 export function getThreadDot(
   threadId: string,
   snapshot: WorkspaceSnapshot,
-): 'run' | 'wait' | 'done' | 'pause' {
+): 'run' | 'wait' | 'done' | 'pause' | 'fail' {
   const t = getThreadById(threadId, snapshot);
-  if (!t) return 'run';
-  if (t.status === 'pause') return 'pause';
+  if (!t || t.status === 'pause') return 'pause';
+  if (t.status === 'fail') return 'fail';
   if (getWaitLabel(threadId, snapshot)) return 'wait';
   if (t.status === 'done') return 'done';
   return 'run';

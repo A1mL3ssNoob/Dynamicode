@@ -7,6 +7,8 @@ import {
   type PreparedHandoffContext,
   type SwitchCostBreakdown,
 } from '@dynamic/model-gateway';
+import { stripTaskResult } from './task-result.js';
+import { workerRules } from './worker-prompt.js';
 import type {
   BotConfig,
   BotMemoryItem,
@@ -37,7 +39,13 @@ export interface ResolvedChannelContext {
   excludedProjectIds: string[];
   excludedChannelIds: string[];
   isolated: boolean;
+  /** What the main bot may rely on for the whole conversation */
   systemPrompt: string;
+  /**
+   * Projects, devices and threads right now. Goes into every turn's prompt: a running CLI session
+   * keeps the system prompt it started with, so state placed there would never change again.
+   */
+  liveContext: string;
 }
 
 export interface ResolveChannelContextInput {
@@ -214,7 +222,7 @@ export function resolveChannelContext(input: ResolveChannelContextInput): Resolv
 
   // Build isolated system prompt (strictly bounded to current project & channel)
   const promptLines: string[] = [
-    `你是 Dynamicode 的执行助手（身份：${bot?.name ?? '主 Bot'}，频道：${channel?.name ?? channelId}）。`,
+    `身份：${bot?.name ?? '主 Bot'}，频道：${channel?.name ?? channelId}。`,
   ];
 
   if (project) {
@@ -251,24 +259,25 @@ export function resolveChannelContext(input: ResolveChannelContextInput): Resolv
   }
 
   // Live workspace awareness (respecting channel project isolation boundary)
+  const liveLines: string[] = [];
   const canSeeGlobalWorkspace = channelId === 'main' || !isolateOtherProjects;
 
   if (canSeeGlobalWorkspace && snapshot.projects.length > 0) {
     const listedProjects = snapshot.projects.slice(0, 10);
-    promptLines.push(`工作区已配置项目（${listedProjects.length}/${snapshot.projects.length}）：`);
+    liveLines.push(`工作区已配置项目（${listedProjects.length}/${snapshot.projects.length}）：`);
     for (const p of listedProjects) {
       const pLocal =
         p.localPath?.trim() || (looksLikeLocalPath(p.repo) ? p.repo?.trim() : '') || '';
       const details: string[] = [`id=${p.id}`];
       if (pLocal) details.push(`本地目录: ${pLocal}`);
       if (p.repo && p.repo.trim() !== pLocal) details.push(`仓库: ${p.repo.trim()}`);
-      promptLines.push(`- ${p.name}（${details.join('，')}）`);
+      liveLines.push(`- ${p.name}（${details.join('，')}）`);
     }
   }
 
   const onlineDevices = snapshot.devices.filter((d) => d.status === 'online');
   if (onlineDevices.length > 0) {
-    promptLines.push('在线执行设备：');
+    liveLines.push('在线执行设备：');
     for (const dev of onlineDevices) {
       const loggedInProviders =
         Array.isArray(dev.cliAccounts) && dev.cliAccounts.length > 0
@@ -278,7 +287,7 @@ export function resolveChannelContext(input: ResolveChannelContextInput): Resolv
           : dev.cliProviders;
       const providersText =
         loggedInProviders.length > 0 ? loggedInProviders.join(', ') : '未登录 Agent';
-      promptLines.push(`- ${dev.name}（${dev.os}，已登录: ${providersText}）`);
+      liveLines.push(`- ${dev.name}（${dev.os}，已登录: ${providersText}）`);
     }
   }
 
@@ -286,19 +295,13 @@ export function resolveChannelContext(input: ResolveChannelContextInput): Resolv
     ? snapshot.threads.filter((t) => !t.archived)
     : relatedThreads;
   if (threadPool.length > 0) {
-    const statusWeight = (s: Thread['status']): number =>
-      s === 'run' ? 0 : s === 'wait' ? 1 : s === 'pause' ? 2 : 3;
+    const active = (t: Thread): number => (t.status === 'run' || t.status === 'wait' ? 0 : 1);
+    const newest = (t: Thread): number => Number(/\d+$/.exec(t.id)?.[0] ?? 0);
     const recentThreads = [...threadPool]
-      .sort((a, b) => statusWeight(a.status) - statusWeight(b.status))
-      .slice(0, 6);
-    promptLines.push(
-      canSeeGlobalWorkspace ? '当前活跃/近期线程：' : '当前项目活跃/近期线程：',
-    );
-    for (const t of recentThreads) {
-      promptLines.push(
-        `- ${t.id}「${t.title}」[状态: ${t.status}，模型: ${t.model || '未分配'}]`,
-      );
-    }
+      .sort((a, b) => active(a) - active(b) || newest(b) - newest(a))
+      .slice(0, LIVE_THREAD_LIMIT);
+    liveLines.push(canSeeGlobalWorkspace ? '当前活跃/近期线程：' : '当前项目活跃/近期线程：');
+    for (const t of recentThreads) liveLines.push(...describeThread(snapshot, t));
   }
 
   return {
@@ -318,7 +321,42 @@ export function resolveChannelContext(input: ResolveChannelContextInput): Resolv
     excludedChannelIds,
     isolated: isolateOtherProjects,
     systemPrompt: promptLines.join('\n'),
+    liveContext: liveLines.join('\n'),
   };
+}
+
+const LIVE_THREAD_LIMIT = 12;
+
+const THREAD_STATUS_TEXT: Record<Thread['status'], string> = {
+  run: '进行中',
+  wait: '等用户确认',
+  pause: '已停止',
+  done: '已完成',
+  fail: '没做完',
+};
+
+function clip(text: string, max: number): string {
+  const flat = redactInlineSecrets(text).replace(/\s+/g, ' ').trim();
+  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
+}
+
+/** Enough about a thread to tell whether a new message is about the same thing. */
+function describeThread(snapshot: WorkspaceSnapshot, thread: Thread): string[] {
+  const project = snapshot.projects.find((p) => p.id === thread.project);
+  const lines = [
+    `- ${thread.id}「${thread.title}」${THREAD_STATUS_TEXT[thread.status]}${project ? `，项目 ${project.name}` : ''}`,
+  ];
+  const quote = snapshot.dispatchBriefs[thread.id]?.quote;
+  if (quote) lines.push(`  用户要求：${clip(quote, 160)}`);
+
+  const items = thread.sessions.flatMap((sid) => snapshot.transcripts[sid] ?? []);
+  const said = items.flatMap((i) => (i.k === 'user' && i.text.trim() ? [i.text] : []));
+  if (said.length > 1) lines.push(`  后来补充：${clip(said[said.length - 1], 120)}`);
+  if (thread.status !== 'run') {
+    const last = items.flatMap((i) => (i.k === 'assistant' ? [stripTaskResult(i.text)] : [])).pop();
+    if (last) lines.push(`  结果：${clip(last, 160)}`);
+  }
+  return lines;
 }
 
 function extractArtifactsFromTranscript(
@@ -427,8 +465,7 @@ export function createStageHandoff(input: CreateStageHandoffInput): StageHandoff
     .slice(-6);
 
   const lockedDecisions = [
-    ...channelCtx.rules,
-    ...channelCtx.presetRules,
+    ...workerRules(channelCtx),
     ...(input.extraLockedDecisions ?? []),
   ];
 

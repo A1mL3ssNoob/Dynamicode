@@ -223,12 +223,17 @@ export function rankModelsForRule(input: RankRuleInput): RouteRankingResult {
     };
   });
 
+  // A model without a price is of unknown cost, not free
+  const costOf = (r: RankedModelRow) => (prices[r.modelId] ? r.estimatedCost : Infinity);
+  const beats = (b: RankedModelRow, a: RankedModelRow) =>
+    dominates({ ...b, estimatedCost: costOf(b) }, { ...a, estimatedCost: costOf(a) });
+
   // Peel Pareto frontier layers (layer 1 = Pareto optimal frontier)
   let remaining = rows.slice();
   let layer = 1;
   while (remaining.length > 0) {
     const front = remaining.filter(
-      (candidate) => !remaining.some((other) => dominates(other, candidate)),
+      (candidate) => !remaining.some((other) => beats(other, candidate)),
     );
     for (const row of front) {
       row.paretoLayer = layer;
@@ -243,7 +248,7 @@ export function rankModelsForRule(input: RankRuleInput): RouteRankingResult {
   for (const row of rows) {
     if (row.isParetoOptimal) continue;
     const dominators = rows
-      .filter((other) => dominates(other, row))
+      .filter((other) => beats(other, row))
       .sort(
         (x, y) =>
           x.estimatedCost - y.estimatedCost ||
@@ -290,7 +295,7 @@ export function rankModelsForRule(input: RankRuleInput): RouteRankingResult {
     const floor = best.compositeScore * (1 - maxDropPct / 100);
     const eligible = rows
       .filter((r) => r.isParetoOptimal && r.compositeScore >= floor)
-      .sort((x, y) => x.estimatedCost - y.estimatedCost || y.compositeScore - x.compositeScore);
+      .sort((x, y) => costOf(x) - costOf(y) || y.compositeScore - x.compositeScore);
     autoPick = eligible[0] ?? best;
   }
 
@@ -307,9 +312,11 @@ export function rankModelsForRule(input: RankRuleInput): RouteRankingResult {
       best.compositeScore > 0
         ? Math.round((1 - autoPick.compositeScore / best.compositeScore) * 100)
         : 0;
-    const costRatio =
-      autoPick.estimatedCost > 0 ? Math.round(best.estimatedCost / autoPick.estimatedCost) : 1;
-    reason = `比最强低 ${dropPct}% · 每次便宜 ${Math.max(1, costRatio)} 倍`;
+    reason = `比最强低 ${dropPct}%`;
+    if (autoPick.estimatedCost > 0 && best.estimatedCost > 0) {
+      const costRatio = Math.round(best.estimatedCost / autoPick.estimatedCost);
+      reason += ` · 每次便宜 ${Math.max(1, costRatio)} 倍`;
+    }
   }
 
   return {

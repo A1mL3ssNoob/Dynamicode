@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { stripTaskResult } from './task-result.js';
 import type {
   ChatMessage,
   CliStreamChunk,
@@ -27,6 +28,8 @@ export interface ProjectStreamOptions {
   sessionId: string;
   time?: string;
   includeChatSummary?: boolean;
+  /** How a task ended, once checked. Replaces the worker's own words in chat */
+  outcome?: { ok: boolean; summary?: string; files?: string[] };
 }
 
 const SHELL_TOOL_VERBS = new Set(['run', 'bash', 'shell', 'exec', 'cmd', 'terminal', 'powershell']);
@@ -219,7 +222,9 @@ export function projectWorkerStream(
   let testCommandSnippet: string | undefined;
   let hasError = false;
   let errorMessage = '';
-  const assistantParts: string[] = [];
+  // What was said since the last tool call: earlier remarks are progress talk, not the answer
+  let lastWords = '';
+  let wordsEnded = false;
 
   for (const chunk of chunks) {
     // 1. Developer Session Transcript (keeps full detail, coalescing tool_start + tool_end by id)
@@ -245,6 +250,7 @@ export function projectWorkerStream(
 
     // 2. Collect high-level semantic milestones (discarding raw tool stdout / thinking noise)
     if (chunk.kind === 'tool_start') {
+      wordsEnded = true;
       totalToolCalls += 1;
       const verbLower = chunk.verb.toLowerCase();
       if (READ_TOOL_VERBS.has(verbLower)) {
@@ -269,7 +275,11 @@ export function projectWorkerStream(
     } else if (chunk.kind === 'diff') {
       editedFiles.add(chunk.file);
     } else if (chunk.kind === 'text') {
-      assistantParts.push(chunk.text);
+      if (wordsEnded && chunk.text.trim()) {
+        lastWords = '';
+        wordsEnded = false;
+      }
+      lastWords += chunk.text;
     } else if (chunk.kind === 'error') {
       hasError = true;
       errorMessage = chunk.message;
@@ -286,6 +296,12 @@ export function projectWorkerStream(
       tools: readToolCount,
       session: options.sessionId,
     });
+  }
+
+  // What really changed in the task's folder beats what the tool calls suggest
+  if (options.outcome?.files) {
+    editedFiles.clear();
+    for (const file of options.outcome.files) editedFiles.add(file);
   }
 
   if (editedFiles.size > 0) {
@@ -329,13 +345,25 @@ export function projectWorkerStream(
       id: nextId('tl-err'),
       time,
       icon: 'xCircle',
-      title: `执行受阻：${errorMessage}`,
+      title: `没跑完：${errorMessage}`,
       bad: true,
       session: options.sessionId,
     });
   }
 
-  const finalAssistantText = assistantParts.join('').trim();
+  if (options.outcome && !options.outcome.ok && !hasError) {
+    timelineItems.push({
+      id: nextId('tl-err'),
+      time,
+      icon: 'xCircle',
+      title: `没做完：${options.outcome.summary ?? '没有说明原因'}`,
+      bad: true,
+      session: options.sessionId,
+    });
+  }
+
+  const finalAssistantText = stripTaskResult(lastWords);
+  const summary = options.outcome?.summary || finalAssistantText;
 
   // Emit compact, noise-free Main Bot chat summary ONLY when there is a meaningful outcome
   if (options.includeChatSummary !== false) {
@@ -346,8 +374,15 @@ export function projectWorkerStream(
         time,
         text: `${options.threadId} 执行遇到问题：${errorMessage}`,
       });
-    } else if (finalAssistantText) {
-      const cleanSummary = sanitizeChatText(finalAssistantText);
+    } else if (options.outcome && !options.outcome.ok) {
+      chatMessages.push({
+        id: nextId('m-bot'),
+        k: 'bot',
+        time,
+        text: `${options.threadId} 没做完：${sanitizeChatText(summary)}`,
+      });
+    } else if (summary) {
+      const cleanSummary = sanitizeChatText(summary);
       const suffix =
         editedFiles.size > 0
           ? `（共改动 ${editedFiles.size} 个文件${testPassed && !testFailed ? '，测试通过' : ''}）`
@@ -362,7 +397,11 @@ export function projectWorkerStream(
   }
 
   return {
-    transcriptItems,
+    transcriptItems: transcriptItems.flatMap((item) => {
+      if (item.k !== 'assistant' || !item.text.includes('<task_result>')) return [item];
+      const text = stripTaskResult(item.text);
+      return text ? [{ ...item, text }] : [];
+    }),
     timelineItems,
     chatMessages,
     stats: {

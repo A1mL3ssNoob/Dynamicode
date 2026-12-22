@@ -2,6 +2,7 @@ import type {
   CliProviderAdapter,
   CliProviderCapabilities,
   CliProviderKind,
+  CliSteerInput,
   CliStreamChunk,
   CliTurnRequest,
   CliTurnResult,
@@ -234,6 +235,15 @@ export class ModelGatewayRegistry {
     }
     this.activeControllers.delete(sessionId);
     return true;
+  }
+
+  /** Passes a message to the turn running for this session. False when nothing took it. */
+  async steerSession(sessionId: string, input: CliSteerInput): Promise<boolean> {
+    if (this.sandboxMode || !this.activeControllers.has(sessionId)) return false;
+    for (const driver of this.drivers.values()) {
+      if (await driver.steer?.(sessionId, input)) return true;
+    }
+    return false;
   }
 
   turnObserver?: TurnObserver;

@@ -20,6 +20,7 @@ import {
   AbortBeforeSpawnError,
   AcpCliDriver,
   AntigravityCliDriver,
+  ClaudeCliDriver,
   CodexCliDriver,
   LIVEBENCH_COHORT_LABEL,
   LIVEBENCH_LATEST_CSV_URL,
@@ -71,6 +72,7 @@ import {
   matchAcpModelId,
   mergeMainBotScoresIntoBenchmarks,
   modelMatchesLeaderboardEntry,
+  parseLiveBenchReleases,
   normalizeBenchmarkScore,
   normalizeModelMatchTokens,
   normalizeToolActivity,
@@ -931,6 +933,7 @@ describe('@dynamic/model-gateway — Live Model Catalog & Multi-Source Benchmark
     const res = await fetchLiveBenchmarks(models, {
       fetchImpl: mockFetch,
       existingBenchmarks: { 'manual-custom': manualBench },
+      sources: { lmarena: false },
       mainBotResearcher,
     });
 
@@ -964,6 +967,85 @@ describe('@dynamic/model-gateway — Live Model Catalog & Multi-Source Benchmark
     expect(res.benchmarks['manual-custom'].scores['anthropic/claude-opus-5.5']).toBe(94.5);
     // OpenRouter live pricing refreshed
     expect(res.modelPrices['anthropic/claude-opus-5.5']?.inputPerM).toBe(4);
+  });
+
+  it('reads LMArena boards and keeps earlier findings when a source fails or is refreshed', async () => {
+    const parquet = fs.readFileSync(new URL('./fixtures/arena-document.parquet', import.meta.url));
+    const models: ModelDefinition[] = [
+      { id: 'anthropic/claude-opus-5', vendor: 'anthropic', name: 'Claude Opus 5', note: '' },
+      { id: 'x/unlisted', vendor: 'x', name: 'Unlisted 9', note: '' },
+    ];
+    const hosts: string[] = [];
+    const fetchImpl = (async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('/document/')) {
+        hosts.push(new URL(url).host);
+        // The first host is unreachable, the mirror answers
+        if (url.startsWith('https://huggingface.co')) throw new Error('ENOTFOUND');
+        return new Response(parquet);
+      }
+      return new Response('nope', { status: 503 });
+    }) as typeof fetch;
+    const bench = (id: string, src: string): ModelBenchmark => ({
+      id,
+      name: id,
+      what: '',
+      src,
+      unit: '%',
+      scores: { 'anthropic/claude-opus-5': 70 },
+    });
+
+    const res = await fetchLiveBenchmarks(models, {
+      fetchImpl,
+      existingBenchmarks: {
+        lcb: bench('lcb', 'LiveBench Official (2026-12-16)'),
+        'mainbot-vision': bench('mainbot-vision', 'MMMU Official'),
+      },
+    });
+
+    expect(hosts).toEqual(['huggingface.co', 'hf-mirror.com']);
+    const doc = res.benchmarks['arena-document'];
+    expect(doc.unit).toBe('Elo');
+    expect(doc.cohort).toMatch(/^LMArena 20\d\d-/);
+    expect(doc.scores['anthropic/claude-opus-5']).toBeGreaterThan(1400);
+    expect('x/unlisted' in doc.scores).toBe(false);
+    // LiveBench failed this time and the Main Bot's findings came from another run: both stay
+    expect(res.benchmarks.lcb.scores['anthropic/claude-opus-5']).toBe(70);
+    expect(res.benchmarks['mainbot-vision'].scores['anthropic/claude-opus-5']).toBe(70);
+    expect(res.errors.some((e) => e.includes('LMArena'))).toBe(true);
+  });
+
+  it('does not treat a model without a price as free when balancing cost', () => {
+    const price = (modelId: string, perM: number): ModelPrice => ({
+      modelId,
+      inputPerM: perM,
+      cacheReadPerM: 0,
+      outputPerM: perM,
+    });
+    const result = rankModelsForRule({
+      rule: {
+        id: 'backend',
+        name: '后端',
+        typicalTokensK: [100, 10],
+        weights: { lcb: 100 },
+        strategy: 'balanced',
+        tolerancePct: 10,
+        manualModel: 'auto',
+      } as RoutingRule,
+      models: ['a', 'b', 'c'].map((id) => ({ id, name: id, vendor: 'x' }) as ModelDefinition),
+      benchmarks: {
+        lcb: { id: 'lcb', name: 'lcb', what: '', src: '', unit: '%', scores: { a: 100, b: 98, c: 97 } },
+      },
+      prices: { a: price('a', 10), b: price('b', 2) },
+    });
+    expect(result.selectedModelId).toBe('b');
+  });
+
+  it('finds LiveBench releases in the site script', () => {
+    expect(
+      parseLiveBenchReleases('a=1,Yt=["20261014","20261216","20270108"],x=["en"],y=["2026"]'),
+    ).toEqual(['20261014', '20261216', '20270108']);
+    expect(parseLiveBenchReleases('nothing here')).toEqual([]);
   });
 
   it('buildMainBotBenchmarkPrompt focuses on missing models capped at 6 and mergeMainBotScoresIntoBenchmarks preserves manual scores', () => {
@@ -1108,7 +1190,7 @@ describe('@dynamic/model-gateway — CLI Drivers, Effort Flags, Thinking Hygiene
     expect(claudeArgs).toContain('--effort');
     expect(claudeArgs).toContain('high');
     expect(claudeArgs).toContain('--allowedTools');
-    expect(claudeArgs).toContain('WebSearch,WebFetch,Read,Glob,Grep,Edit,Write,Bash');
+    expect(claudeArgs).toContain('WebSearch,WebFetch,Read,Glob,Grep,Edit,Write,NotebookEdit,Bash,PowerShell');
 
     const claudePersistentArgs = buildClaudePersistentArgs(sampleReq);
     expect(claudePersistentArgs).toContain('--input-format');
@@ -2796,4 +2878,168 @@ rl.on('line', (line) => {
     expect(liveCollapsed.models).toHaveLength(8);
     expect(liveCollapsed.models.every((m) => m.note !== 'Antigravity ACP 实装模型')).toBe(true);
   });
+});
+
+describe('@dynamic/model-gateway — words added while a turn is running', () => {
+  it.runIf(process.platform === 'win32')(
+    'starts CLIs behind a .cmd file with their arguments intact',
+    async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dynamic shim-'));
+      const js = 'process.stdout.write(JSON.stringify(process.argv.slice(2)))';
+      fs.writeFileSync(path.join(dir, 'cli.js'), js, 'utf8');
+      fs.writeFileSync(path.join(dir, 'npm.cmd'), '"node"  "%dp0%\\cli.js" %*\r\n');
+      fs.writeFileSync(path.join(dir, 'other.cmd'), '@node "%~dp0cli.js" %*\r\n');
+      const run = async (cmd: string, args: string[]): Promise<unknown> => {
+        const { child } = spawnCliProcess(path.join(dir, cmd), args, { cwd: dir });
+        let out = '';
+        child.stdout?.on('data', (d: Buffer) => (out += d.toString('utf8')));
+        await new Promise((resolve) => child.on('close', resolve));
+        return JSON.parse(out);
+      };
+      try {
+        const lines = ['--append-system-prompt', '第一行\n第二行 "引号" & x', '--model', 'opus'];
+        expect(await run('npm.cmd', lines)).toEqual(lines);
+        const plain = ['--a', 'two words', 'x,y'];
+        expect(await run('other.cmd', plain)).toEqual(plain);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      }
+    },
+    20_000,
+  );
+
+  const turn: CliTurnRequest = {
+    sessionId: 'S-steer',
+    provider: 'claude',
+    model: 'anthropic/claude-opus-5.5',
+    prompt: 'first',
+    cwd: os.tmpdir(),
+    sandbox: 'workspace-write',
+  };
+  const say = (obj: string): string => `process.stdout.write(JSON.stringify(${obj}) + '\\n');`;
+
+  function fakeCli(script: string): { dir: string; script: string; bin: string } {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dynamic-steer-'));
+    const file = path.join(dir, 'cli.mjs');
+    fs.writeFileSync(file, script, 'utf8');
+    const win = process.platform === 'win32';
+    const bin = path.join(dir, win ? 'cli.cmd' : 'cli.sh');
+    fs.writeFileSync(
+      bin,
+      win
+        ? `@ECHO off\r\nSET dp0=%~dp0\r\n"node"  "%dp0%\\cli.mjs" %*\r\n`
+        : `#!/bin/sh\nexec "${process.execPath}" "${file}" "$@"\n`,
+      { mode: 0o755 },
+    );
+    return { dir, script: file, bin };
+  }
+
+  it.each(['reads it during the work', 'reads it after the answer'])(
+    'Claude Code %s, and the turn ends once everything was answered',
+    async (when) => {
+      const early = when.includes('during');
+      const cli = fakeCli(`
+import readline from 'node:readline';
+const echo = (t) => { ${say(`{ type: 'user', isReplay: true, message: { role: 'user', content: t } }`)} };
+const answer = (t) => {
+  ${say(`{ type: 'stream_event', session_id: 'c1', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: t } } }`)}
+};
+const result = (t) => {
+  ${say(`{ type: 'result', subtype: 'success', session_id: 'c1', result: t, total_cost_usd: 0.5, usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } }`)}
+};
+let n = 0;
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const content = JSON.parse(line).message.content;
+  const text = typeof content === 'string' ? content : content.map((c) => c.text ?? '').join('');
+  n += 1;
+  if (n === 1) { echo(text); answer('working'); return; }
+  if (${early}) { echo(text); answer(' both:' + text); result('done'); return; }
+  result('one');
+  setTimeout(() => { echo(text); answer('two:' + text); result('two'); }, 60);
+});
+`);
+      const driver = new ClaudeCliDriver({ binaryName: cli.bin, enablePool: true });
+      try {
+        expect(await driver.steer('S-steer', { prompt: 'nobody listens' })).toBe(false);
+        let steered: Promise<boolean> | undefined;
+        const res = await driver.runTurn(turn, (chunk) => {
+          if (chunk.kind === 'text') steered ??= driver.steer('S-steer', { prompt: 'more' });
+        });
+        expect(await steered).toBe(true);
+        expect(res.ok).toBe(true);
+        expect(res.text).toBe(early ? 'working both:more' : 'working\n\ntwo:more');
+        expect(res.usage?.output).toBe(early ? 5 : 10);
+        expect(await driver.steer('S-steer', { prompt: 'too late' })).toBe(false);
+      } finally {
+        driver.dispose();
+        fs.rmSync(cli.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      }
+    },
+    20_000,
+  );
+
+  it('Claude Code: each turn of a running process is charged only its own cost', async () => {
+    const cli = fakeCli(`
+import readline from 'node:readline';
+let cost = 0;
+readline.createInterface({ input: process.stdin }).on('line', () => {
+  cost += 0.25;
+  ${say(`{ type: 'result', subtype: 'success', session_id: 'c1', result: 'ok', total_cost_usd: cost, usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } }`)}
+});
+`);
+    const driver = new ClaudeCliDriver({ binaryName: cli.bin, enablePool: true });
+    try {
+      for (let i = 0; i < 3; i++) {
+        expect((await driver.runTurn(turn, () => {})).usage?.cost).toBeCloseTo(0.25);
+      }
+    } finally {
+      driver.dispose();
+      fs.rmSync(cli.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  }, 20_000);
+
+  it.each([true, false])(
+    'Antigravity lets a new prompt take over (accepted: %s)',
+    async (accepts) => {
+      const cli = fakeCli(`
+import readline from 'node:readline';
+const send = (o) => { ${say('{ jsonrpc: \'2.0\', ...o }')} };
+const text = (t) => send({ method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'agent_message_chunk', content: { text: t } } } });
+let running;
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') send({ id: msg.id, result: { protocolVersion: 1, authMethods: [] } });
+  else if (msg.method === 'session/new') send({ id: msg.id, result: { sessionId: 's1' } });
+  else if (msg.method === 'session/prompt') {
+    if (running === undefined) { running = msg.id; text('working'); return; }
+    if (!${accepts}) {
+      send({ id: msg.id, error: { code: -32600, message: 'busy' } });
+      setTimeout(() => { text(' alone'); send({ id: running, result: { stopReason: 'end_turn' } }); }, 60);
+      return;
+    }
+    send({ id: running, result: { stopReason: 'end_turn' } });
+    setTimeout(() => { text(' ' + msg.params.prompt[0].text); send({ id: msg.id, result: { stopReason: 'end_turn' } }); }, 60);
+  } else if (msg.id !== undefined) send({ id: msg.id, result: {} });
+});
+`);
+      const driver = new AntigravityCliDriver({
+        binaryName: process.execPath,
+        args: [cli.script],
+        enablePool: true,
+      });
+      try {
+        let steered: Promise<boolean> | undefined;
+        const res = await driver.runTurn({ ...turn, provider: 'antigravity' }, (chunk) => {
+          if (chunk.kind === 'text') steered ??= driver.steer('S-steer', { prompt: 'more' });
+        });
+        expect(await steered).toBe(accepts);
+        expect(res.ok).toBe(true);
+        expect(res.text).toBe(accepts ? 'working more' : 'working alone');
+      } finally {
+        driver.dispose();
+        fs.rmSync(cli.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      }
+    },
+    20_000,
+  );
 });

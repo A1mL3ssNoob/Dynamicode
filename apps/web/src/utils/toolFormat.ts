@@ -40,6 +40,8 @@ const KNOWN_TOOL_VERBS: Record<string, string> = {
 };
 
 function unescapeString(input: string): string {
+  // `C:\tasks` holds a folder, not a tab
+  if (/\b[A-Za-z]:\\/.test(input)) return input.replace(/\\"/g, '"');
   return input
     .replace(/\\r\\n/g, '\n')
     .replace(/\\n/g, '\n')
@@ -162,9 +164,11 @@ export function formatToolDisplay(verb: string, arg = ''): FormattedToolDisplay 
     finalVerb = rawVerb || 'Tool';
   }
 
-  const unescaped = unescapeString(combinedArg);
-  const unwrapped = stripJsonWrapper(unescaped);
-  const fullArg = unwrapped.trim();
+  // JSON brings its own escaping, so it is opened first
+  const json = /^\s*[{[]\s*\\"/.test(combinedArg)
+    ? combinedArg.replace(/\\"/g, '"')
+    : combinedArg;
+  const fullArg = unescapeString(stripJsonWrapper(json)).trim();
   const singleLineArg = collapseSingleLine(fullArg);
 
   return {

@@ -865,6 +865,21 @@ describe('@dynamic/hub integration', () => {
         );
         return;
       }
+      if (job.kind.startsWith('workspace.')) {
+        workerWs.send(
+          JSON.stringify({
+            type: 'ws:worker.result',
+            result: {
+              jobId: job.id,
+              deviceId: localDevice.id,
+              ok: true,
+              data: { path: 'C:/work/copy' },
+              durationMs: 5,
+            },
+          }),
+        );
+        return;
+      }
       if (job.kind === 'cli.turn') {
         if (job.payload.provider === 'codex' || job.payload.model === 'codex') {
           workerWs.send(
@@ -883,7 +898,7 @@ describe('@dynamic/hub integration', () => {
         }
         const promptText = job.payload.prompt ?? '';
         let replyText = `已完成处理：${promptText}`;
-        if (promptText.trim() === '你好') {
+        if (promptText.endsWith('【用户消息】\n你好')) {
           replyText = '你好！我是实时模型回复，可以直接帮你想思路或拆任务。';
         } else if (promptText.includes('用户登录接口') && job.sessionId === 'main') {
           replyText =
@@ -2053,7 +2068,7 @@ describe('@dynamic/hub integration', () => {
       payload: { prompt: 'silent-hang', provider: 'claude' },
     });
     expect(silentRes.ok).toBe(false);
-    expect(silentRes.error).toMatch(/无输出响应|timed out/i);
+    expect(silentRes.error).toMatch(/秒没有响应/);
 
     workerWs.close();
     webWs.close();
@@ -3240,5 +3255,384 @@ describe('@dynamic/hub integration', () => {
 
     workerWs.close();
     webWs.close();
+  });
+
+  it('v0.1.13: a thread can be stopped, retried, archived and deleted, whatever state it got stuck in', async () => {
+    const hub = await startTestHub({ autoDispatchJobs: true });
+    await hub.syncLiveCatalog(true);
+    const device: DeviceNode = {
+      id: 'worker-threads',
+      name: 'Threads Worker',
+      role: 'Worker',
+      icon: 'monitor',
+      os: 'windows',
+      osVersion: 'Windows 11',
+      arch: 'x64',
+      status: 'online',
+      cpu: 10,
+      mem: [8, 32],
+      disk: [100, 512],
+      uptime: '1h',
+      latency: '2ms',
+      capabilities: ['Git'],
+      tools: ['git', 'claude'],
+      cliProviders: ['claude'],
+      cliAccounts: CLAUDE_AUTH_ACCOUNTS,
+      repos: [],
+      tailscaleIp: '100.64.0.88',
+    };
+    const until = async (what: string, ok: () => boolean) => {
+      const deadline = Date.now() + 3000;
+      while (!ok()) {
+        if (Date.now() > deadline) throw new Error(`Timed out: ${what}`);
+        await new Promise((r) => setTimeout(r, 15));
+      }
+    };
+
+    // Answers the Main Bot, holds every thread job open
+    const workerWs = new WebSocket(hub.workerWsUrl);
+    await waitForWsOpen(workerWs);
+    const held: Array<{ id: string; sessionId: string; model?: string; prompt?: string }> = [];
+    const cancelled: string[] = [];
+    const reply = (jobId: string, text: string) =>
+      workerWs.send(
+        JSON.stringify({
+          type: 'ws:worker.result',
+          result: { jobId, deviceId: device.id, ok: true, data: { text }, durationMs: 5 },
+        }),
+      );
+    workerWs.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString('utf8'));
+      if (msg.type === 'ws:worker.cancel') cancelled.push(msg.jobId);
+      if (msg.type !== 'ws:worker.job') return;
+      const { id, sessionId, payload } = msg.job;
+      if (sessionId === 'main') {
+        reply(
+          id,
+          '好。\n<dispatch_thread>{"title":"改按钮","category":"front","prompt":"把按钮改小","summary":["改按钮"]}</dispatch_thread>',
+        );
+      } else {
+        held.push({ id, sessionId, model: payload.model, prompt: payload.prompt });
+      }
+    });
+    workerWs.send(JSON.stringify({ type: 'ws:worker.register', device }));
+    await until('worker online', () =>
+      hub.kernel.getSnapshot().devices.some((d) => d.id === device.id && d.status === 'online'),
+    );
+
+    const cmd = async (type: string, payload: Record<string, unknown>) =>
+      (
+        await postJson<{ ok: boolean; error?: string; snapshot: WorkspaceSnapshot }>(
+          hub.url,
+          '/api/commands',
+          { type, payload },
+        )
+      ).data;
+    const thread = (id: string) => hub.kernel.getSnapshot().threads.find((t) => t.id === id);
+
+    // 1. Stop a thread the Main Bot opened: the job ends, and its result does not turn it into a failure
+    await cmd('chat.send', { channelId: 'main', text: '按钮改小一点' });
+    await until('thread job', () => held.length === 1);
+    const first = hub.kernel.getSnapshot().threads[0];
+    expect(first.status).toBe('run');
+    expect((await cmd('thread.stop', { id: first.id })).ok).toBe(true);
+    await until('job cancelled', () => cancelled.includes(held[0].id));
+    await new Promise((r) => setTimeout(r, 60));
+    expect(thread(first.id)?.status).toBe('pause');
+    expect(
+      hub.kernel.getSnapshot().sessions.find((s) => s.id === first.sessions[0])?.state,
+    ).toBe('已停止');
+    expect(
+      (hub.kernel.getSnapshot().chatMessages.main ?? []).some(
+        (m) => m.k === 'bot' && m.text.includes('执行遇到问题'),
+      ),
+    ).toBe(false);
+
+    // 2. A thread left failed by an old build, on a model that no longer exists: retry moves it to a real one
+    const actor = { kind: 'system' as const, id: 'test', name: 'test' };
+    await hub.kernel.commitEvent({
+      type: 'thread.created',
+      actor,
+      entityType: 'thread',
+      entityId: 'T-90',
+      payload: {
+        thread: {
+          id: 'T-90',
+          title: '这么快',
+          status: 'fail',
+          model: 'google/gone',
+          device: 'old-pc',
+          sessions: ['S-90'],
+        },
+        brief: { taskId: 'T-90', quote: '这么快', reason: '', summary: [] },
+      },
+    });
+    await hub.kernel.commitEvent({
+      type: 'session.created',
+      actor,
+      entityType: 'session',
+      entityId: 'S-90',
+      payload: {
+        session: { id: 'S-90', thread: 'T-90', model: 'google/gone', device: 'old-pc', status: 'fail' },
+      },
+    });
+    expect((await cmd('thread.retry', { id: 'T-90' })).ok).toBe(true);
+    await until('retry job', () => held.length === 2);
+    expect(held[1]).toMatchObject({ sessionId: 'S-90', prompt: '这么快' });
+    expect(hub.kernel.getSnapshot().models.some((m) => m.id === held[1].model)).toBe(true);
+    expect(thread('T-90')).toMatchObject({ status: 'run', device: device.id });
+    expect((await cmd('thread.retry', { id: 'T-90' })).ok).toBe(false);
+
+    // 3. Archiving stops it first and can be undone
+    await cmd('thread.archive', { id: 'T-90' });
+    await until('archived job cancelled', () => cancelled.includes(held[1].id));
+    expect(thread('T-90')).toMatchObject({ archived: true, status: 'pause' });
+    await cmd('thread.archive', { id: 'T-90', archived: false });
+    expect(thread('T-90')?.archived).toBe(false);
+
+    // 4. Deleting takes its sessions along and gives the task back to the board
+    await cmd('thread.delete', { id: first.id });
+    await cmd('thread.delete', { id: 'T-90' });
+    const end = hub.kernel.getSnapshot();
+    expect(end.threads).toHaveLength(0);
+    expect(end.sessions.some((s) => s.thread)).toBe(false);
+    expect(end.timelines[first.id]).toBeUndefined();
+    expect(end.issues[0]).toMatchObject({ title: '改按钮', status: 'todo' });
+    expect(end.issues[0].thread).toBeUndefined();
+
+    workerWs.close();
+  });
+
+  it('v0.1.14: speak any time — additions reach the running thread, new things get their own, done needs proof', async () => {
+    const hub = await startTestHub({ autoDispatchJobs: true });
+    await hub.syncLiveCatalog(true);
+    const device: DeviceNode = {
+      id: 'worker-any-time',
+      name: 'Any Time Worker',
+      role: 'Worker',
+      icon: 'monitor',
+      os: 'windows',
+      osVersion: 'Windows 11',
+      arch: 'x64',
+      status: 'online',
+      cpu: 10,
+      mem: [8, 32],
+      disk: [100, 512],
+      uptime: '1h',
+      latency: '2ms',
+      capabilities: ['Git'],
+      tools: ['git', 'claude'],
+      cliProviders: ['claude'],
+      cliAccounts: CLAUDE_AUTH_ACCOUNTS,
+      repos: [],
+      tailscaleIp: '100.64.0.89',
+    };
+    const until = async (what: string, ok: () => boolean) => {
+      const deadline = Date.now() + 4000;
+      while (!ok()) {
+        if (Date.now() > deadline) throw new Error(`Timed out: ${what}`);
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    };
+
+    interface Job {
+      id: string;
+      kind: string;
+      sessionId: string;
+      repoPath?: string;
+      payload: Record<string, unknown>;
+    }
+    const workerWs = new WebSocket(hub.workerWsUrl);
+    await waitForWsOpen(workerWs);
+    const main: Job[] = [];
+    const turns: Job[] = [];
+    const steers: Job[] = [];
+    const cancelled: string[] = [];
+    let takesSteer = true;
+    const files = new Map<string, string[]>();
+    const send = (o: unknown) => workerWs.send(JSON.stringify(o));
+    const finish = (job: Job, ok: boolean, data?: unknown) =>
+      send({
+        type: 'ws:worker.result',
+        result: { jobId: job.id, deviceId: device.id, ok, data, durationMs: 5 },
+      });
+    const chunk = (job: Job, c: Record<string, unknown>) =>
+      send({ type: 'ws:worker.chunk', jobId: job.id, sessionId: job.sessionId, chunk: c });
+    const answer = (job: Job, text: string) => {
+      chunk(job, { kind: 'text', text });
+      finish(job, true, { text, providerSessionId: `cli-${job.sessionId}` });
+    };
+    workerWs.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString('utf8'));
+      if (msg.type === 'ws:worker.cancel') cancelled.push(msg.jobId);
+      if (msg.type !== 'ws:worker.job') return;
+      const job = msg.job as Job;
+      if (job.kind === 'workspace.prepare') {
+        const path = `/copies/${job.payload.branch as string}`;
+        files.set(path, []);
+        finish(job, true, { path, branch: job.payload.branch, baseCommit: 'abc', isolated: true });
+      } else if (job.kind === 'workspace.changes') {
+        const now = files.get(job.repoPath ?? '') ?? [];
+        finish(job, true, { files: now, revision: now.join() });
+      } else if (job.kind === 'cli.steer') {
+        steers.push(job);
+        finish(job, takesSteer);
+      } else if (job.kind === 'cli.turn') {
+        (job.sessionId === 'main' ? main : turns).push(job);
+      } else finish(job, true, {});
+    });
+    send({ type: 'ws:worker.register', device });
+    await until('worker online', () =>
+      hub.kernel.getSnapshot().devices.some((d) => d.id === device.id && d.status === 'online'),
+    );
+    const cmd = async (type: string, payload: Record<string, unknown>) =>
+      (
+        await postJson<{ ok: boolean; error?: string; data?: { id?: string } }>(
+          hub.url,
+          '/api/commands',
+          { type, payload },
+        )
+      ).data;
+    const thread = (id: string) => hub.kernel.getSnapshot().threads.find((t) => t.id === id)!;
+    const chat = () => hub.kernel.getSnapshot().chatMessages.main ?? [];
+    const project = await cmd('project.create', { name: '商城', repo: 'me/shop' });
+
+    // 1. Two unrelated things in one message: two threads, each quoting its own part
+    const shot = {
+      id: 'a1',
+      kind: 'image',
+      name: 'x.png',
+      mimeType: 'image/png',
+      size: 3,
+      url: '/api/uploads/x.png',
+    };
+    await cmd('chat.send', {
+      channelId: 'main',
+      text: '发消息后会闪一下。还有滚动不会跟到底。',
+      attachments: [shot],
+    });
+    await until('main turn', () => main.length === 1);
+    expect(main[0].payload.prompt).toContain('【当前状态】');
+    expect(main[0].payload.prompt).toContain('商城');
+    answer(
+      main[0],
+      [
+        '两件事分开处理。',
+        `<dispatch_thread>{"title":"修闪动","category":"frontend","projectId":"${project.data!.id}","quote":"发消息后会闪一下。","prompt":"修复闪动"}</dispatch_thread>`,
+        '<dispatch_thread>{"title":"修滚动","category":"frontend","quote":"我编的","prompt":"修复滚动"}</dispatch_thread>',
+      ].join('\n'),
+    );
+    await until('both threads work', () => turns.length === 2);
+    const snap = hub.kernel.getSnapshot();
+    const flash = snap.threads.find((t) => t.title === '修闪动')!;
+    const scroll = snap.threads.find((t) => t.title === '修滚动')!;
+    expect(snap.dispatchBriefs[flash.id].quote).toBe('发消息后会闪一下。');
+    expect(snap.dispatchBriefs[scroll.id].quote).toBe('发消息后会闪一下。还有滚动不会跟到底。');
+    const flashTurn = turns.find((t) => t.sessionId === flash.sessions[0])!;
+    const scrollTurn = turns.find((t) => t.sessionId === scroll.sessions[0])!;
+    expect(flashTurn.repoPath).toBe(`/copies/${flash.branch}`);
+    expect(scrollTurn.repoPath).not.toBe(flashTurn.repoPath);
+    expect(flashTurn.payload.systemPrompt).toContain('亲自动手');
+    expect(flashTurn.payload.systemPrompt).not.toContain('只调度');
+    expect(flashTurn.payload.prompt).toContain('发消息后会闪一下。');
+    expect(flashTurn.payload.attachments).toHaveLength(1);
+
+    // 2. An addition goes into the thread that is working on it, without stopping it
+    chunk(flashTurn, { kind: 'text', text: '在看代码' });
+    chunk(flashTurn, { kind: 'tool_start', callId: 'c1', verb: 'Read', arg: 'a.ts' });
+    await cmd('chat.send', { channelId: 'main', text: '闪动只在切页面时有' });
+    await until('second main turn', () => main.length === 2);
+    expect(main[1].payload.prompt).toContain(`${flash.id}「修闪动」进行中`);
+    answer(
+      main[1],
+      `转过去了。<thread_message>{"threadId":"${flash.id}","text":"闪动只在切页面时有"}</thread_message>`,
+    );
+    await until('steered', () => steers.length === 1);
+    expect(steers[0]).toMatchObject({
+      sessionId: flash.sessions[0],
+      payload: { prompt: '闪动只在切页面时有' },
+    });
+    expect(turns).toHaveLength(2);
+    expect(cancelled).toHaveLength(0);
+    expect(chat().some((m) => m.k === 'fork' && m.task === flash.id)).toBe(true);
+    expect(chat().some((m) => m.k === 'bot' && m.text.includes('<'))).toBe(false);
+
+    // 3. "Done" with nothing changed is sent back once, then believed when files did change
+    chunk(flashTurn, { kind: 'tool_end', callId: 'c1', ok: true });
+    answer(flashTurn, '改好了。<task_result>{"status":"done","summary":"不再闪动"}</task_result>');
+    await until('sent back', () => turns.length === 3);
+    expect(turns[2].payload).toMatchObject({ resumeSessionId: `cli-${flash.sessions[0]}` });
+    expect(thread(flash.id).status).toBe('run');
+    files.set(turns[2].repoPath!, ['a.ts']);
+    answer(turns[2], '真的改了。<task_result>{"status":"done","summary":"不再闪动"}</task_result>');
+    await until('flash done', () => thread(flash.id).status === 'done');
+    expect(chat().some((m) => m.k === 'bot' && m.text.startsWith(`${flash.id}：不再闪动`))).toBe(true);
+    // The transcript keeps the order things happened in, and never shows the tag
+    const said = hub.kernel
+      .getSnapshot()
+      .transcripts[flash.sessions[0]].flatMap((i) =>
+        i.k === 'user' || i.k === 'assistant' ? [i.text] : [],
+      );
+    expect(said).toEqual([
+      '发消息后会闪一下。',
+      '在看代码',
+      '闪动只在切页面时有',
+      '改好了。',
+      '真的改了。',
+    ]);
+
+    // 4. Still nothing after being sent back: not done, and it says why
+    answer(scrollTurn, '改好了。<task_result>{"status":"done","summary":"好了"}</task_result>');
+    await until('scroll sent back', () => turns.length === 4);
+    answer(turns[3], '好了。');
+    await until('scroll failed', () => thread(scroll.id).status === 'fail');
+    expect(
+      chat().some((m) => m.k === 'bot' && m.text === `${scroll.id} 没做完：没有改动任何代码`),
+    ).toBe(true);
+
+    // 5. Speaking to a thread that is over starts it again in the same conversation
+    await cmd('thread.followUp', { id: scroll.id, text: '再试试' });
+    await until('scroll again', () => turns.length === 5);
+    expect(turns[4].payload).toMatchObject({
+      prompt: '再试试',
+      resumeSessionId: `cli-${scroll.sessions[0]}`,
+    });
+    // What can't be injected waits its turn, together, and nothing is cut off
+    takesSteer = false;
+    await cmd('thread.followUp', { id: scroll.id, text: '还有一点' });
+    await cmd('thread.followUp', { id: scroll.id, text: '再加一点' });
+    await until('both refused', () => steers.length >= 2);
+    files.set(turns[4].repoPath!, ['b.ts']);
+    answer(turns[4], '好。<task_result>{"status":"done","summary":"好了"}</task_result>');
+    await until('waiting words handled', () => turns.length === 6);
+    expect(turns[5].payload.prompt).toBe('还有一点\n\n再加一点');
+    expect(cancelled).toHaveLength(0);
+    answer(
+      turns[5],
+      '缺权限。<task_result>{"status":"blocked","summary":"需要你先登录仓库"}</task_result>',
+    );
+    await until('blocked', () => thread(scroll.id).status === 'fail');
+    expect(
+      hub.kernel.getSnapshot().sessions.find((s) => s.id === scroll.sessions[0])?.state,
+    ).toBe('需要你先登录仓库');
+
+    // 6. Words for the main bot while it is already answering wait for an answer of their own
+    await cmd('chat.send', { channelId: 'main', text: '进度怎样' });
+    await until('third main turn', () => main.length === 3);
+    chunk(main[2], { kind: 'text', text: '都在' });
+    await cmd('chat.send', { channelId: 'main', text: '另外按钮太大' });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(main).toHaveLength(3);
+    finish(main[2], true, { text: '都在做。' });
+    await until('fourth main turn', () => main.length === 4);
+    expect(main[3].payload.prompt).toContain('另外按钮太大');
+    // A tag that can't be read is asked for again instead of dropping what the user wanted
+    answer(main[3], '好的。<dispatch_thread>{"title":坏}</dispatch_thread>');
+    await until('asked again', () => main.length === 5);
+    answer(main[4], '<dispatch_thread>{"title":"改按钮","prompt":"按钮改小"}</dispatch_thread>');
+    await until('button thread', () => turns.length === 7);
+    expect(chat().some((m) => m.k === 'bot' && m.text.includes('<dispatch'))).toBe(false);
+
+    workerWs.close();
   });
 });

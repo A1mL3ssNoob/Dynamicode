@@ -24,6 +24,9 @@ import {
   gitStatus,
   gitWorktreeCreate,
   gitWorktreeRemove,
+  listWorkspaceChanges,
+  prepareWorkspace,
+  removeWorkspace,
   normalizeLineEndings,
   normalizeToPosix,
   parsePosixDfOutput,
@@ -1059,4 +1062,91 @@ describe('WorkerDaemon: WebSocket RPC dispatch, explicit sandbox opt-in, reconne
 
     await daemon.stop();
   }, 15_000);
+});
+
+describe('A task gets its own copy of the code', () => {
+  async function createRepo(): Promise<{ home: string; repo: string }> {
+    const home = await createTempDir('dynamic-home-');
+    const repo = path.join(await createTempDir('dynamic-proj-'), 'shop');
+    await fs.mkdir(repo);
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, stdio: 'pipe' });
+    git('init', '-b', 'main');
+    git('config', 'user.email', 't@example.com');
+    git('config', 'user.name', 't');
+    await fs.writeFile(path.join(repo, 'a.txt'), 'one\n');
+    git('add', '.');
+    git('commit', '-m', 'init');
+    return { home, repo };
+  }
+
+  it('leaves the user folder alone, sees every change and keeps two tasks apart', async () => {
+    const { home, repo } = await createRepo();
+    const one = await prepareWorkspace({ taskId: 'T-1', branch: 'agent/t-1', localPath: repo, home });
+    const two = await prepareWorkspace({ taskId: 'T-1', branch: 'agent/t-1', localPath: repo, home });
+    expect(one).toMatchObject({ ok: true, branch: 'agent/t-1', isolated: true });
+    expect(two).toMatchObject({ ok: true, branch: 'agent/t-1-2' });
+    expect(one.path!.startsWith(home)).toBe(true);
+
+    const clean = await listWorkspaceChanges(one.path!, one.baseCommit);
+    expect(clean.files).toEqual([]);
+    await fs.writeFile(path.join(one.path!, '新文件.txt'), 'x');
+    await fs.writeFile(path.join(one.path!, 'a.txt'), 'two\n');
+    const dirty = await listWorkspaceChanges(one.path!, one.baseCommit);
+    expect(dirty.files.sort()).toEqual(['a.txt', '新文件.txt'].sort());
+    expect(dirty.revision).not.toBe(clean.revision);
+    expect((await listWorkspaceChanges(one.path!, one.baseCommit)).revision).toBe(dirty.revision);
+
+    // Committing what was changed still counts as changed
+    execFileSync('git', ['add', '.'], { cwd: one.path! });
+    execFileSync('git', ['-c', 'user.email=t@e.c', '-c', 'user.name=t', 'commit', '-m', 'x'], {
+      cwd: one.path!,
+      stdio: 'pipe',
+    });
+    expect((await listWorkspaceChanges(one.path!, one.baseCommit)).files).toHaveLength(2);
+    expect((await listWorkspaceChanges(two.path!, two.baseCommit)).files).toEqual([]);
+    expect(await fs.readFile(path.join(repo, 'a.txt'), 'utf8')).toBe('one\n');
+
+    // Reopening after the folder is gone brings the work back from its branch
+    expect((await removeWorkspace(one.path!, home)).ok).toBe(true);
+    const again = await prepareWorkspace({
+      taskId: 'T-1',
+      branch: 'agent/t-1',
+      localPath: repo,
+      home,
+      reopen: true,
+    });
+    expect(again).toMatchObject({ ok: true, path: one.path, baseCommit: one.baseCommit });
+    expect((await fs.readFile(path.join(again.path!, 'a.txt'), 'utf8')).trim()).toBe('two');
+  }, 30_000);
+
+  it('never deletes unfinished work or anything outside its own folder', async () => {
+    const { home, repo } = await createRepo();
+    const task = await prepareWorkspace({ taskId: 'T-1', localPath: repo, home });
+    await fs.writeFile(path.join(task.path!, 'draft.txt'), 'x');
+    expect((await removeWorkspace(task.path!, home)).ok).toBe(false);
+    expect(await fs.readFile(path.join(task.path!, 'draft.txt'), 'utf8')).toBe('x');
+    expect((await removeWorkspace(repo, home)).ok).toBe(false);
+    expect(await fs.readFile(path.join(repo, 'a.txt'), 'utf8')).toBe('one\n');
+  }, 30_000);
+
+  it('clones a project that has no folder here, works in a plain folder, and says what is missing', async () => {
+    const { home, repo } = await createRepo();
+    const cloned = await prepareWorkspace({
+      taskId: 'T-9',
+      repo: `file://${repo.replace(/\\/g, '/').replace(/^(?=[A-Za-z]:)/, '/')}`,
+      home,
+    });
+    expect(cloned).toMatchObject({ ok: true, isolated: true, branch: 'agent/t-9' });
+    expect((await fs.readFile(path.join(cloned.path!, 'a.txt'), 'utf8')).trim()).toBe('one');
+
+    const plain = await createTempDir('dynamic-plain-');
+    expect(await prepareWorkspace({ taskId: 'T-2', localPath: plain, home })).toMatchObject({
+      ok: true,
+      path: plain,
+      isolated: false,
+    });
+    const gone = await prepareWorkspace({ taskId: 'T-3', localPath: path.join(plain, 'nope'), home });
+    expect(gone.ok).toBe(false);
+    expect(gone.error).toContain('找不到项目目录');
+  }, 30_000);
 });

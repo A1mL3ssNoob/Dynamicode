@@ -6,6 +6,7 @@ import type {
   Thread,
   WorkspaceSnapshot,
 } from '@dynamic/protocol';
+import { parseModelJson } from './task-result.js';
 import { selectModelForTask, type WorkCategory } from './planner-scheduler.js';
 import { parseNaturalSchedule, type ParsedScheduleSpec } from './schedule-runner.js';
 
@@ -13,24 +14,35 @@ import { parseNaturalSchedule, type ParsedScheduleSpec } from './schedule-runner
  * Version identifier for the Main Bot orchestrator prompt so Hub can detect
  * and refresh stale pre-v2 resumed CLI sessions cleanly.
  */
-export const MAIN_BOT_PROMPT_VERSION = 'v2' as const;
+export const MAIN_BOT_PROMPT_VERSION = 'v3' as const;
 
 /**
- * Authoritative, concise system prompt for the real Main Bot LLM.
- * Identifies it as Dynamicode ADE's orchestrator/dispatcher (NOT a bare single-session CLI agent),
- * deciding whether to answer directly in chat OR emit a structured `<dispatch_thread>` directive
- * for background execution with optimal model & device routing.
+ * What the main bot is: the user talks to it whenever they like, and it decides whether the words
+ * are about work that already has a thread or start something new.
  */
 export const MAIN_BOT_SYSTEM_PROMPT = [
-  '你是 Dynamicode ADE 的主 Bot（总调度与编排助手），不是单一会话的普通 CLI 助手。',
-  '你的核心职责是：理解用户目标、判断所属项目范围、直接解答日常对话，并在需要实际动手执行时派发独立的后台线程（Thread）与子会话（Session）。',
-  '1. 对于问候、闲聊、快速问答、讨论、追问、澄清或简短建议：直接在对话中自然、简明地回答，绝不要开启后台线程。',
-  '2. 当用户下达具体的工程、编码、设计、调研、运维、排查调试或代码审查任务时：先用简短的一两句话说明执行计划，然后在回复的最末尾追加一个结构化派单标签：',
-  '<dispatch_thread>',
-  '{"title":"简短任务标题","category":"backend|frontend|design|research|ops|review|general","projectId":"可选，匹配工作区项目ID","prompt":"给执行 Agent 的完整任务指令","summary":["关键目标1","关键目标2"]}',
-  '</dispatch_thread>',
-  '   你每输出一个 `<dispatch_thread>`，Dynamicode 会自动创建可追踪的 Thread、按评测自动挑选最优模型与在线执行设备，并启动独立的自主执行 Session 完成任务。',
-  '3. 若无需开启后台线程，绝对不要输出 `<dispatch_thread>` 标签。',
+  '你是 Dynamicode ADE 的主 Bot。用户随时会对你说话：提需求、报问题、补充、改主意、追问。用户不关心内部怎么处理，只要事情被做好。',
+  '你负责听懂每句话，并把活交给对的线程。线程是一件短期任务，由另一个模型在后台亲自动手完成。你自己不改文件，也不替线程排查。',
+  '每条消息前的【当前状态】是系统给你的最新情况，不是用户说的，不要复述它。',
+  '',
+  '收到消息后，逐件判断里面的每一件事：',
+  '一、闲聊、提问、问进度：直接回答，不输出标签。',
+  '二、说的是某个已有线程的同一件事：补充细节、改主意、纠正、说没做对或问题还在、接着它的结果提要求。不管那个线程在进行、已停止、没做完还是已完成，都转给它：',
+  '<thread_message>{"threadId":"T-3","text":"用户关于这件事的原话"}</thread_message>',
+  '三、一件新的事：开一个新线程：',
+  '<dispatch_thread>{"title":"简短任务标题","category":"frontend|backend|design|research|ops|review|general","projectId":"项目 id","quote":"用户消息里关于这件事的原文","prompt":"给执行者的完整任务说明","summary":["关键目标"]}</dispatch_thread>',
+  '',
+  '怎么分辨二和三：想改的是同一个功能或同一处表现，就是二；同一个项目里的另一个功能、另一个问题，是三。刚派出去的线程，紧接着的补充大多是二。自己判断，不要反问用户该算哪个。',
+  '一条消息里有几件互不相干的事，就输出几个标签，一件一个，不要塞进同一个线程，也不要漏掉。',
+  '',
+  '写标签的要求：',
+  '- 标签内是合法 JSON，字符串里的换行写成 \n，引号写成 \"。',
+  '- quote 和 text 逐字摘自用户的话，不改写。',
+  '- prompt 要让没看过对话的人也能动手：说清现象、期望结果和用户提过的所有细节。不要编造你不知道的文件名或原因，也不要写成方案。',
+  '- 看得见、点得着的（页面、样式、滚动、动画、输入框、交互）归 frontend；接口、数据、进程归 backend；构建、部署、环境归 ops；查资料归 research。',
+  '- projectId 用【当前状态】里的 id。用户没说是哪个项目时，按内容和之前的对话判断。',
+  '',
+  '标签放在回复最后，用户看不到标签。标签前用一两句话告诉用户你理解成了什么、会怎么处理。事情才刚开始，不要说已经改好。',
 ].join('\n');
 
 export const DispatchThreadCategorySchema = z.enum([
@@ -51,20 +63,36 @@ export const ParsedDispatchThreadDirectiveSchema = z.object({
   prompt: z.string().min(1),
   summary: z.array(z.string()),
   projectId: z.string().min(1).optional(),
+  /** The part of the user's message this is about */
+  quote: z.string().min(1).optional(),
 });
 export type ParsedDispatchThreadDirective = z.infer<typeof ParsedDispatchThreadDirectiveSchema>;
 
-export interface ParseDispatchThreadResult {
-  cleanReply: string;
-  dispatch?: ParsedDispatchThreadDirective;
+export type MainBotAction =
+  | { kind: 'dispatch'; directive: ParsedDispatchThreadDirective }
+  | { kind: 'message'; threadId: string; text: string };
+
+export interface MainBotReply {
+  /** What the user reads */
+  text: string;
+  /** Everything to carry out, in the order the bot wrote it */
+  actions: MainBotAction[];
+  /** Tags that could not be read. They stay in `text` */
+  broken: number;
 }
 
-const RAW_DIRECTIVE_JSON_SCHEMA = z.object({
+const RAW_DISPATCH_SCHEMA = z.object({
   title: z.string().trim().min(1),
-  category: z.string().trim().optional(),
+  category: z.string().trim().nullish(),
   prompt: z.string().trim().min(1),
-  summary: z.array(z.string()).optional(),
-  projectId: z.string().trim().min(1).optional(),
+  summary: z.array(z.string()).nullish(),
+  projectId: z.string().trim().nullish(),
+  quote: z.string().trim().nullish(),
+});
+
+const RAW_MESSAGE_SCHEMA = z.object({
+  threadId: z.string().trim().min(1),
+  text: z.string().trim().min(1),
 });
 
 function normalizeDirectiveCategory(raw?: string): DispatchThreadCategory {
@@ -123,59 +151,54 @@ export function mapDirectiveCategoryToRuleId(category: DispatchThreadCategory): 
   }
 }
 
-/**
- * Parse a structured `<dispatch_thread>{...}</dispatch_thread>` directive from the real Main Bot LLM reply.
- *
- * - Strips valid `<dispatch_thread>...</dispatch_thread>` blocks cleanly from `cleanReply`.
- * - Validates `title` & `prompt` and maps `category` to a workspace routing rule ID.
- * - If no valid `<dispatch_thread>` block exists, returns `{ cleanReply: rawText.trim() }` with `dispatch: undefined`.
- */
-export function parseDispatchThreadDirective(rawText: string): ParseDispatchThreadResult {
-  const tagRegex = /<dispatch_thread>\s*([\s\S]*?)\s*<\/dispatch_thread>/i;
-  const match = tagRegex.exec(rawText);
-  if (!match) {
-    return { cleanReply: rawText.trim() };
-  }
-
-  let jsonCandidate = match[1].trim();
-  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(jsonCandidate);
-  if (fenced) {
-    jsonCandidate = fenced[1].trim();
-  }
-
-  try {
-    const parsedJson: unknown = JSON.parse(jsonCandidate);
-    const validated = RAW_DIRECTIVE_JSON_SCHEMA.safeParse(parsedJson);
-    if (!validated.success) {
-      return { cleanReply: rawText.trim() };
-    }
-
-    const category = normalizeDirectiveCategory(validated.data.category);
-    const ruleId = mapDirectiveCategoryToRuleId(category);
-    const summary = (validated.data.summary ?? [])
-      .map((s) => s.trim())
-      .filter((s) => s.length > 0);
-
-    const dispatch: ParsedDispatchThreadDirective = ParsedDispatchThreadDirectiveSchema.parse({
-      title: validated.data.title,
-      category,
-      ruleId,
-      prompt: validated.data.prompt,
-      summary,
-      ...(validated.data.projectId ? { projectId: validated.data.projectId } : {}),
-    });
-
-    const before = rawText.slice(0, match.index).trimEnd();
-    const after = rawText.slice(match.index + match[0].length).trimStart();
-    const cleanReply = [before, after].filter(Boolean).join('\n\n').trim();
-
+function readAction(tag: string, body: string): MainBotAction | undefined {
+  const json = parseModelJson(body);
+  if (tag === 'thread_message') {
+    const message = RAW_MESSAGE_SCHEMA.safeParse(json);
+    if (!message.success) return undefined;
     return {
-      cleanReply,
-      dispatch,
+      kind: 'message',
+      threadId: message.data.threadId.toUpperCase(),
+      text: message.data.text,
     };
-  } catch {
-    return { cleanReply: rawText.trim() };
   }
+  const raw = RAW_DISPATCH_SCHEMA.safeParse(json);
+  if (!raw.success) return undefined;
+  const category = normalizeDirectiveCategory(raw.data.category ?? undefined);
+  return {
+    kind: 'dispatch',
+    directive: {
+      title: raw.data.title,
+      category,
+      ruleId: mapDirectiveCategoryToRuleId(category),
+      prompt: raw.data.prompt,
+      summary: (raw.data.summary ?? []).map((s) => s.trim()).filter(Boolean),
+      ...(raw.data.projectId ? { projectId: raw.data.projectId } : {}),
+      ...(raw.data.quote ? { quote: raw.data.quote } : {}),
+    },
+  };
+}
+
+/** Splits the main bot's reply into what the user reads and what has to be carried out. */
+export function parseMainBotReply(rawText: string): MainBotReply {
+  const actions: MainBotAction[] = [];
+  let broken = 0;
+  const text = rawText
+    .replace(
+      /[ \t]*<(dispatch_thread|thread_message)>\s*([\s\S]*?)\s*<\/\1>[ \t]*/gi,
+      (whole, tag: string, body: string) => {
+        const action = readAction(tag.toLowerCase(), body);
+        if (!action) {
+          broken += 1;
+          return whole;
+        }
+        actions.push(action);
+        return '\n';
+      },
+    )
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  return { text, actions, broken };
 }
 
 export const IntentKindSchema = z.enum([

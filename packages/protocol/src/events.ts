@@ -69,6 +69,7 @@ export const CanonicalEventTypeSchema = z.enum([
   'thread.updated',
   'thread.timeline.appended',
   'thread.archived',
+  'thread.deleted',
   // Session
   'session.created',
   'session.updated',

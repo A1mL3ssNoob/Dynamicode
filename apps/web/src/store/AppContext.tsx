@@ -27,6 +27,15 @@ import {
   type WsEnvelope,
 } from '../api/client';
 import { trace } from '../utils/trace';
+import {
+  addChunk,
+  drop,
+  dropAnswered,
+  holdItem,
+  isMainSession,
+  settle,
+  type LiveStreams,
+} from './liveStreams';
 import type {
   AppContextValue,
   BoardViewMode,
@@ -36,7 +45,6 @@ import type {
   ConnectionStatus,
   DesktopModePatch,
   DesktopRuntimeConfig,
-  LiveToolStep,
   ModalState,
   ModelDescriptor,
   OptimisticTurnInput,
@@ -58,7 +66,6 @@ import type {
 export type {
   ClientTurnPhase,
   ClientTurnState,
-  LiveToolStep,
   OptimisticTurnInput,
   StreamingChunkState,
   WsSocketState,
@@ -128,6 +135,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     getDesktopRuntimeConfig(),
   );
   const [streamingChunks, setStreamingChunks] = useState<Record<string, StreamingChunkState>>({});
+  // What to do with live output once a snapshot that includes the given event is on screen
+  const pendingStreamOpsRef = useRef<{ seq: number; run: (s: LiveStreams) => LiveStreams }[]>([]);
   const [turnStates, setTurnStates] = useState<Record<string, ClientTurnState>>({});
   const completedTurnTimersRef = useRef<Map<string, number>>(new Map());
 
@@ -139,6 +148,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       : connectionStatus === 'offline'
         ? 'closed'
         : connectionStatus;
+
+  /** Snapshots are fetched side by side and can arrive out of order; an older one never replaces a newer. */
+  const latestSeqRef = useRef(-1);
+  const applySnapshot = useCallback((next: WorkspaceSnapshot, force = false) => {
+    const seq = next.lastEventSeq;
+    if (!force && seq < latestSeqRef.current) return;
+    latestSeqRef.current = seq;
+    setSnapshot(next);
+    const due = pendingStreamOpsRef.current.filter((op) => force || op.seq <= seq);
+    if (due.length === 0) return;
+    pendingStreamOpsRef.current = pendingStreamOpsRef.current.filter((op) => !due.includes(op));
+    setStreamingChunks((prev) => due.reduce((streams, op) => op.run(streams), prev));
+  }, []);
 
   const clearCompletedTimer = useCallback((key: string) => {
     const t = completedTurnTimersRef.current.get(key);
@@ -409,7 +431,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         try {
           const data = await apiClient.fetchSnapshot();
           if (shouldStop?.()) return false;
-          setSnapshot(data);
+          applySnapshot(data);
           setError(null);
           offlineFallbackNotifiedRef.current = false;
           setLoading(false);
@@ -444,11 +466,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       return false;
     },
-    [showToast],
+    [applySnapshot, showToast],
   );
 
+  // One fetch at a time; whatever changes meanwhile is covered by one more at the end
+  const refreshRef = useRef<{ running?: Promise<void>; again: boolean }>({ again: false });
   const refreshSnapshot = useCallback(async () => {
-    await fetchSnapshotWithWarmup(1, 0);
+    const state = refreshRef.current;
+    if (state.running) {
+      state.again = true;
+      return state.running;
+    }
+    state.running = (async () => {
+      do {
+        state.again = false;
+        await fetchSnapshotWithWarmup(1, 0);
+      } while (state.again);
+    })().finally(() => {
+      state.running = undefined;
+    });
+    return state.running;
   }, [fetchSnapshotWithWarmup]);
 
   const refreshDesktopConfig = useCallback(async () => {
@@ -504,7 +541,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       rt = new HubRealtimeClient({
         onStatus: setConnectionStatus,
         onSnapshot: (snap) => {
-          setSnapshot(snap);
+          applySnapshot(snap, true);
           setLoading(false);
           setError(null);
           offlineFallbackNotifiedRef.current = false;
@@ -558,7 +595,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             };
             if (!raw.sessionId || !raw.phase) return;
             const sid = raw.sessionId;
-            const chKey = raw.channelId ? `channel:${raw.channelId}` : null;
+            // A channel shows its main bot; threads working for it have their own place
+            const channelId = raw.channelId && isMainSession(sid) ? raw.channelId : undefined;
+            const chKey = channelId ? `channel:${channelId}` : null;
             const parsedStart =
               typeof raw.startedAt === 'number'
                 ? raw.startedAt
@@ -582,7 +621,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
               const entry: ClientTurnState = {
                 sessionId: sid,
-                channelId: raw.channelId ?? existing?.channelId,
+                channelId: channelId ?? existing?.channelId,
                 phase: raw.phase!,
                 detail: raw.detail,
                 model: raw.model ?? existing?.model,
@@ -598,6 +637,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               if (resolvedChKey) next[resolvedChKey] = entry;
               return next;
             });
+
+            if (raw.phase === 'aborted') {
+              // Nothing more will come, not even a message
+              setStreamingChunks((prev) => drop(prev, sid));
+            } else if (raw.phase === 'connecting') {
+              setStreamingChunks((prev) => settle(prev, sid));
+            }
 
             if (raw.phase === 'completed') {
               const timerId = window.setTimeout(() => {
@@ -661,84 +707,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               return next;
             });
 
-            setStreamingChunks((prev) => {
-              if (chunk.kind === 'done' || chunk.kind === 'error') {
-                if (!(sessionId in prev)) return prev;
-                const next = { ...prev };
-                delete next[sessionId];
-                return next;
-              }
-
-              const cur: StreamingChunkState = prev[sessionId] ?? {
-                thinking: '',
-                text: '',
-                tools: [],
-              };
-              if (chunk.kind === 'thinking') {
-                const nextThinking =
-                  cur.thinking.length > 0 && chunk.text.startsWith(cur.thinking)
-                    ? chunk.text
-                    : cur.thinking + chunk.text;
-                return {
-                  ...prev,
-                  [sessionId]: { ...cur, thinking: nextThinking },
-                };
-              }
-              if (chunk.kind === 'text') {
-                return {
-                  ...prev,
-                  [sessionId]: {
-                    ...cur,
-                    text: chunk.delta === false ? chunk.text : cur.text + chunk.text,
-                  },
-                };
-              }
-              if (chunk.kind === 'tool_start') {
-                const label = [chunk.verb, chunk.arg].filter(Boolean).join(' ');
-                const idx = cur.tools.findIndex((t) => t.callId === chunk.callId);
-                const step: LiveToolStep = {
-                  callId: chunk.callId,
-                  verb: chunk.verb,
-                  arg: chunk.arg,
-                  running: true,
-                };
-                const nextTools =
-                  idx >= 0
-                    ? cur.tools.map((t, i) => (i === idx ? { ...t, ...step } : t))
-                    : [...cur.tools, step];
-                return {
-                  ...prev,
-                  [sessionId]: { ...cur, activeTool: label || undefined, tools: nextTools },
-                };
-              }
-              if (chunk.kind === 'tool_output') {
-                const idx = cur.tools.findIndex((t) => t.callId === chunk.callId);
-                if (idx < 0) return prev;
-                const nextTools = cur.tools.map((t, i) =>
-                  i === idx ? { ...t, out: (t.out ?? '') + chunk.out } : t,
-                );
-                return {
-                  ...prev,
-                  [sessionId]: { ...cur, tools: nextTools },
-                };
-              }
-              if (chunk.kind === 'tool_end') {
-                const nextTools = cur.tools.map((t) =>
-                  t.callId === chunk.callId
-                    ? { ...t, running: false, ok: chunk.ok, out: chunk.out ?? t.out }
-                    : t,
-                );
-                const lastRunning = [...nextTools].reverse().find((t) => t.running);
-                const nextActiveTool = lastRunning
-                  ? [lastRunning.verb, lastRunning.arg].filter(Boolean).join(' ')
-                  : undefined;
-                return {
-                  ...prev,
-                  [sessionId]: { ...cur, activeTool: nextActiveTool, tools: nextTools },
-                };
-              }
-              return prev;
-            });
+            setStreamingChunks((prev) => addChunk(prev, sessionId, chunk));
             return;
           }
 
@@ -746,31 +715,34 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             const eventObj =
               'event' in env && env.event && typeof env.event === 'object'
                 ? (env.event as {
+                    seq?: number;
                     type?: string;
                     entityId?: string;
                     payload?: Record<string, unknown>;
                   })
                 : null;
-            if (
-              eventObj &&
-              (eventObj.type === 'transcript.entry.appended' ||
-                eventObj.type === 'session.updated')
-            ) {
-              const sid =
-                typeof eventObj.payload?.sessionId === 'string'
-                  ? eventObj.payload.sessionId
-                  : eventObj.entityId;
-              if (sid) {
-                setStreamingChunks((prev) => {
-                  if (!(sid in prev)) return prev;
-                  const next = { ...prev };
-                  delete next[sid];
-                  return next;
-                });
+            if (eventObj) {
+              const { type, entityId, payload = {}, seq = 0 } = eventObj;
+              const once = (run: (s: LiveStreams) => LiveStreams): void => {
+                pendingStreamOpsRef.current.push({ seq, run });
+              };
+              const sid = typeof payload.sessionId === 'string' ? payload.sessionId : entityId;
+              if (sid && type === 'transcript.entry.appended') {
+                const item = payload.item as { k?: string; id?: string } | undefined;
+                if (item?.k === 'user') once((s) => settle(s, sid));
+                else if (item?.id) setStreamingChunks((s) => holdItem(s, sid, item.id!));
+              } else if (sid && type === 'session.updated') {
+                if (typeof payload.status === 'string' && payload.status !== 'run') {
+                  once((s) => settle(s, sid));
+                }
+              } else if (type === 'chat.message.created' && payload.k !== 'user') {
+                const channelId =
+                  typeof payload.channelId === 'string' ? payload.channelId : entityId;
+                if (channelId) once((s) => dropAnswered(s, channelId));
               }
             }
             if ('snapshot' in env && env.snapshot) {
-              setSnapshot(env.snapshot as WorkspaceSnapshot);
+              applySnapshot(env.snapshot as WorkspaceSnapshot);
             } else {
               void refreshSnapshot();
             }
@@ -794,7 +766,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       unsubHubUrl?.();
       rt?.disconnect();
     };
-  }, [clearCompletedTimer, fetchSnapshotWithWarmup, refreshSnapshot, showToast]);
+  }, [applySnapshot, clearCompletedTimer, fetchSnapshotWithWarmup, refreshSnapshot, showToast]);
 
   // Actions via Hub REST API
   const dispatchAction = useCallback(
@@ -805,7 +777,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       try {
         const res = await apiClient.sendCommand<T>(type, payload);
         if (res.snapshot) {
-          setSnapshot(res.snapshot);
+          applySnapshot(res.snapshot);
         } else if (res.ok) {
           // Ensure consistency if server returns ok without inline snapshot
           void refreshSnapshot();
@@ -823,7 +795,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return { ok: false, error: msg };
       }
     },
-    [refreshSnapshot, showToast],
+    [applySnapshot, refreshSnapshot, showToast],
   );
 
   const setTheme = useCallback(
@@ -857,7 +829,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const resetWorkspace = useCallback(async () => {
     try {
       const snap = await apiClient.resetWorkspace();
-      setSnapshot(snap);
+      applySnapshot(snap, true);
       showToast('已清空工作区数据');
     } catch (err) {
       showToast(err instanceof Error ? err.message : '清空工作区失败');
@@ -987,7 +959,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const models = snapshot?.models ?? [];
 
   const getModelName = useCallback(
-    (id: string) => models.find((m) => m.id === id)?.name ?? id,
+    (id: string) => {
+      // Old records can name a model by an id the catalog no longer uses
+      const bare = id.split('/').pop() ?? id;
+      return (
+        models.find((m) => m.id === id) ?? models.find((m) => m.id.split('/').pop() === bare)
+      )?.name ?? bare;
+    },
     [models],
   );
 
