@@ -30,6 +30,8 @@ import {
   extractSemverFromAssetName,
   extractSourceLabel,
   isReleaseNewer,
+  parseReleaseNotes,
+  resolveRunningBuildTag,
   mapGhChecksToCiRun,
   parseSha256Sums,
   parseUnifiedDiff,
@@ -619,6 +621,55 @@ describe('ReleaseManager (idle gating, rollback, GitHub check, SHA-256)', () => 
     expect(res.lastCheckedAt).toBeTruthy();
     expect(res.releases).toHaveLength(1);
     expect(mgr.getState().availableSha256).toBe(expectedHash);
+  });
+
+  it('offers the formal release over a later CI build of the same version, with readable notes', async () => {
+    const release = (tag: string, publishedAt: string, body: string) => ({
+      tag_name: tag,
+      draft: false,
+      prerelease: false,
+      published_at: publishedAt,
+      body,
+      assets: [
+        {
+          name: 'Dynamicode_0.1.11_x64-setup.exe',
+          size: 1,
+          browser_download_url: `https://objects.example.test/${tag}/setup.exe`,
+        },
+      ],
+    });
+    const body = '\uFEFF### 修复\n\n> 引言\n\n- **红点**：看 `会话` 时不出现\n- [链接](https://example.test)';
+    const mgr = new ReleaseManager({
+      initialState: { ...makeReleaseState(), currentVersion: '0.1.10', availableVersion: null },
+      platform: 'win32',
+      arch: 'x64',
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        json: async () => [
+          release('v0.1.11-ci.29', '2026-12-22T04:06:11Z', '- `setup.exe` (63M)'),
+          release('v0.1.11', '2026-12-22T04:05:26Z', body),
+        ],
+      }),
+    });
+
+    const res = await mgr.checkForUpdates(cloneSeedSettings());
+    expect(res.availableTag).toBe('v0.1.11');
+    expect(res.availableDownloadUrl).toContain('/v0.1.11/');
+    expect(res.releases).toHaveLength(1);
+    expect(res.releases[0].notes).toEqual(['红点：看 会话 时不出现', '链接']);
+    expect(res.releases[0].body?.startsWith('### 修复')).toBe(true);
+    expect(parseReleaseNotes('只有一段 **话**')).toEqual(['只有一段 话']);
+  });
+
+  it('ignores the shell build tag once a hot bundle is running, so the same version is not offered again', () => {
+    const shell = 'v0.1.11-ci.29';
+    expect(resolveRunningBuildTag({ DYNAMIC_BUILD_TAG: shell })).toBe(shell);
+    const hot = resolveRunningBuildTag({ DYNAMIC_BUILD_TAG: shell, DYNAMIC_RUNNING_VERSION: '0.1.11' }, shell);
+    expect(hot).toBe('');
+    expect(isReleaseNewer('v0.1.11', '0.1.11', hot, '0.1.11')).toBe(false);
+    expect(isReleaseNewer('v0.1.12', '0.1.11', hot, '0.1.12')).toBe(true);
   });
 
   it('handles v0.1.0 -> pr-3 upgrade picking highest semver asset (0.1.1 over 0.1.0) with SHA256', async () => {

@@ -1063,7 +1063,10 @@ export const ReleaseEntrySchema = z.object({
   ver: z.string().min(1),
   date: z.string(),
   prs: z.array(z.number().int().positive()),
+  /** Plain-text change list */
   notes: z.array(z.string()),
+  /** Original Markdown, for the full view */
+  body: z.string().optional(),
 });
 export type ReleaseEntry = z.infer<typeof ReleaseEntrySchema>;
 

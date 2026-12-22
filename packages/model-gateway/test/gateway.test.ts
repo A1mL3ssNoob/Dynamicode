@@ -71,6 +71,7 @@ import {
   matchAcpModelId,
   mergeMainBotScoresIntoBenchmarks,
   modelMatchesLeaderboardEntry,
+  parseLiveBenchReleases,
   normalizeBenchmarkScore,
   normalizeModelMatchTokens,
   normalizeToolActivity,
@@ -931,6 +932,7 @@ describe('@dynamic/model-gateway — Live Model Catalog & Multi-Source Benchmark
     const res = await fetchLiveBenchmarks(models, {
       fetchImpl: mockFetch,
       existingBenchmarks: { 'manual-custom': manualBench },
+      sources: { lmarena: false },
       mainBotResearcher,
     });
 
@@ -964,6 +966,85 @@ describe('@dynamic/model-gateway — Live Model Catalog & Multi-Source Benchmark
     expect(res.benchmarks['manual-custom'].scores['anthropic/claude-opus-5.5']).toBe(94.5);
     // OpenRouter live pricing refreshed
     expect(res.modelPrices['anthropic/claude-opus-5.5']?.inputPerM).toBe(4);
+  });
+
+  it('reads LMArena boards and keeps earlier findings when a source fails or is refreshed', async () => {
+    const parquet = fs.readFileSync(new URL('./fixtures/arena-document.parquet', import.meta.url));
+    const models: ModelDefinition[] = [
+      { id: 'anthropic/claude-opus-5', vendor: 'anthropic', name: 'Claude Opus 5', note: '' },
+      { id: 'x/unlisted', vendor: 'x', name: 'Unlisted 9', note: '' },
+    ];
+    const hosts: string[] = [];
+    const fetchImpl = (async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('/document/')) {
+        hosts.push(new URL(url).host);
+        // The first host is unreachable, the mirror answers
+        if (url.startsWith('https://huggingface.co')) throw new Error('ENOTFOUND');
+        return new Response(parquet);
+      }
+      return new Response('nope', { status: 503 });
+    }) as typeof fetch;
+    const bench = (id: string, src: string): ModelBenchmark => ({
+      id,
+      name: id,
+      what: '',
+      src,
+      unit: '%',
+      scores: { 'anthropic/claude-opus-5': 70 },
+    });
+
+    const res = await fetchLiveBenchmarks(models, {
+      fetchImpl,
+      existingBenchmarks: {
+        lcb: bench('lcb', 'LiveBench Official (2026-12-16)'),
+        'mainbot-vision': bench('mainbot-vision', 'MMMU Official'),
+      },
+    });
+
+    expect(hosts).toEqual(['huggingface.co', 'hf-mirror.com']);
+    const doc = res.benchmarks['arena-document'];
+    expect(doc.unit).toBe('Elo');
+    expect(doc.cohort).toMatch(/^LMArena 20\d\d-/);
+    expect(doc.scores['anthropic/claude-opus-5']).toBeGreaterThan(1400);
+    expect('x/unlisted' in doc.scores).toBe(false);
+    // LiveBench failed this time and the Main Bot's findings came from another run: both stay
+    expect(res.benchmarks.lcb.scores['anthropic/claude-opus-5']).toBe(70);
+    expect(res.benchmarks['mainbot-vision'].scores['anthropic/claude-opus-5']).toBe(70);
+    expect(res.errors.some((e) => e.includes('LMArena'))).toBe(true);
+  });
+
+  it('does not treat a model without a price as free when balancing cost', () => {
+    const price = (modelId: string, perM: number): ModelPrice => ({
+      modelId,
+      inputPerM: perM,
+      cacheReadPerM: 0,
+      outputPerM: perM,
+    });
+    const result = rankModelsForRule({
+      rule: {
+        id: 'backend',
+        name: '后端',
+        typicalTokensK: [100, 10],
+        weights: { lcb: 100 },
+        strategy: 'balanced',
+        tolerancePct: 10,
+        manualModel: 'auto',
+      } as RoutingRule,
+      models: ['a', 'b', 'c'].map((id) => ({ id, name: id, vendor: 'x' }) as ModelDefinition),
+      benchmarks: {
+        lcb: { id: 'lcb', name: 'lcb', what: '', src: '', unit: '%', scores: { a: 100, b: 98, c: 97 } },
+      },
+      prices: { a: price('a', 10), b: price('b', 2) },
+    });
+    expect(result.selectedModelId).toBe('b');
+  });
+
+  it('finds LiveBench releases in the site script', () => {
+    expect(
+      parseLiveBenchReleases('a=1,Yt=["20261014","20261216","20270108"],x=["en"],y=["2026"]'),
+    ).toEqual(['20261014', '20261216', '20270108']);
+    expect(parseLiveBenchReleases('nothing here')).toEqual([]);
   });
 
   it('buildMainBotBenchmarkPrompt focuses on missing models capped at 6 and mergeMainBotScoresIntoBenchmarks preserves manual scores', () => {

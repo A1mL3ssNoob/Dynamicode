@@ -4,6 +4,7 @@ import {
   resolveProviderForModel,
   type RouteRankingResult,
 } from '@dynamic/model-gateway';
+import { DEFAULT_ROUTING_WEIGHTS } from '@dynamic/protocol';
 import type {
   CliProviderKind,
   DeviceNode,
@@ -526,9 +527,17 @@ export function selectModelForTask(input: ModelSelectionInput): ModelSelectionRe
     }
   }
 
-  // 4. Honest empty-benchmarks fallback: pick mainModel (if valid & visible) or first available model
-  const hasBenchmarks = Object.keys(snapshot.benchmarks).length > 0;
-  if (!hasBenchmarks) {
+  // 4. Deterministic benchmark ranking over eligible visible + authenticated models
+  const ranking = rankModelsForRule({
+    rule: effectiveRule,
+    models: candidateModels,
+    benchmarks: snapshot.benchmarks,
+    prices: snapshot.modelPrices,
+  });
+
+  // 5. No candidate has a score that counts for this work: use mainModel (if valid & visible) or the
+  // first available model. Ranking all-zero scores would just pick the cheapest one.
+  if (ranking.best.compositeScore <= 0) {
     const manualModelDef = !isAuto
       ? visibleModels.find((m) => m.id === effectiveRule.manualModel)
       : undefined;
@@ -560,14 +569,6 @@ export function selectModelForTask(input: ModelSelectionInput): ModelSelectionRe
       rationale,
     };
   }
-
-  // 5. Deterministic benchmark ranking over eligible visible + authenticated models
-  const ranking = rankModelsForRule({
-    rule: effectiveRule,
-    models: candidateModels,
-    benchmarks: snapshot.benchmarks,
-    prices: snapshot.modelPrices,
-  });
 
   const modelId = ranking.selectedModelId;
   const modelDef = snapshot.models.find((m) => m.id === modelId);
@@ -605,11 +606,11 @@ const DEFAULT_GUIDE_PRESETS: Record<
   string,
   { strategy: RoutingStrategy; weights: Record<string, number>; typicalTokensK: [number, number] }
 > = {
-  backend: { strategy: 'strongest', weights: { swe: 50, lcb: 30, tb: 20 }, typicalTokensK: [200, 30] },
-  front: { strategy: 'strongest', weights: { webdev: 60, screenspot: 20, swe: 20 }, typicalTokensK: [100, 30] },
-  debug: { strategy: 'strongest', weights: { tb: 60, swe: 40 }, typicalTokensK: [200, 10] },
-  vision: { strategy: 'strongest', weights: { mmmu: 50, screenspot: 50 }, typicalTokensK: [50, 10] },
-  research: { strategy: 'balanced', weights: { browse: 40, mrcr: 35, simpleqa: 25 }, typicalTokensK: [1000, 30] },
+  backend: { strategy: 'strongest', weights: DEFAULT_ROUTING_WEIGHTS.backend, typicalTokensK: [200, 30] },
+  front: { strategy: 'strongest', weights: DEFAULT_ROUTING_WEIGHTS.front, typicalTokensK: [100, 30] },
+  debug: { strategy: 'strongest', weights: DEFAULT_ROUTING_WEIGHTS.debug, typicalTokensK: [200, 10] },
+  vision: { strategy: 'strongest', weights: DEFAULT_ROUTING_WEIGHTS.vision, typicalTokensK: [50, 10] },
+  research: { strategy: 'balanced', weights: DEFAULT_ROUTING_WEIGHTS.research, typicalTokensK: [1000, 30] },
 };
 
 /**
@@ -665,22 +666,22 @@ export function rewriteRoutingRuleFromGuide(input: GuideRewriteInput): GuideRewr
   // Apply instruction-guided rebalancing while guaranteeing sum === 100
   if (instruction) {
     if (/终端|命令|terminal|cli/i.test(instruction)) {
-      weights = rebalanceWeights(weights, 'tb', Math.min(70, (weights.tb ?? 20) + 20));
+      weights = rebalanceWeights(weights, 'livebench-agent', Math.min(70, (weights['livebench-agent'] ?? 20) + 20));
     }
     if (/代码|仓库|swe|修\s*bug/i.test(instruction)) {
-      weights = rebalanceWeights(weights, 'swe', Math.min(70, (weights.swe ?? 40) + 15));
+      weights = rebalanceWeights(weights, 'lcb', Math.min(85, (weights.lcb ?? 40) + 15));
     }
     if (/界面|网页|前端|webdev/i.test(instruction)) {
-      weights = rebalanceWeights(weights, 'webdev', Math.min(75, (weights.webdev ?? 50) + 15));
+      weights = rebalanceWeights(weights, 'livebench-design', Math.min(85, (weights['livebench-design'] ?? 50) + 15));
     }
     if (/截图|视觉|ui\s*定位|screenspot/i.test(instruction)) {
-      weights = rebalanceWeights(weights, 'screenspot', Math.min(70, (weights.screenspot ?? 30) + 20));
+      weights = rebalanceWeights(weights, 'arena-vision', Math.min(100, (weights['arena-vision'] ?? 30) + 20));
     }
     if (/长文档|长上下文|mrcr/i.test(instruction)) {
-      weights = rebalanceWeights(weights, 'mrcr', Math.min(60, (weights.mrcr ?? 30) + 20));
+      weights = rebalanceWeights(weights, 'arena-long', Math.min(60, (weights['arena-long'] ?? 30) + 20));
     }
     if (/事实|准确|少幻觉|simpleqa/i.test(instruction)) {
-      weights = rebalanceWeights(weights, 'simpleqa', Math.min(60, (weights.simpleqa ?? 25) + 20));
+      weights = rebalanceWeights(weights, 'arena-fact', Math.min(60, (weights['arena-fact'] ?? 25) + 20));
     }
   }
 

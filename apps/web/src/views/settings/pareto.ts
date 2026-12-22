@@ -14,7 +14,7 @@ export const BENCH_SHORT: Record<string, string> = {
   'swe-multilingual': 'SWE Multi',
   'swe-multimodal': 'SWE Vision',
   tb: 'Terminal-Bench',
-  lcb: 'LiveCodeBench',
+  lcb: 'LiveBench 编程',
   webdev: 'WebDev Arena',
   mmmu: 'MMMU',
   screenspot: 'ScreenSpot',
@@ -32,6 +32,13 @@ export const BENCH_SHORT: Record<string, string> = {
   'livebench-data': 'LiveBench 数据',
   'livebench-design': 'LiveBench 设计',
   'livebench-research': 'LiveBench 调研',
+  'arena-code': 'Arena 编程',
+  'arena-vision': 'Arena 视觉',
+  'arena-expert': 'Arena 专家问题',
+  'arena-math': 'Arena 数学',
+  'arena-long': 'Arena 长输入',
+  'arena-document': 'Arena 文档',
+  'arena-fact': 'Arena 事实',
   'mainbot-code': '主 Bot 编程',
   'mainbot-front': '主 Bot 前端',
   'mainbot-vision': '主 Bot 视觉',
@@ -43,6 +50,13 @@ export const BENCH_SHORT: Record<string, string> = {
   'mainbot-fact': '主 Bot 事实',
   'mainbot-data': '主 Bot 数据',
 };
+
+/** Name of the board a score comes from, short enough for a column head */
+export function benchShortSource(bench: ModelBenchmark): string {
+  const known = ['SWE-bench', 'LiveBench'].find((s) => bench.src.startsWith(s));
+  if (known) return known;
+  return bench.src.startsWith('LMArena') ? 'Arena' : bench.src;
+}
 
 export interface ExtendedRankEntry extends RankModelEntry {
   hasScore: boolean;
@@ -124,11 +138,14 @@ export function estimateTaskCost(
   return (uncachedIn * p.inputPerM + clampedCached * p.cacheReadPerM + outputK * p.outputPerM) / 1000;
 }
 
-function dominates(b: { score: number; cost: number }, a: { score: number; cost: number }): boolean {
+/** A model without a price is of unknown cost, not free */
+const costOf = (r: ExtendedRankEntry) => (r.hasPrice ? r.cost : Infinity);
+
+function dominates(b: ExtendedRankEntry, a: ExtendedRankEntry): boolean {
   return (
     b.score >= a.score &&
-    b.cost <= a.cost &&
-    (b.score > a.score || b.cost < a.cost)
+    costOf(b) <= costOf(a) &&
+    (b.score > a.score || costOf(b) < costOf(a))
   );
 }
 
@@ -217,7 +234,7 @@ export function computeRouteRank(
     const floor = best.score * (1 - rule.tolerancePct / 100);
     const eligible = rows
       .filter((r) => r.hasScore && r.layer === 1 && r.score >= floor)
-      .sort((x, y) => x.cost - y.cost || y.score - x.score);
+      .sort((x, y) => costOf(x) - costOf(y) || y.score - x.score);
     if (eligible.length > 0) {
       pick = eligible[0];
     }
@@ -247,7 +264,7 @@ export function routeWhy(rule: RoutingRule, rank: ExtendedRankData): string {
 
 export function resolveRouteModel(
   rule: RoutingRule,
-  snapshot: Pick<WorkspaceSnapshot, 'models' | 'benchmarks' | 'modelPrices'>,
+  snapshot: Pick<WorkspaceSnapshot, 'models' | 'benchmarks' | 'modelPrices' | 'settings'>,
   cachedK = 0,
 ): { modelId: string; modelName: string; isManual: boolean; why: string; rank: ExtendedRankData } {
   const rank = computeRouteRank(rule, snapshot, cachedK);
@@ -263,9 +280,13 @@ export function resolveRouteModel(
       };
     }
   }
+  // Without scores the scheduler uses the main model, so show that one
+  const main = rank.hasScores
+    ? undefined
+    : snapshot.models.find((m) => m.id === snapshot.settings.mainModel);
   return {
-    modelId: rank.pick.modelId,
-    modelName: rank.pick.modelName,
+    modelId: main?.id ?? rank.pick.modelId,
+    modelName: main?.name ?? rank.pick.modelName,
     isManual: false,
     why: routeWhy(rule, rank),
     rank,

@@ -1130,8 +1130,19 @@ describe('3. Planner & Node Scheduler (Honest Empty / Authenticated-CLI Routing)
     expect(weightSum).toBe(100);
     expect(rewritten.rule.strategy).toBe('balanced');
     expect(rewritten.rule.tolerancePct).toBe(15);
-    expect(rewritten.rule.weights.tb).toBeGreaterThan(20);
+    expect(rewritten.rule.weights['livebench-agent']).toBeGreaterThan(30);
     expect(rewritten.ranking?.selectedModelId).toBeTruthy();
+  });
+
+  it('falls back to the main model when no candidate has a score for this work, instead of the cheapest', () => {
+    const snap = structuredClone(snapshot);
+    snap.routingRules.backend.weights = { 'not-fetched': 100 };
+    snap.routingRules.backend.manualModel = 'auto';
+    const priciest = selectModelForTask({ snapshot, ruleId: 'backend' }).modelId;
+    snap.settings.mainModel = priciest;
+    const pick = selectModelForTask({ snapshot: snap, ruleId: 'backend' });
+    expect(pick.modelId).toBe(priciest);
+    expect(pick.ranking).toBeNull();
   });
 
   it('handles 0 models (clean empty state) and 0 benchmarks honestly without crashing', async () => {

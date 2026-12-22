@@ -35,7 +35,9 @@ interface ParetoChartProps {
 }
 
 const ParetoChart: React.FC<ParetoChartProps> = ({ rule, rank }) => {
-  if (!rank.hasScores || rank.rows.length === 0) return null;
+  // Without a score or a price a model has no place on this chart
+  const rows = rank.rows.filter((r) => r.hasScore && r.hasPrice);
+  if (rows.length === 0) return null;
   const W = 660;
   const H = 270;
   const L = 40;
@@ -43,12 +45,12 @@ const ParetoChart: React.FC<ParetoChartProps> = ({ rule, rank }) => {
   const T = 16;
   const B = 30;
 
-  const positiveCosts = rank.rows.map((r) => Math.max(0.001, r.cost));
+  const positiveCosts = rows.map((r) => Math.max(0.001, r.cost));
   const xs = positiveCosts.map((c) => Math.log10(c));
   const x0 = Math.floor(Math.min(...xs));
   const x1 = Math.max(x0 + 1, Math.ceil(Math.max(...xs)));
 
-  const ys = rank.rows.map((r) => r.score);
+  const ys = rows.map((r) => r.score);
   const y0 = Math.max(0, Math.floor((Math.min(...ys) - 5) / 10) * 10);
   const y1 = 100;
 
@@ -57,7 +59,7 @@ const ParetoChart: React.FC<ParetoChartProps> = ({ rule, rank }) => {
   const Y = (v: number) =>
     T + (1 - (v - y0) / Math.max(1, y1 - y0)) * (H - T - B);
 
-  const frontier = rank.rows
+  const frontier = rows
     .filter((r) => r.layer === 1)
     .sort((a, b) => a.cost - b.cost);
 
@@ -71,7 +73,7 @@ const ParetoChart: React.FC<ParetoChartProps> = ({ rule, rank }) => {
   }
 
   // Non-overlapping label placement (matches Prototype/app/views/bench.js)
-  const boxes: Array<[number, number, number, number, string]> = rank.rows.map((p) => [
+  const boxes: Array<[number, number, number, number, string]> = rows.map((p) => [
     X(p.cost) - 6,
     Y(p.score) - 6,
     12,
@@ -79,7 +81,7 @@ const ParetoChart: React.FC<ParetoChartProps> = ({ rule, rank }) => {
     p.modelId,
   ]);
   const labelTargets = [
-    rank.pick,
+    ...rows.filter((r) => r.modelId === rank.pick.modelId),
     ...frontier.filter((r) => r.modelId !== rank.pick.modelId),
   ];
   const placedLabels: Array<{
@@ -153,7 +155,7 @@ const ParetoChart: React.FC<ParetoChartProps> = ({ rule, rank }) => {
         className="front"
         points={frontier.map((r) => `${X(r.cost)},${Y(r.score)}`).join(' ')}
       />
-      {rank.rows.map((r) => {
+      {rows.map((r) => {
         const isPick = r.modelId === rank.pick.modelId;
         const isFront = r.layer === 1;
         return (
@@ -562,7 +564,7 @@ const RouteCategoryDetail: React.FC<RouteCategoryDetailProps> = ({ snapshot, rul
                     className="btn"
                     onClick={() => navigate('#/settings/bench')}
                   >
-                    前往模型评测拉取
+                    去更新评测
                   </button>
                 </div>
               ) : weightEntries.length === 0 ? (
@@ -688,14 +690,14 @@ const RouteCategoryDetail: React.FC<RouteCategoryDetailProps> = ({ snapshot, rul
               <div className="card row" style={{ padding: '12px 14px', marginBottom: 12 }}>
                 <Icon name="info" size="sm" />
                 <span className="grow muted" style={{ fontSize: 13.5 }}>
-                  暂无评测分 — 以下仅列出已登录厂商的真实模型与实时折合费用；拉取官方评测后即可计算帕累托前沿与推荐排行。
+                  暂无评测分
                 </span>
                 <button
                   type="button"
                   className="btn"
                   onClick={() => navigate('#/settings/bench')}
                 >
-                  前往模型评测拉取
+                  去更新评测
                 </button>
               </div>
             )}
@@ -1003,8 +1005,9 @@ export const RouteView: React.FC<RouteViewProps> = ({ snapshot, subSegment }) =>
       models: visibleSnapshotModels,
       benchmarks: snapshot.benchmarks,
       modelPrices: snapshot.modelPrices,
+      settings: snapshot.settings,
     }),
-    [visibleSnapshotModels, snapshot.benchmarks, snapshot.modelPrices],
+    [visibleSnapshotModels, snapshot.benchmarks, snapshot.modelPrices, snapshot.settings],
   );
   const mainModelDef = snapshot.models.find(
     (m) => m.id === snapshot.settings.mainModel,

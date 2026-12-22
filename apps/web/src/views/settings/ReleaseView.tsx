@@ -20,6 +20,9 @@ export interface ReleaseViewProps {
   snapshot: WorkspaceSnapshot;
 }
 
+/** The card shows the first few changes; 看改了什么 has all of them */
+const MAX_CARD_NOTES = 5;
+
 const CHANNEL_LABELS: Record<'stable' | 'beta', string> = {
   stable: '稳定版',
   beta: '每次合并都更新（含预发布）',
@@ -621,7 +624,7 @@ export const ReleaseView: React.FC<ReleaseViewProps> = ({ snapshot }) => {
                   <div className="col grow" style={{ gap: 6 }}>
                     <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
                       <span className="lbl" style={{ flex: 'none', fontWeight: 600 }}>
-                        发现新版本 {releaseTagLabel}
+                        新版本 {releaseTagLabel}
                       </span>
                       {availEntry?.date && (
                         <span className="muted" style={{ fontSize: 13 }}>
@@ -642,49 +645,17 @@ export const ReleaseView: React.FC<ReleaseViewProps> = ({ snapshot }) => {
 
                     {availEntry && availEntry.notes.length > 0 && (
                       <ul className="rel-notes">
-                        {availEntry.notes.map((n, i) => (
+                        {availEntry.notes.slice(0, MAX_CARD_NOTES).map((n, i) => (
                           <li key={i}>{n}</li>
                         ))}
                       </ul>
                     )}
 
-                    {/* Platform asset metadata & SHA-256 badge */}
-                    <div className="row" style={{ gap: 8, flexWrap: 'wrap', marginTop: 2 }}>
-                      {rel.availableHotAssetName && (
-                        <span className="tag add" style={{ fontSize: 12 }}>
-                          增量热更新
-                          {rel.availableHotAssetSize
-                            ? ` · ${formatBytes(rel.availableHotAssetSize)}`
-                            : ''}
-                        </span>
-                      )}
-                      {rel.availableAssetName && (
-                        <span className="tag mono" style={{ fontSize: 12 }}>
-                          {rel.availableAssetName}
-                          {rel.availableAssetSize ? ` · ${formatBytes(rel.availableAssetSize)}` : ''}
-                        </span>
-                      )}
-                      <span
-                        className={`tag ${
-                          rel.availableSha256 || rel.availableHotSha256 ? 'add' : ''
-                        }`}
-                        style={{ fontSize: 12 }}
-                      >
-                        {rel.availableSha256 || rel.availableHotSha256
-                          ? 'SHA-256 校验可用'
-                          : '未附带 SHA256SUMS'}
+                    {!snapshot.settings.release.auto && (
+                      <span className="muted" style={{ fontSize: 13 }}>
+                        自动检查更新已关
                       </span>
-                    </div>
-
-                    <span className="muted" style={{ fontSize: 13 }}>
-                      {!snapshot.settings.release.auto
-                        ? '自动检查更新已关'
-                        : snapshot.settings.release.idle && runningSessions > 0
-                          ? `有 ${runningSessions} 个会话正在运行，结束后自动更新`
-                          : rel.availableHotAssetName
-                            ? '优先增量热更新（秒级无感重启），也可按需下载完整安装包'
-                            : '点击一键下载、校验 SHA-256 并静默安装自动重启'}
-                    </span>
+                    )}
 
                     {(waitingIdleNotice || (snapshot.settings.release.idle && runningSessions > 0)) &&
                       runningSessions > 0 && (
@@ -720,7 +691,7 @@ export const ReleaseView: React.FC<ReleaseViewProps> = ({ snapshot }) => {
                       className="btn primary"
                       onClick={() => void runUpdateNow(false, 'auto')}
                     >
-                      一键更新并重启
+                      更新并重启
                     </button>
                     {rel.availableHotAssetName && rel.availableDownloadUrl && (
                       <button
@@ -739,17 +710,6 @@ export const ReleaseView: React.FC<ReleaseViewProps> = ({ snapshot }) => {
                       >
                         看改了什么
                       </button>
-                    )}
-                    {rel.availableDownloadUrl && (
-                      <a
-                        className="btn ghost"
-                        href={resolveBrowserDownloadUrl(rel.availableDownloadUrl, currentMirror)}
-                        target="_blank"
-                        rel="noreferrer"
-                      >
-                        <Icon name="download" size="sm" />
-                        {mirrorActive ? '镜像下载' : '浏览器下载'}
-                      </a>
                     )}
                   </div>
                 </div>

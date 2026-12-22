@@ -5,7 +5,9 @@ import { MainHeader, ToggleSwitch } from '../../components/Primitives';
 import { useApp } from '../../store/AppContext';
 import {
   benchRankOrder,
+  benchShortSource,
   formatScore,
+  normScore,
   resolveRouteModel,
 } from './pareto';
 import { formatElapsed, useElapsedSeconds } from './useElapsedSeconds';
@@ -28,12 +30,12 @@ const OVERVIEW_DOMAINS: OverviewDomainCol[] = [
   {
     id: 'code',
     label: '编程',
-    benchIds: ['lcb', 'swe', 'swe-bash', 'swe-multilingual', 'mainbot-code', 'code'],
+    benchIds: ['lcb', 'swe', 'swe-bash', 'swe-multilingual', 'arena-code', 'mainbot-code', 'code'],
   },
   {
     id: 'reason',
     label: '推理',
-    benchIds: ['livebench-reasoning', 'gpqa', 'hle', 'mainbot-reason', 'reason'],
+    benchIds: ['livebench-reasoning', 'gpqa', 'hle', 'arena-expert', 'mainbot-reason', 'reason'],
   },
   {
     id: 'front',
@@ -48,22 +50,22 @@ const OVERVIEW_DOMAINS: OverviewDomainCol[] = [
   {
     id: 'data',
     label: '数据',
-    benchIds: ['livebench-data', 'livebench-research', 'simpleqa', 'mainbot-data', 'mainbot-fact', 'data', 'fact'],
+    benchIds: ['livebench-data', 'livebench-research', 'simpleqa', 'arena-fact', 'mainbot-data', 'mainbot-fact', 'data', 'fact'],
   },
   {
     id: 'math',
     label: '数学',
-    benchIds: ['livebench-math', 'math', 'aime', 'mainbot-math'],
+    benchIds: ['livebench-math', 'arena-math', 'math', 'aime', 'mainbot-math'],
   },
   {
     id: 'long',
     label: '长文',
-    benchIds: ['livebench-language', 'mrcr', 'mainbot-long', 'mainbot-text', 'long'],
+    benchIds: ['livebench-language', 'arena-long', 'arena-document', 'mrcr', 'mainbot-long', 'mainbot-text', 'long'],
   },
   {
     id: 'vision',
     label: '视觉',
-    benchIds: ['swe-multimodal', 'mmmu', 'screenspot', 'mainbot-vision', 'vision'],
+    benchIds: ['arena-vision', 'swe-multimodal', 'mmmu', 'screenspot', 'mainbot-vision', 'vision'],
   },
   { id: 'speed', label: '成本', benchIds: [], isCost: true },
 ];
@@ -81,6 +83,12 @@ function formatContextWindow(tokens?: number): string {
     return `${Number.isInteger(m) ? m : m.toFixed(1)}M`;
   }
   return `${Math.round(tokens / 1000)}K`;
+}
+
+function formatWhen(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
 
 function resolveModelAgent(model: ModelDefinition): string {
@@ -140,6 +148,7 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
   const [refreshError, setRefreshError] = useState<string | null>(null);
   const [showHidden, setShowHidden] = useState(false);
   const [unscoredOpen, setUnscoredOpen] = useState(false);
+  const [openModelId, setOpenModelId] = useState<string | null>(null);
   const [activeResearchSessionId, setActiveResearchSessionId] = useState<string | null>(null);
   const [mainBotPending, setMainBotPending] = useState(false);
 
@@ -197,7 +206,7 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
   const hiddenAgents = new Set(snapshot.settings.hiddenAgents ?? []);
   const hiddenModels = new Set(snapshot.settings.hiddenModels ?? []);
 
-  const visibleModels = useMemo(() => {
+  const enabledModels = useMemo(() => {
     if (showHidden) return snapshot.models;
     return snapshot.models.filter((m) => {
       const agent = resolveModelAgent(m);
@@ -207,7 +216,17 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
     });
   }, [snapshot.models, snapshot.settings.hiddenAgents, snapshot.settings.hiddenModels, showHidden]);
 
-  const hiddenCount = snapshot.models.length - visibleModels.length;
+  // Two subscriptions can offer the same model; its scores are the same, so list it once
+  const visibleModels = useMemo(
+    () => enabledModels.filter((m, i) => enabledModels.findIndex((o) => o.name === m.name) === i),
+    [enabledModels],
+  );
+
+  /** Board order among the models on this page */
+  const boardOrder = (bench: ModelBenchmark) =>
+    benchRankOrder(bench).filter((id) => visibleModels.some((m) => m.id === id));
+
+  const hiddenCount = snapshot.models.length - enabledModels.length;
   const hasAnyBenchmarks = Object.keys(snapshot.benchmarks).length > 0;
   const hasModels = visibleModels.length > 0;
   const refreshing = refreshMode !== null;
@@ -290,14 +309,9 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
         changes.push(`${rule.name}: ${prev.modelName} → ${after.modelName}`);
       }
     }
-    const summaryMsg =
-      changes.length > 0
-        ? `评测已更新（${sourcesText}），类别推荐变化：${changes.join('；')}`
-        : res.toast || `评测已更新（${sourcesText}）`;
-    setRefreshSummary(summaryMsg);
-    if (!res.toast) {
-      showToast(summaryMsg);
-    }
+    // The result itself is a toast; the page only keeps what changes the user's routing
+    if (changes.length > 0) setRefreshSummary(`类别推荐变化：${changes.join('；')}`);
+    if (!res.toast) showToast(`评测已更新（${sourcesText}）`);
   };
 
   const commitInlineScore = async () => {
@@ -439,6 +453,43 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
     </div>
   );
 
+  /** Every score one model has, grouped by kind of work, with its place on that board */
+  const renderModelScores = (m: ModelDefinition) => {
+    const groups = domains
+      .map((d) => ({
+        id: d.id,
+        name: d.name,
+        items: [...new Set([...d.benchmarks, d.id])]
+          .map((id) => snapshot.benchmarks[id])
+          .filter((b): b is ModelBenchmark => typeof b?.scores[m.id] === 'number'),
+      }))
+      .filter((g) => g.items.length > 0);
+    if (groups.length === 0) return <span className="muted">公开榜单还没有收录这个模型</span>;
+    return (
+      <div className="bench-all">
+        {groups.map((g) => (
+          <div key={g.id} className="bench-group">
+            <div className="muted">{g.name}</div>
+            {g.items.map((b) => {
+              const order = boardOrder(b);
+              return (
+                <div key={b.id} className="bench-line">
+                  <span className="grow ellipsis" data-tip={b.what || b.name}>
+                    {b.name}
+                  </span>
+                  <span className="muted num">
+                    {order.indexOf(m.id) + 1}/{order.length}
+                  </span>
+                  <span className="num sc">{formatScore(b, b.scores[m.id])}</span>
+                </div>
+              );
+            })}
+          </div>
+        ))}
+      </div>
+    );
+  };
+
   // Render Multi-Domain Matrix (Overview) — strictly ONE single unified benchmark per column!
   const renderOverviewMatrix = () => {
     if (!hasModels) return renderNoModelsCard();
@@ -483,19 +534,19 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
         if (sb === undefined) return -1;
         return sortDir === 'desc' ? sb - sa : sa - sb;
       }
-      const scoreSummary = (mId: string) => {
-        let sum = 0;
-        let count = 0;
-        for (const c of nonCostActiveCols) {
-          const val = getColScore(c, mId);
-          if (val !== undefined) {
-            sum += val;
-            count += 1;
-          }
-        }
-        return count > 0 ? sum / count : -1;
+      const summary = (mId: string) => {
+        const norms = nonCostActiveCols
+          .map((c) => normScore(c.bench ?? undefined, mId))
+          .filter((n): n is number => n !== null);
+        return {
+          covered: norms.length * 2 >= nonCostActiveCols.length,
+          avg: norms.length > 0 ? norms.reduce((x, y) => x + y, 0) / norms.length : -1,
+        };
       };
-      return scoreSummary(b.id) - scoreSummary(a.id);
+      const sa = summary(a.id);
+      const sb = summary(b.id);
+      if (sa.covered !== sb.covered) return sa.covered ? -1 : 1;
+      return sb.avg - sa.avg;
     });
 
     const allBenches = Object.values(snapshot.benchmarks);
@@ -505,20 +556,26 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
     const unscoredModels = sortedModels.filter(
       (m) => !nonCostActiveCols.some((c) => getColScore(c, m.id) !== undefined),
     );
-    const activeOverviewCohorts = Array.from(
-      new Set(
-        nonCostActiveCols
-          .map((c) => c.bench?.cohort || c.bench?.src)
-          .filter((x): x is string => Boolean(x)),
-      ),
-    );
-
     const renderOverviewRow = (m: ModelDefinition, rankIdx: number | null) => {
       const price = snapshot.modelPrices[m.id];
+      const isOpen = openModelId === m.id;
+      const columnCount = activeOverviewCols.length + (rankIdx !== null ? 2 : 1);
       return (
-        <tr key={m.id} className={rankIdx === 0 ? 'top' : ''}>
+        <React.Fragment key={m.id}>
+        <tr className={rankIdx === 0 ? 'top' : ''}>
           {rankIdx !== null && <td className="rk num">{rankIdx + 1}</td>}
-          <td className="bm">{m.name}</td>
+          <td className="bm">
+            <button
+              type="button"
+              className="bench-model"
+              aria-expanded={isOpen}
+              data-tip={m.name}
+              onClick={() => setOpenModelId(isOpen ? null : m.id)}
+            >
+              <Icon name={isOpen ? 'down' : 'right'} size="xs" />
+              <span className="ellipsis">{m.name}</span>
+            </button>
+          </td>
           {activeOverviewCols.map((col) => {
             if (col.isCost) {
               return (
@@ -550,7 +607,7 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
                 style={{ cursor: 'pointer' }}
                 data-tip={
                   col.bench && score !== undefined
-                    ? `${col.bench.name} · 同榜口径：${col.bench.cohort || col.bench.src}${col.bench.fetchedAt ? ` (${col.bench.fetchedAt})` : ''} · 点击编辑`
+                    ? `${col.bench.name} · 同榜口径：${col.bench.cohort || col.bench.src}${col.bench.fetchedAt ? ` (${formatWhen(col.bench.fetchedAt)})` : ''} · 点击编辑`
                     : `点击手动录入「${col.label}」分数 (0-100)`
                 }
                 onClick={() => {
@@ -576,6 +633,12 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
             );
           })}
         </tr>
+        {isOpen && (
+          <tr className="bench-detail">
+            <td colSpan={columnCount}>{renderModelScores(m)}</td>
+          </tr>
+        )}
+        </React.Fragment>
       );
     };
 
@@ -585,26 +648,13 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
           <div className="card row" style={{ padding: '12px 14px', marginBottom: 12 }}>
             <Icon name="info" size="sm" />
             <span className="grow muted" style={{ fontSize: 13.5 }}>
-              尚未拉取官方评测。点右上角「更新评测」从 SWE-bench / LiveBench / OpenRouter 拉取，或点「主 Bot 联网补全」，也可点击下方任意模型手动录入。
+              还没有评测分数，点右上角「更新评测」获取。
             </span>
-          </div>
-        )}
-
-        {activeOverviewCohorts.length > 0 && (
-          <div className="row" style={{ gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
-            <span className="muted" style={{ fontSize: 12.5 }}>
-              同榜口径：
-            </span>
-            {activeOverviewCohorts.map((c) => (
-              <span key={c} className="tag" style={{ fontSize: 12 }}>
-                {c}
-              </span>
-            ))}
           </div>
         )}
 
         <div className="card table-scroll">
-          <table className="bench-table rank-table">
+          <table className="bench-table rank-table bench-fit">
             <thead>
               <tr>
                 <th className="rk">#</th>
@@ -621,7 +671,7 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
                     </button>
                     {col.bench && (
                       <div className="wt" style={{ fontSize: 11, marginTop: 2 }}>
-                        {col.bench.cohort || col.bench.name}
+                        {benchShortSource(col.bench)}
                       </div>
                     )}
                   </th>
@@ -678,10 +728,6 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
           </div>
         )}
 
-        <div className="muted" style={{ marginTop: 8, fontSize: 12.5 }}>
-          提示：点击表格中任意分数单元格或「—」即可行内手动录入（0–100，Enter 保存，留空清除，Esc 取消）。
-        </div>
-
         {allBenches.length > 0 && (
           <div className="rows" style={{ marginTop: 12 }}>
             {allBenches.map((b) => {
@@ -697,7 +743,7 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
                       {b.verified && <span className="tag add">已校验</span>}
                       {b.fetchedAt && (
                         <span className="muted num" style={{ fontSize: 12 }}>
-                          {b.fetchedAt}
+                          {formatWhen(b.fetchedAt)}
                         </span>
                       )}
                     </div>
@@ -866,7 +912,7 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
 
     const rankMaps = new Map<string, string[]>();
     for (const b of benches) {
-      rankMaps.set(b.id, benchRankOrder(b));
+      rankMaps.set(b.id, boardOrder(b));
     }
 
     const modelsSorted = visibleModels.slice().sort((a, b) => {
@@ -882,13 +928,16 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
         return sortDir === 'desc' ? vb - va : va - vb;
       }
       if (benches.length === 0) return 0;
-      const rankSum = (modelId: string) =>
-        benches.reduce((acc, bench) => {
-          const ord = rankMaps.get(bench.id) ?? [];
-          const idx = ord.indexOf(modelId);
-          return acc + (idx === -1 ? visibleModels.length + 5 : idx);
-        }, 0);
-      return rankSum(a.id) - rankSum(b.id);
+      // Average place on the boards that list the model; a board without it neither helps nor hurts
+      const standing = (modelId: string) => {
+        const places = benches.flatMap((bench) => {
+          const order = rankMaps.get(bench.id) ?? [];
+          const idx = order.indexOf(modelId);
+          return idx === -1 ? [] : [idx / Math.max(1, order.length - 1)];
+        });
+        return places.length > 0 ? places.reduce((x, y) => x + y, 0) / places.length : 2;
+      };
+      return standing(a.id) - standing(b.id);
     });
 
     const usesForModel = (modelId: string): string[] => {
@@ -912,10 +961,6 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
       );
     const scoredDomainModels = modelsSorted.filter((m) => hasDomainScore(m.id));
     const unscoredDomainModels = modelsSorted.filter((m) => !hasDomainScore(m.id));
-    const domainCohorts = Array.from(
-      new Set(benches.map((b) => b.cohort || b.src).filter(Boolean)),
-    );
-
     const renderDomainRow = (m: ModelDefinition, rankIdx: number | null) => {
       const uses = usesForModel(m.id);
       return (
@@ -999,21 +1044,10 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
           <div className="card row" style={{ padding: '12px 14px', marginBottom: 12 }}>
             <Icon name="info" size="sm" />
             <span className="grow muted" style={{ fontSize: 13.5 }}>
-              「{activeDom.name}」暂未拉取到官方评测分数。可点「主 Bot 联网补全」检索官方成绩，或展开下方模型手动录入。
+              {hasAnyBenchmarks
+                ? `你在用的模型还没有「${activeDom.name}」的公开成绩`
+                : '还没有评测分数，点右上角「更新评测」获取。'}
             </span>
-          </div>
-        )}
-
-        {domainCohorts.length > 0 && (
-          <div className="row" style={{ gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
-            <span className="muted" style={{ fontSize: 12.5 }}>
-              同榜口径：
-            </span>
-            {domainCohorts.map((c) => (
-              <span key={c} className="tag" style={{ fontSize: 12 }}>
-                {c}
-              </span>
-            ))}
           </div>
         )}
 
@@ -1098,10 +1132,6 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
           </div>
         )}
 
-        <div className="muted" style={{ marginTop: 8, fontSize: 12.5 }}>
-          点击任意分数或「—」可手动录入或修改（0–100，Enter 保存，留空清除，Esc 取消）。
-        </div>
-
         {benches.length > 0 && (
           <div className="rows" style={{ marginTop: 12 }}>
             {benches.map((b) => {
@@ -1117,7 +1147,7 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
                       {b.verified && <span className="tag add">官方校验</span>}
                       {b.fetchedAt && (
                         <span className="muted num" style={{ fontSize: 12.5 }}>
-                          拉取于 {b.fetchedAt}
+                          拉取于 {formatWhen(b.fetchedAt)}
                         </span>
                       )}
                     </div>
@@ -1160,7 +1190,7 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
           <>
             <span className="muted" style={{ fontSize: 13 }}>
               {snapshot.settings.benchmarks.updatedAt
-                ? `${snapshot.settings.benchmarks.updatedAt} 更新`
+                ? `${formatWhen(snapshot.settings.benchmarks.updatedAt)} 更新`
                 : '尚未拉取'}
             </span>
             <button
@@ -1181,7 +1211,7 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
                 </>
               )}
             </button>
-            <button
+            {snapshot.settings.benchmarks.sources.mainbot !== false && <button
               type="button"
               className="btn primary"
               disabled={refreshing || isMainBotRunning}
@@ -1198,13 +1228,13 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
                   主 Bot 联网补全
                 </>
               )}
-            </button>
+            </button>}
           </>
         }
       />
 
       <div className="main-body scroll">
-        <div className="page narrow" style={{ paddingTop: 0 }}>
+        <div className="page" style={{ paddingTop: 0 }}>
           {(isMainBotRunning || activeResearchSession) && (
             <div
               className="card row"
@@ -1422,7 +1452,7 @@ export const BenchView: React.FC<BenchViewProps> = ({ snapshot, domainId }) => {
                   </span>
                   <span className="grow muted ellipsis">{src.description}</span>
                   <ToggleSwitch
-                    checked={Boolean(snapshot.settings.benchmarks.sources[src.id])}
+                    checked={snapshot.settings.benchmarks.sources[src.id] !== false}
                     ariaLabel={src.name}
                     onChange={(next) => void toggleSource(src.id, next)}
                   />

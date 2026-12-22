@@ -3,6 +3,7 @@ import { DEFAULT_ORCHESTRATION_GUIDE } from '@dynamic/protocol';
 import { apiClient } from '../../api/client';
 import { GitHubRepoPicker } from '../../components/GitHubRepoPicker';
 import { Icon } from '../../components/Icons';
+import { MarkdownText } from '../../components/MarkdownText';
 import { ModalShell, StatusBadge } from '../../components/Primitives';
 import { registerModal } from '../registry';
 import type { AppContextValue, ModalState } from '../../types/view-context';
@@ -307,6 +308,7 @@ const ReleaseNotesModalBody: React.FC<{ modal: ModalState; ctx: AppContextValue 
 }) => {
   const ver = String(modal.data?.ver ?? modal.data?.id ?? '');
   const rel = ctx.snapshot?.release.releases.find((r) => r.ver === ver);
+  const repo = ctx.snapshot?.release.repo || 'A1mL3ssNoob/Dynamicode';
   if (!rel) {
     return (
       <ModalShell open title={`v${ver}`} onClose={ctx.closeModal}>
@@ -326,26 +328,23 @@ const ReleaseNotesModalBody: React.FC<{ modal: ModalState; ctx: AppContextValue 
         </button>
       }
     >
-      <ul className="rel-notes">
-        {rel.notes.map((n, idx) => (
-          <li key={idx}>{n}</li>
-        ))}
-      </ul>
+      <MarkdownText text={rel.body ?? rel.notes.map((n) => `- ${n}`).join('\n')} />
       {rel.prs.length > 0 && (
         <div className="col" style={{ gap: 6, marginTop: 12 }}>
           {rel.prs.map((prNum) => (
-            <button
+            <a
               key={prNum}
-              type="button"
               className="item"
-              onClick={() => ctx.showToast(`已在浏览器打开 PR #${prNum}`)}
+              href={`https://github.com/${repo}/pull/${prNum}`}
+              target="_blank"
+              rel="noreferrer"
             >
               <span className="ic">
                 <Icon name="pr" size="sm" />
               </span>
               <span className="grow">PR #{prNum}</span>
               <Icon name="external" size="xs" />
-            </button>
+            </a>
           ))}
         </div>
       )}

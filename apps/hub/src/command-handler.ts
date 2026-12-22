@@ -3,7 +3,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DefaultIntegrationsGateway } from '@dynamic/integrations';
-import { DEFAULT_RELEASE_REPO, evaluateMergeGate } from '@dynamic/integrations';
+import {
+  DEFAULT_RELEASE_REPO,
+  evaluateMergeGate,
+  resolveRunningBuildTag,
+} from '@dynamic/integrations';
 import type { KernelHost } from '@dynamic/kernel';
 import {
   buildHandoffPacket,
@@ -3742,6 +3746,7 @@ export class CommandHandler {
         const fetched = await fetchLiveBenchmarks(visibleModels, {
           fetchImpl: this.fetchImpl,
           existingBenchmarks: snapshot.benchmarks,
+          sources: snapshot.settings.benchmarks.sources,
         });
 
         if (fetched.sourcesSucceeded.length > 0) {
@@ -3784,7 +3789,7 @@ export class CommandHandler {
             (sum, b) => sum + Object.keys(b.scores).length,
             0,
           );
-          const baseMsg = `已从 ${fetched.sourcesSucceeded.join(' 与 ')} 拉取真实数据，匹配 ${benchCount} 项评测（${matchedScores} 条已验证分数）；未收录项留空`;
+          const baseMsg = `评测已更新：${benchCount} 项，共 ${matchedScores} 条分数`;
           const summary =
             fetched.errors.length > 0
               ? `${baseMsg}（部分来源失败：${fetched.errors.join('；')}）`
@@ -4442,8 +4447,7 @@ export class CommandHandler {
           snapshot.release.repo ??
           process.env.DYNAMIC_RELEASE_REPO ??
           DEFAULT_RELEASE_REPO;
-        const currentBuildTag =
-          asString(payload.buildTag) ?? process.env.DYNAMIC_BUILD_TAG ?? undefined;
+        const currentBuildTag = resolveRunningBuildTag(this.env, asString(payload.buildTag));
 
         await this.kernel.commitEvent(
           {
@@ -4575,7 +4579,7 @@ export class CommandHandler {
             {
               repo,
               token: asString(payload.token),
-              currentBuildTag: asString(payload.buildTag) ?? this.env.DYNAMIC_BUILD_TAG,
+              currentBuildTag: resolveRunningBuildTag(this.env, asString(payload.buildTag)),
             },
           );
           await this.kernel.commitEvent(

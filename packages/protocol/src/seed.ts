@@ -11,7 +11,7 @@ import type {
 } from './domain.js';
 
 export const PROTOCOL_SCHEMA_VERSION = 1;
-export const DYNAMICODE_VERSION = '0.1.11';
+export const DYNAMICODE_VERSION = '0.1.12';
 
 export const DEFAULT_ORCHESTRATION_GUIDE = `一、分工
 · 权重由主 Bot 写：每类工作看哪几项评测、各占多少。
@@ -53,21 +53,30 @@ const BENCHMARK_DOMAINS: BenchmarkDomain[] = [
   {
     id: 'code',
     name: '写代码',
-    benchmarks: ['swe', 'swe-bash', 'swe-multilingual', 'swe-lite', 'lcb', 'tb', 'mainbot-code'],
+    benchmarks: ['swe', 'swe-bash', 'swe-multilingual', 'swe-lite', 'lcb', 'arena-code', 'tb', 'mainbot-code'],
   },
   { id: 'front', name: '前端与界面', benchmarks: ['livebench-design', 'webdev', 'mainbot-front'] },
-  { id: 'vision', name: '视觉', benchmarks: ['swe-multimodal', 'mmmu', 'screenspot', 'mainbot-vision'] },
+  { id: 'vision', name: '视觉', benchmarks: ['arena-vision', 'swe-multimodal', 'mmmu', 'screenspot', 'mainbot-vision'] },
   {
     id: 'reason',
     name: '推理与数学',
-    benchmarks: ['livebench-reasoning', 'livebench-math', 'gpqa', 'hle', 'mainbot-reason', 'mainbot-math'],
+    benchmarks: [
+      'livebench-reasoning',
+      'livebench-math',
+      'arena-expert',
+      'arena-math',
+      'gpqa',
+      'hle',
+      'mainbot-reason',
+      'mainbot-math',
+    ],
   },
   { id: 'agent', name: 'Agent 与工具', benchmarks: ['livebench-agent', 'tau', 'osworld', 'browse', 'mainbot-agent'] },
-  { id: 'long', name: '语言与长文', benchmarks: ['livebench-language', 'mrcr', 'mainbot-long', 'mainbot-text'] },
+  { id: 'long', name: '语言与长文', benchmarks: ['livebench-language', 'arena-long', 'arena-document', 'mrcr', 'mainbot-long', 'mainbot-text'] },
   {
     id: 'fact',
     name: '事实与数据',
-    benchmarks: ['livebench-research', 'livebench-data', 'simpleqa', 'mainbot-fact', 'mainbot-data'],
+    benchmarks: ['livebench-research', 'livebench-data', 'arena-fact', 'simpleqa', 'mainbot-fact', 'mainbot-data'],
   },
   { id: 'speed', name: '速度与价格', benchmarks: [] },
 ];
@@ -82,6 +91,11 @@ const BENCHMARK_SOURCES: BenchmarkSource[] = [
     id: 'livebench',
     name: 'LiveBench',
     description: 'https://livebench.ai/ · 防污染月度多领域基准评测',
+  },
+  {
+    id: 'lmarena',
+    name: 'LMArena',
+    description: 'https://lmarena.ai/ · 真人盲评，含视觉、数学与长输入',
   },
   {
     id: 'openrouter',
@@ -123,6 +137,41 @@ const DEFAULT_BOT_CONTEXT = {
   isolateOtherProjects: true,
 };
 
+/**
+ * What each kind of work is judged by. Only benchmarks the app really fetches belong here, mostly
+ * from one board (LiveBench) so models are compared like for like.
+ */
+export const DEFAULT_ROUTING_WEIGHTS: Record<string, Record<string, number>> = {
+  backend: { lcb: 70, 'livebench-agent': 30 },
+  front: { 'livebench-design': 70, lcb: 30 },
+  debug: { 'livebench-agent': 60, lcb: 40 },
+  vision: { 'arena-vision': 100 },
+  research: { 'livebench-research': 60, 'livebench-data': 20, 'arena-long': 20 },
+};
+
+/** Presets up to v0.1.11: they named benchmarks no source delivers */
+const LEGACY_ROUTING_WEIGHTS: Record<string, Record<string, number>> = {
+  backend: { swe: 50, lcb: 30, tb: 20 },
+  front: { webdev: 60, screenspot: 20, swe: 20 },
+  debug: { tb: 60, swe: 40 },
+  vision: { mmmu: 50, screenspot: 50 },
+  research: { browse: 40, mrcr: 35, simpleqa: 25 },
+};
+
+/** Empty weights or an untouched old preset become the current default; the user's own stay. */
+export function upgradeRoutingWeights(
+  ruleId: string,
+  weights: Record<string, number>,
+): Record<string, number> {
+  const current = DEFAULT_ROUTING_WEIGHTS[ruleId];
+  if (!current) return weights;
+  const legacy = LEGACY_ROUTING_WEIGHTS[ruleId];
+  const keys = Object.keys(weights);
+  const isLegacy =
+    keys.length === Object.keys(legacy).length && keys.every((k) => weights[k] === legacy[k]);
+  return keys.length === 0 || isLegacy ? { ...current } : weights;
+}
+
 function buildDefaultRoutingRules(): Record<string, RoutingRule> {
   return {
     backend: {
@@ -131,7 +180,7 @@ function buildDefaultRoutingRules(): Record<string, RoutingRule> {
       strategy: 'strongest',
       tolerancePct: 10,
       manualModel: 'auto',
-      weights: {},
+      weights: { ...DEFAULT_ROUTING_WEIGHTS.backend },
       typicalTokensK: [200, 30],
     },
     front: {
@@ -140,7 +189,7 @@ function buildDefaultRoutingRules(): Record<string, RoutingRule> {
       strategy: 'strongest',
       tolerancePct: 10,
       manualModel: 'auto',
-      weights: {},
+      weights: { ...DEFAULT_ROUTING_WEIGHTS.front },
       typicalTokensK: [100, 30],
     },
     debug: {
@@ -149,7 +198,7 @@ function buildDefaultRoutingRules(): Record<string, RoutingRule> {
       strategy: 'strongest',
       tolerancePct: 10,
       manualModel: 'auto',
-      weights: {},
+      weights: { ...DEFAULT_ROUTING_WEIGHTS.debug },
       typicalTokensK: [200, 10],
     },
     vision: {
@@ -158,7 +207,7 @@ function buildDefaultRoutingRules(): Record<string, RoutingRule> {
       strategy: 'strongest',
       tolerancePct: 10,
       manualModel: 'auto',
-      weights: {},
+      weights: { ...DEFAULT_ROUTING_WEIGHTS.vision },
       typicalTokensK: [50, 10],
     },
     research: {
@@ -167,7 +216,7 @@ function buildDefaultRoutingRules(): Record<string, RoutingRule> {
       strategy: 'balanced',
       tolerancePct: 10,
       manualModel: 'auto',
-      weights: {},
+      weights: { ...DEFAULT_ROUTING_WEIGHTS.research },
       typicalTokensK: [1000, 30],
     },
   };
@@ -246,6 +295,7 @@ function buildDefaultSettings(): AppSettings {
       sources: {
         swebench: true,
         livebench: true,
+        lmarena: true,
         openrouter: true,
         mainbot: true,
       },

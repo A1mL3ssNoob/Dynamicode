@@ -1,5 +1,6 @@
 import {
   DEFAULT_ORCHESTRATION_GUIDE,
+  upgradeRoutingWeights,
   calculateRequestCost,
   createInitialWorkspaceState,
   type AppSettings,
@@ -2601,7 +2602,10 @@ function applyEventInPlace(
         const effort = sanitizeReasoningEffort(payload.effort);
         if (effort !== undefined) existing.effort = effort;
         if (payload.weights && typeof payload.weights === 'object') {
-          existing.weights = structuredClone(payload.weights as Record<string, number>);
+          existing.weights = upgradeRoutingWeights(
+            routeId,
+            structuredClone(payload.weights as Record<string, number>),
+          );
         }
         if (
           Array.isArray(payload.typicalTokensK) &&
