@@ -955,6 +955,26 @@ function applyEventInPlace(
       break;
     }
 
+    case 'thread.deleted': {
+      const id = event.entityId;
+      state.threads = state.threads.filter((t) => t.id !== id);
+      delete state.timelines[id];
+      delete state.dispatchBriefs[id];
+      delete state.handoffs[id];
+      for (const session of state.sessions) {
+        if (session.thread === id) delete state.transcripts[session.id];
+      }
+      state.sessions = state.sessions.filter((s) => s.thread !== id);
+      state.asks = state.asks.filter((a) => a.task !== id);
+      // The task itself is the user's: it goes back to the board
+      for (const issue of state.issues) {
+        if (issue.thread !== id) continue;
+        delete issue.thread;
+        if (issue.status === 'progress') issue.status = 'todo';
+      }
+      break;
+    }
+
     /* ========================================================================
      * Session
      * ====================================================================== */

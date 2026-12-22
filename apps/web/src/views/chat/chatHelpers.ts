@@ -103,6 +103,7 @@ export interface ChatUiState {
   loginOpening: Record<string, boolean>;
   threadFilter: 'run' | 'all';
   showArchivedChat: boolean;
+  showArchivedThreads: boolean;
   renamingChannelId: string | null;
   typingChannelId: string | null;
   botMemTab: 'all' | BotMemoryKind;
@@ -117,6 +118,7 @@ let chatUiState: ChatUiState = {
   loginOpening: {},
   threadFilter: 'run',
   showArchivedChat: false,
+  showArchivedThreads: false,
   renamingChannelId: null,
   typingChannelId: null,
   botMemTab: 'all',
@@ -234,7 +236,11 @@ export function getAskResolvedText(ask: AskCard, snapshot: WorkspaceSnapshot): s
 }
 
 export function getPendingAsks(snapshot: WorkspaceSnapshot): AskCard[] {
-  return snapshot.asks.filter((a) => isAskPending(a, snapshot));
+  // A thread the user stopped or archived no longer waits for them
+  const idle = new Set(
+    snapshot.threads.filter((t) => t.archived || t.status === 'pause').map((t) => t.id),
+  );
+  return snapshot.asks.filter((a) => isAskPending(a, snapshot) && !(a.task && idle.has(a.task)));
 }
 
 export function getAsksOf(entityId: string, snapshot: WorkspaceSnapshot): AskCard[] {
@@ -340,6 +346,19 @@ export function getMergeGate(
 
 /* ----------------------------------------------------- Thread display */
 
+/** Still working, or waiting for the user before it can go on */
+export function isThreadLive(thread: Thread): boolean {
+  return thread.status === 'run' || thread.status === 'wait';
+}
+
+/** Why a thread failed, in plain words. Older records hold internal wording. */
+export function plainFailure(raw: string): string {
+  const text = raw.replace(/^(执行受阻|没跑完)[：:]\s*/, '').trim();
+  const ms = /超时[（(](\d+)ms[）)]/.exec(text);
+  const secs = ms ? Math.round(Number(ms[1]) / 1000) : /已静默 (\d+)s/.exec(text)?.[1];
+  return `没跑完：${secs ? `${secs} 秒没有响应` : text}`;
+}
+
 export function getTimelineFor(
   thread: Thread | undefined,
   snapshot: WorkspaceSnapshot,
@@ -417,9 +436,13 @@ export function getThreadNow(
   if (!t) return '';
   const w = getWaitLabel(threadId, snapshot);
   if (w) return w;
-  if (t.status === 'pause') return '已暂停';
+  if (t.status === 'pause') return '已停止';
   if (t.status === 'done') return t.pr ? `已合并 PR #${t.pr}` : '已完成';
   const tl = getTimelineFor(t, snapshot, getModelName).filter((x) => !x.ask);
+  if (t.status === 'fail') {
+    const why = tl.filter((x) => x.bad).pop()?.title;
+    return why ? plainFailure(why) : '没跑完';
+  }
   const last = tl[tl.length - 1];
   return last?.title ?? '';
 }
@@ -427,10 +450,10 @@ export function getThreadNow(
 export function getThreadDot(
   threadId: string,
   snapshot: WorkspaceSnapshot,
-): 'run' | 'wait' | 'done' | 'pause' {
+): 'run' | 'wait' | 'done' | 'pause' | 'fail' {
   const t = getThreadById(threadId, snapshot);
-  if (!t) return 'run';
-  if (t.status === 'pause') return 'pause';
+  if (!t || t.status === 'pause') return 'pause';
+  if (t.status === 'fail') return 'fail';
   if (getWaitLabel(threadId, snapshot)) return 'wait';
   if (t.status === 'done') return 'done';
   return 'run';

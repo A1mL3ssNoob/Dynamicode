@@ -2053,7 +2053,7 @@ describe('@dynamic/hub integration', () => {
       payload: { prompt: 'silent-hang', provider: 'claude' },
     });
     expect(silentRes.ok).toBe(false);
-    expect(silentRes.error).toMatch(/无输出响应|timed out/i);
+    expect(silentRes.error).toMatch(/秒没有响应/);
 
     workerWs.close();
     webWs.close();
@@ -3240,5 +3240,151 @@ describe('@dynamic/hub integration', () => {
 
     workerWs.close();
     webWs.close();
+  });
+
+  it('v0.1.13: a thread can be stopped, retried, archived and deleted, whatever state it got stuck in', async () => {
+    const hub = await startTestHub({ autoDispatchJobs: true });
+    await hub.syncLiveCatalog(true);
+    const device: DeviceNode = {
+      id: 'worker-threads',
+      name: 'Threads Worker',
+      role: 'Worker',
+      icon: 'monitor',
+      os: 'windows',
+      osVersion: 'Windows 11',
+      arch: 'x64',
+      status: 'online',
+      cpu: 10,
+      mem: [8, 32],
+      disk: [100, 512],
+      uptime: '1h',
+      latency: '2ms',
+      capabilities: ['Git'],
+      tools: ['git', 'claude'],
+      cliProviders: ['claude'],
+      cliAccounts: CLAUDE_AUTH_ACCOUNTS,
+      repos: [],
+      tailscaleIp: '100.64.0.88',
+    };
+    const until = async (what: string, ok: () => boolean) => {
+      const deadline = Date.now() + 3000;
+      while (!ok()) {
+        if (Date.now() > deadline) throw new Error(`Timed out: ${what}`);
+        await new Promise((r) => setTimeout(r, 15));
+      }
+    };
+
+    // Answers the Main Bot, holds every thread job open
+    const workerWs = new WebSocket(hub.workerWsUrl);
+    await waitForWsOpen(workerWs);
+    const held: Array<{ id: string; sessionId: string; model?: string; prompt?: string }> = [];
+    const cancelled: string[] = [];
+    const reply = (jobId: string, text: string) =>
+      workerWs.send(
+        JSON.stringify({
+          type: 'ws:worker.result',
+          result: { jobId, deviceId: device.id, ok: true, data: { text }, durationMs: 5 },
+        }),
+      );
+    workerWs.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString('utf8'));
+      if (msg.type === 'ws:worker.cancel') cancelled.push(msg.jobId);
+      if (msg.type !== 'ws:worker.job') return;
+      const { id, sessionId, payload } = msg.job;
+      if (sessionId === 'main') {
+        reply(
+          id,
+          '好。\n<dispatch_thread>{"title":"改按钮","category":"front","prompt":"把按钮改小","summary":["改按钮"]}</dispatch_thread>',
+        );
+      } else {
+        held.push({ id, sessionId, model: payload.model, prompt: payload.prompt });
+      }
+    });
+    workerWs.send(JSON.stringify({ type: 'ws:worker.register', device }));
+    await until('worker online', () =>
+      hub.kernel.getSnapshot().devices.some((d) => d.id === device.id && d.status === 'online'),
+    );
+
+    const cmd = async (type: string, payload: Record<string, unknown>) =>
+      (
+        await postJson<{ ok: boolean; error?: string; snapshot: WorkspaceSnapshot }>(
+          hub.url,
+          '/api/commands',
+          { type, payload },
+        )
+      ).data;
+    const thread = (id: string) => hub.kernel.getSnapshot().threads.find((t) => t.id === id);
+
+    // 1. Stop a thread the Main Bot opened: the job ends, and its result does not turn it into a failure
+    await cmd('chat.send', { channelId: 'main', text: '按钮改小一点' });
+    await until('thread job', () => held.length === 1);
+    const first = hub.kernel.getSnapshot().threads[0];
+    expect(first.status).toBe('run');
+    expect((await cmd('thread.stop', { id: first.id })).ok).toBe(true);
+    await until('job cancelled', () => cancelled.includes(held[0].id));
+    await new Promise((r) => setTimeout(r, 60));
+    expect(thread(first.id)?.status).toBe('pause');
+    expect(
+      hub.kernel.getSnapshot().sessions.find((s) => s.id === first.sessions[0])?.state,
+    ).toBe('已停止');
+    expect(
+      (hub.kernel.getSnapshot().chatMessages.main ?? []).some(
+        (m) => m.k === 'bot' && m.text.includes('执行遇到问题'),
+      ),
+    ).toBe(false);
+
+    // 2. A thread left failed by an old build, on a model that no longer exists: retry moves it to a real one
+    const actor = { kind: 'system' as const, id: 'test', name: 'test' };
+    await hub.kernel.commitEvent({
+      type: 'thread.created',
+      actor,
+      entityType: 'thread',
+      entityId: 'T-90',
+      payload: {
+        thread: {
+          id: 'T-90',
+          title: '这么快',
+          status: 'fail',
+          model: 'google/gone',
+          device: 'old-pc',
+          sessions: ['S-90'],
+        },
+        brief: { taskId: 'T-90', quote: '这么快', reason: '', summary: [] },
+      },
+    });
+    await hub.kernel.commitEvent({
+      type: 'session.created',
+      actor,
+      entityType: 'session',
+      entityId: 'S-90',
+      payload: {
+        session: { id: 'S-90', thread: 'T-90', model: 'google/gone', device: 'old-pc', status: 'fail' },
+      },
+    });
+    expect((await cmd('thread.retry', { id: 'T-90' })).ok).toBe(true);
+    await until('retry job', () => held.length === 2);
+    expect(held[1]).toMatchObject({ sessionId: 'S-90', prompt: '这么快' });
+    expect(hub.kernel.getSnapshot().models.some((m) => m.id === held[1].model)).toBe(true);
+    expect(thread('T-90')).toMatchObject({ status: 'run', device: device.id });
+    expect((await cmd('thread.retry', { id: 'T-90' })).ok).toBe(false);
+
+    // 3. Archiving stops it first and can be undone
+    await cmd('thread.archive', { id: 'T-90' });
+    await until('archived job cancelled', () => cancelled.includes(held[1].id));
+    expect(thread('T-90')).toMatchObject({ archived: true, status: 'pause' });
+    await cmd('thread.archive', { id: 'T-90', archived: false });
+    expect(thread('T-90')?.archived).toBe(false);
+
+    // 4. Deleting takes its sessions along and gives the task back to the board
+    await cmd('thread.delete', { id: first.id });
+    await cmd('thread.delete', { id: 'T-90' });
+    const end = hub.kernel.getSnapshot();
+    expect(end.threads).toHaveLength(0);
+    expect(end.sessions.some((s) => s.thread)).toBe(false);
+    expect(end.timelines[first.id]).toBeUndefined();
+    expect(end.issues[0]).toMatchObject({ title: '改按钮', status: 'todo' });
+    expect(end.issues[0].thread).toBeUndefined();
+
+    workerWs.close();
   });
 });

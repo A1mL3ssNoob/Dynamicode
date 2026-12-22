@@ -196,6 +196,11 @@ jobs:
           DYNAMIC_BUILD_TAG: ${{ steps.build_tag.outputs.tag }}
         run: pnpm --dir apps/desktop exec tauri build --ci --no-sign --bundles ${{ github.event_name == 'pull_request' && matrix.pr_bundles || matrix.full_bundles }}
 
+      - name: Test desktop shell (hot updates must change the window's pages)
+        if: runner.os == 'Linux'
+        working-directory: apps/desktop/src-tauri
+        run: cargo test --release --features tauri/custom-protocol --lib
+
       - name: Upload desktop installers
         uses: actions/upload-artifact@v4
         with:

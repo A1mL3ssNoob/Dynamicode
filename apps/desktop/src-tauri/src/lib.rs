@@ -1,3 +1,5 @@
+mod hot_assets;
+
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{Read, Write};
@@ -179,7 +181,7 @@ fn save_mode_config(home_dir: &Path, cfg: &DesktopModeConfig) -> Result<(), Stri
         .map_err(|e| format!("Failed to write desktop-mode.json: {e}"))
 }
 
-fn parse_semver_core(raw: &str) -> Option<(u64, u64, u64)> {
+pub(crate) fn parse_semver_core(raw: &str) -> Option<(u64, u64, u64)> {
     let trimmed = raw.trim().trim_start_matches('v').trim_start_matches('V');
     let core = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
     let mut parts = core.split('.');
@@ -189,7 +191,7 @@ fn parse_semver_core(raw: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
-fn semver_gte(actual: &str, minimum: &str) -> bool {
+pub(crate) fn semver_gte(actual: &str, minimum: &str) -> bool {
     match (parse_semver_core(actual), parse_semver_core(minimum)) {
         (Some(a), Some(m)) => a >= m,
         _ => actual.trim() == minimum.trim(),
@@ -1053,6 +1055,9 @@ pub fn run() {
     let home_dir = resolve_dynamic_home(&channel);
     let mode_config = load_mode_config(&home_dir, default_port);
 
+    let mut context = tauri::generate_context!();
+    hot_assets::install(&mut context, home_dir.clone());
+
     let daemon_state = DaemonState {
         inner: Mutex::new(DaemonInner {
             #[cfg(desktop)]
@@ -1142,7 +1147,7 @@ pub fn run() {
             }
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building Dynamicode desktop shell");
 
     app.run(|app_handle, event| {

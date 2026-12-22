@@ -547,6 +547,12 @@ export class RouterBotV1Engine implements OrchestratorEngine {
       chunks.push({ kind: 'error', message: result.error });
     }
 
+    // The user stopped, archived or deleted the thread meanwhile: a late result must not change that
+    const current = params.ctx.contextStore
+      .getSnapshot()
+      .threads.find((t) => t.id === params.threadId);
+    if (!current || current.archived || current.status === 'pause') return;
+
     let hasError = !result.ok;
     let errorMessage = result.error ?? '';
 

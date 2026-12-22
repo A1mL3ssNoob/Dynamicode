@@ -987,7 +987,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const models = snapshot?.models ?? [];
 
   const getModelName = useCallback(
-    (id: string) => models.find((m) => m.id === id)?.name ?? id,
+    (id: string) => {
+      // Old records can name a model by an id the catalog no longer uses
+      const bare = id.split('/').pop() ?? id;
+      return (
+        models.find((m) => m.id === id) ?? models.find((m) => m.id.split('/').pop() === bare)
+      )?.name ?? bare;
+    },
     [models],
   );
 

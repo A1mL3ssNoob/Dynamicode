@@ -10,6 +10,7 @@ import {
   getThreadNow,
   getThreadWho,
   getWaitLabel,
+  isThreadLive,
   patchChatUiState,
   useChatUiState,
 } from './chatHelpers';
@@ -18,16 +19,27 @@ const ThreadRow: React.FC<{ thread: Thread; snapshot: WorkspaceSnapshot }> = ({
   thread,
   snapshot,
 }) => {
-  const { navigate, getModelName } = useApp();
+  const { navigate, getModelName, openMenu } = useApp();
   const dot = getThreadDot(thread.id, snapshot);
   const nowText = getThreadNow(thread.id, snapshot, getModelName);
   const who = getThreadWho(thread, snapshot, getModelName);
 
   return (
-    <button
-      type="button"
+    <div
+      role="button"
+      tabIndex={0}
       className="th-row"
       onClick={() => navigate(`#/task/${thread.id}`)}
+      onKeyDown={(e) => {
+        if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+          e.preventDefault();
+          navigate(`#/task/${thread.id}`);
+        }
+      }}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        openMenu('threadMenu', { x: e.clientX, y: e.clientY }, { id: thread.id });
+      }}
     >
       <span className={`th-dot ${dot}`} />
       <span className="col grow" style={{ gap: 1 }}>
@@ -39,7 +51,19 @@ const ThreadRow: React.FC<{ thread: Thread; snapshot: WorkspaceSnapshot }> = ({
         </span>
         <span className={`th-now ellipsis ${dot}`}>{nowText}</span>
       </span>
-    </button>
+      <button
+        type="button"
+        className="item-more"
+        data-tip="更多"
+        aria-label="更多操作"
+        onClick={(e) => {
+          e.stopPropagation();
+          openMenu('threadMenu', e.currentTarget, { id: thread.id });
+        }}
+      >
+        <Icon name="more" size="sm" />
+      </button>
+    </div>
   );
 };
 
@@ -68,6 +92,16 @@ export const ChatRightPanel: React.FC<ChatRightPanelProps> = ({ snapshot }) => {
       const bw = getWaitLabel(b.id, snapshot) ? 1 : 0;
       return bw - aw;
     });
+
+  const runningCount = liveThreads.filter(isThreadLive).length;
+  const failedCount = liveThreads.filter((t) => t.status === 'fail').length;
+  const countText = [
+    runningCount > 0 ? `${runningCount} 个在跑` : '',
+    failedCount > 0 ? `${failedCount} 个没跑完` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  const archivedThreads = snapshot.threads.filter((t) => t.archived);
 
   const doneThreads = snapshot.threads.filter((t) => t.status === 'done' && !t.archived);
   const showDoneInline = ui.threadFilter === 'all' || !!openKeys['th-done'];
@@ -104,7 +138,7 @@ export const ChatRightPanel: React.FC<ChatRightPanelProps> = ({ snapshot }) => {
         <div className="needs-head" style={{ marginTop: 22 }}>
           <span>线程</span>
           <span className="muted" style={{ fontWeight: 400 }}>
-            {liveThreads.length} 个在跑
+            {countText}
           </span>
           <div className="grow" />
           <div className="seg">
@@ -148,6 +182,23 @@ export const ChatRightPanel: React.FC<ChatRightPanelProps> = ({ snapshot }) => {
           {doneThreads.length > 0 &&
             showDoneInline &&
             doneThreads.map((t) => <ThreadRow key={t.id} thread={t} snapshot={snapshot} />)}
+
+          {archivedThreads.length > 0 && ui.threadFilter === 'all' && (
+            <>
+              <button
+                type="button"
+                className="th-more"
+                onClick={() => patchChatUiState({ showArchivedThreads: !ui.showArchivedThreads })}
+              >
+                已归档 {archivedThreads.length}
+                <Icon name={ui.showArchivedThreads ? 'up' : 'down'} size="xs" />
+              </button>
+              {ui.showArchivedThreads &&
+                archivedThreads.map((t) => (
+                  <ThreadRow key={t.id} thread={t} snapshot={snapshot} />
+                ))}
+            </>
+          )}
         </div>
       </div>
     </>
@@ -161,7 +212,7 @@ export const ThreadStrip: React.FC<{ snapshot: WorkspaceSnapshot }> = ({ snapsho
   const { navigate, toggleRightPanel, getModelName } = useApp();
   const asksCount = getPendingAsks(snapshot).length;
   const live = snapshot.threads
-    .filter((t) => t.status !== 'done' && !t.archived)
+    .filter((t) => isThreadLive(t) && !t.archived)
     .sort((a, b) => (getWaitLabel(b.id, snapshot) ? 1 : 0) - (getWaitLabel(a.id, snapshot) ? 1 : 0));
 
   if (asksCount === 0 && live.length === 0) return null;

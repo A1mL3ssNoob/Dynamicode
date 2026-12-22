@@ -249,8 +249,9 @@ const DispatchMessageCard: React.FC<{
   const nowText = getThreadNow(msg.task, snapshot, getModelName);
   const project = getThreadProject(thread, snapshot);
 
-  const workerDesc =
-    thread && thread.sessions.length > 0
+  const workerDesc = !thread
+    ? ''
+    : thread.sessions.length > 0
       ? [thread.model ? getModelName(thread.model) : '', thread.device]
           .filter(Boolean)
           .join(' · ')
@@ -265,17 +266,19 @@ const DispatchMessageCard: React.FC<{
         </span>
         <div className="col grow" style={{ gap: 1 }}>
           <span className="dp-title ellipsis">
-            新线程 {msg.task} {thread?.title ?? ''}
+            {thread ? `新线程 ${msg.task} ${thread.title}` : `线程 ${msg.task} 已删除`}
           </span>
           <span className="muted ellipsis">{metaLine}</span>
         </div>
-        <button
-          type="button"
-          className="btn"
-          onClick={() => navigate(`#/task/${msg.task}`)}
-        >
-          打开
-        </button>
+        {thread && (
+          <button
+            type="button"
+            className="btn"
+            onClick={() => navigate(`#/task/${msg.task}`)}
+          >
+            打开
+          </button>
+        )}
       </div>
 
       <div className="dp-quote">{msg.quote}</div>
@@ -288,7 +291,7 @@ const DispatchMessageCard: React.FC<{
         </ul>
       )}
 
-      <div className="dp-foot">
+      {thread && <div className="dp-foot">
         <button
           type="button"
           className="text-btn"
@@ -300,7 +303,7 @@ const DispatchMessageCard: React.FC<{
         <div className="grow" />
         <span className={`th-dot ${dot}`} />
         <span className={`th-now ellipsis ${dot}`}>{nowText}</span>
-      </div>
+      </div>}
     </div>
   );
 };

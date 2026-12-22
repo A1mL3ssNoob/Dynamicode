@@ -329,7 +329,7 @@ export function projectWorkerStream(
       id: nextId('tl-err'),
       time,
       icon: 'xCircle',
-      title: `执行受阻：${errorMessage}`,
+      title: `没跑完：${errorMessage}`,
       bad: true,
       session: options.sessionId,
     });

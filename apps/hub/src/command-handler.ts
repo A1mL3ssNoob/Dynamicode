@@ -39,6 +39,8 @@ import {
   type ReasoningEffort,
   type SandboxMode,
   type ScheduleItem,
+  type Session,
+  type Thread,
   type TranscriptItem,
   type TriageItem,
   type TurnPhase,
@@ -190,8 +192,13 @@ function compareSemverCore(a: string, b: string): number {
 
 function extractTarGz(archivePath: string, destDir: string): Promise<void> {
   return new Promise((resolve, reject) => {
+    // Git for Windows ships its own `tar`, which reads `C:\...` as a remote host
+    const tar =
+      process.platform === 'win32'
+        ? path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe')
+        : 'tar';
     execFile(
-      'tar',
+      tar,
       ['-xzf', archivePath, '-C', destDir],
       { timeout: 60_000, windowsHide: true },
       (err, _stdout, stderr) => {
@@ -665,6 +672,97 @@ export class CommandHandler {
         startedAt: state.startedAt,
       });
     }
+  }
+
+  private findThread(payload: Record<string, unknown>): Thread | undefined {
+    const id = asString(payload.id) ?? asString(payload.threadId);
+    return this.kernel.getSnapshot().threads.find((t) => t.id === id);
+  }
+
+  /** Ends everything a thread is doing. The thread is marked first, so a late result is ignored. */
+  private async stopThread(
+    thread: Thread,
+    actor: EventActor,
+    reason: 'stop' | 'delete',
+  ): Promise<void> {
+    await this.kernel.commitEvent(
+      {
+        type: 'thread.updated',
+        actor,
+        entityType: 'thread',
+        entityId: thread.id,
+        payload: { status: 'pause' },
+      },
+      { dispatch: false },
+    );
+    const sessions = this.kernel.getSnapshot().sessions.filter((s) => s.thread === thread.id);
+    for (const session of sessions) {
+      this.abortActiveSessionTurn(session.id, reason, true);
+      if (reason === 'stop' && (session.status === 'run' || session.status === 'wait')) {
+        await this.kernel.commitEvent(
+          {
+            type: 'session.stopped',
+            actor,
+            entityType: 'session',
+            entityId: session.id,
+            payload: { status: 'done', state: '已停止' },
+          },
+          { dispatch: false },
+        );
+      }
+    }
+  }
+
+  /**
+   * A thread can outlive the model or device it started on (the catalog changes, a machine is
+   * removed). Moves such a session to one that exists, so running it again can work.
+   */
+  private async ensureSessionRunnable(
+    sessionId: string,
+    actor: EventActor,
+  ): Promise<Session | undefined> {
+    const snapshot = this.kernel.getSnapshot();
+    const session = snapshot.sessions.find((s) => s.id === sessionId);
+    if (!session) return undefined;
+
+    if (snapshot.models.length > 0 && !snapshot.models.some((m) => m.id === session.model)) {
+      const bareName = session.model.split('/').pop();
+      const next =
+        snapshot.models.find((m) => m.id.split('/').pop() === bareName) ??
+        snapshot.models.find((m) => m.id === snapshot.settings.mainModel) ??
+        snapshot.models[0];
+      await this.kernel.commitEvent(
+        {
+          type: 'session.model.switched',
+          actor,
+          entityType: 'session',
+          entityId: sessionId,
+          payload: {
+            model: next.id,
+            cliProvider: resolveProviderForModel(next.id, snapshot.models),
+          },
+        },
+        { dispatch: false },
+      );
+    }
+
+    const known = snapshot.devices.some((d) => d.id === session.device);
+    if (!known && session.device !== 'local' && session.device !== 'auto') {
+      const pick = selectWorkerDevice(snapshot, { prompt: session.title });
+      if (pick.device) {
+        await this.kernel.commitEvent(
+          {
+            type: 'session.device.switched',
+            actor,
+            entityType: 'session',
+            entityId: sessionId,
+            payload: { device: pick.deviceId },
+          },
+          { dispatch: false },
+        );
+      }
+    }
+    return this.kernel.getSnapshot().sessions.find((s) => s.id === sessionId);
   }
 
   private registerActiveTurn(params: {
@@ -1487,21 +1585,21 @@ export class CommandHandler {
           );
         }
 
-        if (thread.status !== 'run') {
+        if (thread.status !== 'run' || thread.archived) {
           await this.kernel.commitEvent(
             {
               type: 'thread.updated',
               actor,
               entityType: 'thread',
               entityId: threadId,
-              payload: { status: 'run' },
+              payload: { status: 'run', archived: false },
             },
             { dispatch: false },
           );
         }
 
         if (latestSessionId) {
-          const session = snapshot.sessions.find((s) => s.id === latestSessionId);
+          const session = await this.ensureSessionRunnable(latestSessionId, actor);
           if (session) {
             const startedAt = new Date().toISOString();
             this.emitTurnStatus({
@@ -1530,6 +1628,118 @@ export class CommandHandler {
         }
 
         return { ok: true, ...(latestSessionId ? { data: { sessionId: latestSessionId } } : {}) };
+      }
+
+      case 'thread.stop': {
+        const thread = this.findThread(payload);
+        if (!thread) return { ok: false, error: '这个线程已经不在了' };
+        if (thread.status === 'run' || thread.status === 'wait') {
+          await this.stopThread(thread, actor, 'stop');
+        }
+        return { ok: true };
+      }
+
+      case 'thread.archive': {
+        const thread = this.findThread(payload);
+        if (!thread) return { ok: false, error: '这个线程已经不在了' };
+        const archived = asBoolean(payload.archived) ?? true;
+        if (archived && (thread.status === 'run' || thread.status === 'wait')) {
+          await this.stopThread(thread, actor, 'stop');
+        }
+        await this.kernel.commitEvent(
+          {
+            type: 'thread.archived',
+            actor,
+            entityType: 'thread',
+            entityId: thread.id,
+            payload: { archived },
+          },
+          { dispatch: false },
+        );
+        return { ok: true };
+      }
+
+      case 'thread.delete': {
+        const thread = this.findThread(payload);
+        if (!thread) return { ok: true };
+        await this.stopThread(thread, actor, 'delete');
+        await this.kernel.commitEvent(
+          {
+            type: 'thread.deleted',
+            actor,
+            entityType: 'thread',
+            entityId: thread.id,
+            payload: {},
+          },
+          { dispatch: false },
+        );
+        return { ok: true };
+      }
+
+      case 'thread.retry': {
+        const thread = this.findThread(payload);
+        if (!thread) return { ok: false, error: '这个线程已经不在了' };
+        if (thread.status === 'run') return { ok: false, error: '这个线程正在跑' };
+        const snapshot = this.kernel.getSnapshot();
+        const sessionId = thread.sessions[thread.sessions.length - 1];
+        const session = sessionId
+          ? await this.ensureSessionRunnable(sessionId, actor)
+          : undefined;
+        if (!session) return { ok: false, error: '这个线程没有可以重跑的会话' };
+
+        const firstUser = (snapshot.transcripts[session.id] ?? []).find((t) => t.k === 'user');
+        const prompt =
+          snapshot.handoffs[thread.id]?.nextObjective ||
+          snapshot.dispatchBriefs[thread.id]?.quote ||
+          (firstUser?.k === 'user' ? firstUser.text : '') ||
+          thread.title;
+
+        await this.kernel.commitEvent(
+          {
+            type: 'thread.updated',
+            actor,
+            entityType: 'thread',
+            entityId: thread.id,
+            payload: { status: 'run', archived: false },
+          },
+          { dispatch: false },
+        );
+        await this.kernel.commitEvent(
+          {
+            type: 'thread.timeline.appended',
+            actor,
+            entityType: 'thread',
+            entityId: thread.id,
+            payload: {
+              threadId: thread.id,
+              item: {
+                id: slugId('tl'),
+                time: shortNow(),
+                icon: 'refresh',
+                title: '重新执行',
+                session: session.id,
+              },
+            },
+          },
+          { dispatch: false },
+        );
+
+        const startedAt = new Date().toISOString();
+        const context = { channelId: thread.channel, startedAt };
+        if (asBoolean(payload.awaitTurn) === true) {
+          await this.runSessionTurn(session.id, prompt, actor, undefined, true, undefined, context);
+        } else {
+          this.scheduleBackgroundTurn(
+            session.id,
+            prompt,
+            actor,
+            undefined,
+            true,
+            undefined,
+            context,
+          );
+        }
+        return { ok: true, data: { sessionId: session.id } };
       }
 
       case 'approval.approve': {

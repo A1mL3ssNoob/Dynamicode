@@ -757,8 +757,8 @@ export class WorkerHub {
         const t = setTimeout(() => {
           failOnTimeout(
             useIdleTimeout
-              ? `Worker 任务长时间无输出响应（已静默 ${Math.round(timeoutMs / 1000)}s）`
-              : `Worker 任务超时（${timeoutMs}ms）`,
+              ? `${Math.round(timeoutMs / 1000)} 秒没有响应`
+              : `${Math.round(timeoutMs / 1000)} 秒内没有完成`,
           );
         }, timeoutMs);
         t.unref?.();
@@ -769,7 +769,7 @@ export class WorkerHub {
       let maxWallTimer: ReturnType<typeof setTimeout> | undefined;
       if (useIdleTimeout) {
         maxWallTimer = setTimeout(() => {
-          failOnTimeout(`Worker 任务超过最长运行上限（${Math.round(maxWallMs / 60_000)} 分钟）`);
+          failOnTimeout(`超过最长运行时间（${Math.round(maxWallMs / 60_000)} 分钟）`);
         }, maxWallMs);
         maxWallTimer.unref?.();
       }

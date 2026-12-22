@@ -10,6 +10,7 @@ import {
   type KernelContext,
   type NewCanonicalEvent,
   type ScheduleItem,
+  type Thread,
   type UiEmission,
   type WorkerJob,
   type WorkerJobResult,
@@ -833,6 +834,9 @@ function createMockKernelContext(initialSnapshot: WorkspaceSnapshot): {
         payload: newEvent.payload,
       };
       emittedEvents.push(full);
+      if (full.type === 'thread.created') {
+        snapshot.threads.unshift(structuredClone(full.payload.thread) as Thread);
+      }
       if (full.type === 'thread.created') {
         snapshot.counters.nextThread += 1;
       } else if (full.type === 'session.created') {
