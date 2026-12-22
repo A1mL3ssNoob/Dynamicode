@@ -1,9 +1,9 @@
 name: Release
 
+# Versions are published from the tested packages the CI attached to the PR. This one builds them
+# again from scratch and is only started by hand: a tag must not start it, or every release leaves
+# a second, cancelled run on the PR.
 on:
-  push:
-    tags:
-      - "v*.*.*"
   workflow_dispatch:
     inputs:
       channel:
@@ -16,7 +16,7 @@ on:
           - beta
       tag:
         description: Version tag (e.g. v0.1.9)
-        required: false
+        required: true
         type: string
 
 permissions:
@@ -194,14 +194,14 @@ jobs:
         env:
           CI: "true"
           NO_STRIP: "true"
-          DYNAMIC_BUILD_TAG: ${{ inputs.tag || github.ref_name }}
+          DYNAMIC_BUILD_TAG: ${{ inputs.tag }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: apps/desktop
-          tagName: ${{ inputs.tag || github.ref_name }}
-          releaseName: "Dynamicode ${{ inputs.tag || github.ref_name }}"
+          tagName: ${{ inputs.tag }}
+          releaseName: "Dynamicode ${{ inputs.tag }}"
           releaseBody: "See attached release notes, SHA-256 checksums, and Tauri updater manifest (`latest.json`)."
           releaseDraft: true
           prerelease: ${{ inputs.channel == 'beta' }}
@@ -227,6 +227,6 @@ jobs:
       - name: Upload service archives to draft GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
           gh release upload "$RELEASE_TAG" dist-release/* --clobber
